@@ -487,6 +487,21 @@ impl DiskUsage {
     }
 }
 
+/// Writable and total size of a single container rootfs, measured by the
+/// guest like `system_df`: the writable layer (`SizeRw`) and that plus the
+/// image's layers (`SizeRootFs`). unmeasured entries (the guest didn't
+/// answer) count as 0, like /system/df's fallback.
+pub(crate) fn container_rw_rootfs(engine: &Engine, id: &str, image_id: &str) -> (u64, u64) {
+    let measured = engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
+    let du = measured.as_deref().map(DiskUsage::parse);
+    let rw = du.as_ref().and_then(|d| d.containers.get(id).copied()).unwrap_or(0);
+    let image = engine.store.images().unwrap_or_default().into_iter()
+        .find(|i| i.config_digest == image_id)
+        .map(|i| i.layers.iter().map(|l| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size)).sum::<u64>())
+        .unwrap_or(0);
+    (rw, rw + image)
+}
+
 /// `docker system df`: sizes as they are on the engine's disk, measured by
 /// the guest. A layer not unpacked yet counts at its download size; if the
 /// guest doesn't answer, so does every layer, and containers and volumes go

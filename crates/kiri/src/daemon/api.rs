@@ -381,7 +381,7 @@ fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStrea
     if let Some(rest) = p.strip_prefix("/containers/") {
         let (id, action) = rest.split_once('/').unwrap_or((rest, ""));
         match (m, action) {
-            ("GET", "json") => return reply(w, container_inspect(engine, id), 200),
+            ("GET", "json") => return reply(w, container_inspect(engine, id, req.flag("size")), 200),
             ("POST", "start") => {
                 // An idle BuildKit container that Kiri paused itself counts
                 // as running: the next build resumes it.
@@ -581,7 +581,8 @@ fn info(engine: &Engine) -> Value {
         "KernelVersion": kernel_version(),
         "NCPU": engine.cpus(),
         "MemTotal": mem_total,
-        "DockerRootDir": "/var/lib/kiri",
+        // cri-dockerd statfs's this path; the store knows where it keeps data.
+        "DockerRootDir": engine.store.root().to_string_lossy().into_owned(),
         "CgroupDriver": "cgroupfs",
         "CgroupVersion": "2",
         "DefaultRuntime": "kiri",
@@ -4207,10 +4208,10 @@ fn create_inner(req: &Request, engine: &Engine, caller: &Caller, record_wsl_dist
     }
     let mounts = mounts_for(&body, engine, &image, caller)?;
     let exposed = exposed_ports(&body, &image_cfg);
-    let ports = port_bindings(&body, &exposed)?;
-    if !ports.is_empty() && network_mode == "none" {
-        return Err(Error::BadRequest("a container with --network none cannot publish ports".into()));
-    }
+    // NetworkMode=none publishes nothing, as Docker also refuses the pair;
+    // cri-dockerd sends ports with every CNI sandbox, though, and has to be
+    // able to create its sandbox: the bindings are accepted and ignored.
+    let ports = if network_mode == "none" { Vec::new() } else { port_bindings(&body, &exposed)? };
     let mut env = image.config.env.clone();
     // Settings → Network → "Pass to containers": the proxy, unless set here.
     let given = strings(&body["Env"]).unwrap_or_default();
@@ -4501,11 +4502,19 @@ fn ipam_config(want4: &str, want6: &str) -> Value {
 
 /// `GET /containers/{id}/json`: [`inspect`] plus what needs the engine's
 /// networks and healthcheck state.
-fn container_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
+fn container_inspect(engine: &Engine, key: &str, size: bool) -> Result<Value, Error> {
     let id = engine.resolve(key)?;
     let health = engine.health(&id);
     let exec_ids = engine.exec_ids(&id);
     let anon_vols: Vec<String> = engine.volume_list().into_iter().filter(|v| v.anonymous).map(|v| v.name).collect();
+    // `?size=1` (docker inspect --size; cri-dockerd's stats collector asks
+    // for it): measured by the guest, same fallback as /system/df.
+    let (rw, rootfs) = if size {
+        let image_id = engine.with(&id, |c| c.spec.image_id.clone())?;
+        super::ops::container_rw_rootfs(engine, &id, &image_id)
+    } else {
+        (0, 0)
+    };
     engine.with(&id, |c| {
         let net = engine.lock_net();
         let networks = net.all();
@@ -4535,6 +4544,12 @@ fn container_inspect(engine: &Engine, key: &str) -> Result<Value, Error> {
         }
         if let Some(init) = c.spec.init {
             v["HostConfig"]["Init"] = init.into();
+        }
+        if size {
+            // Docker only sets these when the size was asked for, and
+            // cri-dockerd reads them unconditionally.
+            v["SizeRw"] = json!(rw);
+            v["SizeRootFs"] = json!(rootfs);
         }
         v
     })
@@ -4645,6 +4660,21 @@ fn list(req: &Request, engine: &Engine) -> Result<Value, Error> {
     Ok(Value::Array(rows.into_iter().map(|(_, v)| v).collect()))
 }
 
+/// Where the container's /etc/hosts and /etc/resolv.conf live, as Docker's
+/// inspect reports them: a container whose network namespace it joined reads
+/// the target's files, so that is where the paths point; everyone else's are
+/// beside their writable layer. Nothing is written before the start; these
+/// are the paths of the files the start will bind.
+fn etc_file_paths(c: &Container) -> (String, String) {
+    let base = match c.spec.network_mode.strip_prefix("container:") {
+        Some(target) => std::path::PathBuf::from("/run/kiri").join(target),
+        None => std::path::PathBuf::from("/run/kiri").join(&c.id),
+    };
+    let hosts = base.join("hosts").to_string_lossy().into_owned();
+    let resolv = base.join("resolv.conf").to_string_lossy().into_owned();
+    (hosts, resolv)
+}
+
 fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]) -> Value {
     let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| time::ZERO.to_owned(), time::rfc3339);
     let argv = c.argv();
@@ -4746,6 +4776,9 @@ fn inspect(c: &Container, nets: &[super::network::Network], anon_vols: &[String]
     v["HostConfig"]["UTSMode"] = super::hostopts::inspect(&c.spec.host_opts, "UTSMode");
     // Set apart: more keys in the macro above pass its recursion limit.
     v["HostConfig"]["MemorySwap"] = json!(c.spec.limits.memory_swap());
+    let (hosts_path, resolv_path) = etc_file_paths(c);
+    v["HostsPath"] = json!(hosts_path);
+    v["ResolvConfPath"] = json!(resolv_path);
     let mounts = inspect_mounts(&c.spec, |name| anon_vols.iter().any(|a| a == name));
     v["Config"]["Volumes"] = mounts["Volumes"].clone();
     for key in ["Binds", "Mounts", "Tmpfs"] {
@@ -6891,7 +6924,7 @@ mod tests {
             let req = Request::internal("POST", "/containers/create", &[("name", name)], serde_json::to_vec(&body).unwrap());
             let created = create(&req, &engine)?;
             let id = created["Id"].as_str().unwrap().to_owned();
-            let inspected = container_inspect(&engine, &id)?;
+            let inspected = container_inspect(&engine, &id, false)?;
             Ok((id, inspected))
         };
         let net_names = |inspected: &Value| -> Vec<String> {
@@ -8705,14 +8738,14 @@ mod network_option_tests {
         assert_eq!((min_wire.cpu_quota, min_wire.cpu_period), (1_000, 100_000));
 
         let cpus_id = create_hc(json!({"NanoCpus": 500_000_000})).unwrap()["Id"].as_str().unwrap().to_owned();
-        let hc_cpus = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        let hc_cpus = &super::container_inspect(&engine, &cpus_id, false).unwrap()["HostConfig"];
         assert_eq!(
             (hc_cpus["NanoCpus"].as_i64(), hc_cpus["CpuQuota"].as_i64(), hc_cpus["CpuPeriod"].as_u64()),
             (Some(500_000_000), Some(0), Some(0)),
         );
 
         let quota_id = create_hc(json!({"CpuQuota": 30_000})).unwrap()["Id"].as_str().unwrap().to_owned();
-        let hc_quota = &super::container_inspect(&engine, &quota_id).unwrap()["HostConfig"];
+        let hc_quota = &super::container_inspect(&engine, &quota_id, false).unwrap()["HostConfig"];
         assert_eq!(
             (hc_quota["NanoCpus"].as_i64(), hc_quota["CpuQuota"].as_i64(), hc_quota["CpuPeriod"].as_u64()),
             (Some(0), Some(30_000), Some(0)),
@@ -8739,7 +8772,7 @@ mod network_option_tests {
         assert_eq!(update_http(&cpus_id, json!({"CpuQuota": -1})).0, 200);
         assert_eq!(engine.with(&cpus_id, |c| c.spec.limits.wire().cpu_quota).unwrap(), 0);
         assert_eq!(update_http(&cpus_id, json!({"NanoCpus": 1_000_000_000})).0, 200);
-        let hc_after = &super::container_inspect(&engine, &cpus_id).unwrap()["HostConfig"];
+        let hc_after = &super::container_inspect(&engine, &cpus_id, false).unwrap()["HostConfig"];
         assert_eq!(
             (hc_after["NanoCpus"].as_i64(), hc_after["CpuQuota"].as_i64(), hc_after["CpuPeriod"].as_u64()),
             (Some(1_000_000_000), Some(0), Some(0)),
@@ -8817,7 +8850,7 @@ mod network_option_tests {
             });
             let created = create(&Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap()), &engine).unwrap();
             let id = created["Id"].as_str().unwrap();
-            let inspected = container_inspect(&engine, id).unwrap();
+            let inspected = container_inspect(&engine, id, false).unwrap();
             assert_eq!(inspected["Config"]["ExposedPorts"], json!({"132/sctp": {}, "53/tcp": {}, "53/udp": {}, "5353/udp": {}}));
             assert_eq!(inspected["HostConfig"]["PortBindings"], bindings);
             engine
@@ -8871,13 +8904,13 @@ mod network_option_tests {
         });
         let created = create(&Request::internal("POST", "/containers/create", &[("name", "hostweb")], serde_json::to_vec(&host_body).unwrap()), &engine).unwrap();
         let host_id = created["Id"].as_str().unwrap();
-        let inspected_created = container_inspect(&engine, host_id).unwrap();
+        let inspected_created = container_inspect(&engine, host_id, false).unwrap();
         assert_eq!(inspected_created["HostConfig"]["NetworkMode"], "host");
         assert_eq!(inspected_created["HostConfig"]["PortBindings"], host_bindings);
         assert_eq!(inspected_created["NetworkSettings"]["Ports"], json!({}));
 
         engine.mark_running_for_test(host_id, [0; 4]);
-        let inspected_running = container_inspect(&engine, host_id).unwrap();
+        let inspected_running = container_inspect(&engine, host_id, false).unwrap();
         assert_eq!(inspected_running["HostConfig"]["NetworkMode"], "host");
         assert_eq!(inspected_running["HostConfig"]["PortBindings"], host_bindings);
         assert_eq!(inspected_running["Config"]["ExposedPorts"]["18081/tcp"], json!({}));
@@ -9120,15 +9153,15 @@ mod network_option_tests {
             super::create(&Request::internal("POST", "/containers/create", &[], serde_json::to_vec(&body).unwrap()), &engine)
         };
         let default_id = make(json!({})).unwrap()["Id"].as_str().unwrap().to_owned();
-        assert_eq!(super::container_inspect(&engine, &default_id).unwrap()["HostConfig"]["CgroupnsMode"], "private");
+        assert_eq!(super::container_inspect(&engine, &default_id, false).unwrap()["HostConfig"]["CgroupnsMode"], "private");
         let null_id = make(json!({"CgroupnsMode": Value::Null})).unwrap()["Id"].as_str().unwrap().to_owned();
-        assert_eq!(super::container_inspect(&engine, &null_id).unwrap()["HostConfig"]["CgroupnsMode"], "private");
+        assert_eq!(super::container_inspect(&engine, &null_id, false).unwrap()["HostConfig"]["CgroupnsMode"], "private");
         let empty_id = make(json!({"CgroupnsMode": ""})).unwrap()["Id"].as_str().unwrap().to_owned();
-        assert_eq!(super::container_inspect(&engine, &empty_id).unwrap()["HostConfig"]["CgroupnsMode"], "private");
+        assert_eq!(super::container_inspect(&engine, &empty_id, false).unwrap()["HostConfig"]["CgroupnsMode"], "private");
         let priv_id = make(json!({"CgroupnsMode": "private"})).unwrap()["Id"].as_str().unwrap().to_owned();
-        assert_eq!(super::container_inspect(&engine, &priv_id).unwrap()["HostConfig"]["CgroupnsMode"], "private");
+        assert_eq!(super::container_inspect(&engine, &priv_id, false).unwrap()["HostConfig"]["CgroupnsMode"], "private");
         let host_id = make(json!({"CgroupnsMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
-        let host_inspected = super::container_inspect(&engine, &host_id).unwrap();
+        let host_inspected = super::container_inspect(&engine, &host_id, false).unwrap();
         assert_eq!(host_inspected["HostConfig"]["CgroupnsMode"], "host");
         // Recreating from inspect keeps CgroupnsMode persisted.
         let mut recreate = host_inspected["Config"].clone();
@@ -9137,7 +9170,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        assert_eq!(super::container_inspect(&engine, &host_id2).unwrap()["HostConfig"]["CgroupnsMode"], "host");
+        assert_eq!(super::container_inspect(&engine, &host_id2, false).unwrap()["HostConfig"]["CgroupnsMode"], "host");
         for bad in [json!("bogus"), json!("container:abc"), json!(123)] {
             let want = match &bad {
                 Value::String(s) => format!("invalid cgroup namespace mode: {s}"),
@@ -9172,21 +9205,21 @@ mod network_option_tests {
             let empty_id = make_in(&engine, None, json!({"IpcMode": "", "UTSMode": ""})).unwrap()["Id"].as_str().unwrap().to_owned();
             let priv_id = make_in(&engine, None, json!({"IpcMode": "private"})).unwrap()["Id"].as_str().unwrap().to_owned();
             for id in [&default_id, &null_id, &empty_id, &priv_id] {
-                let hc = &super::container_inspect(&engine, id).unwrap()["HostConfig"];
+                let hc = &super::container_inspect(&engine, id, false).unwrap()["HostConfig"];
                 assert_eq!((hc["IpcMode"].as_str(), hc["UTSMode"].as_str()), (Some("private"), Some("")), "{id}");
             }
 
             let share_id = make_in(&engine, Some("ipc-donor"), json!({"IpcMode": "shareable"})).unwrap()["Id"].as_str().unwrap().to_owned();
-            assert_eq!(super::container_inspect(&engine, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
+            assert_eq!(super::container_inspect(&engine, &share_id, false).unwrap()["HostConfig"]["IpcMode"], "shareable");
             let host_id = make_in(&engine, None, json!({"IpcMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
-            assert_eq!(super::container_inspect(&engine, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
+            assert_eq!(super::container_inspect(&engine, &host_id, false).unwrap()["HostConfig"]["IpcMode"], "host");
             let none_id = make_in(&engine, None, json!({"IpcMode": "none"})).unwrap()["Id"].as_str().unwrap().to_owned();
-            assert_eq!(super::container_inspect(&engine, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
+            assert_eq!(super::container_inspect(&engine, &none_id, false).unwrap()["HostConfig"]["IpcMode"], "none");
             // `container:<name>` resolves to `container:<full id>` at create, matching Docker.
             let join_id = make_in(&engine, None, json!({"IpcMode": "container:ipc-donor"})).unwrap()["Id"].as_str().unwrap().to_owned();
-            assert_eq!(super::container_inspect(&engine, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+            assert_eq!(super::container_inspect(&engine, &join_id, false).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
             let uts_id = make_in(&engine, None, json!({"UTSMode": "host"})).unwrap()["Id"].as_str().unwrap().to_owned();
-            assert_eq!(super::container_inspect(&engine, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+            assert_eq!(super::container_inspect(&engine, &uts_id, false).unwrap()["HostConfig"]["UTSMode"], "host");
 
             for bad in [json!("bogus"), json!("container:"), json!(123)] {
                 let want = match &bad {
@@ -9207,13 +9240,13 @@ mod network_option_tests {
 
         // Reload from disk (`containers.json`) to verify persistence across daemon restart.
         let reloaded = super::super::engine::boot_without_vm(&dir);
-        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["IpcMode"], "private");
-        assert_eq!(super::container_inspect(&reloaded, &default_id).unwrap()["HostConfig"]["UTSMode"], "");
-        assert_eq!(super::container_inspect(&reloaded, &share_id).unwrap()["HostConfig"]["IpcMode"], "shareable");
-        assert_eq!(super::container_inspect(&reloaded, &host_id).unwrap()["HostConfig"]["IpcMode"], "host");
-        assert_eq!(super::container_inspect(&reloaded, &none_id).unwrap()["HostConfig"]["IpcMode"], "none");
-        assert_eq!(super::container_inspect(&reloaded, &join_id).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
-        assert_eq!(super::container_inspect(&reloaded, &uts_id).unwrap()["HostConfig"]["UTSMode"], "host");
+        assert_eq!(super::container_inspect(&reloaded, &default_id, false).unwrap()["HostConfig"]["IpcMode"], "private");
+        assert_eq!(super::container_inspect(&reloaded, &default_id, false).unwrap()["HostConfig"]["UTSMode"], "");
+        assert_eq!(super::container_inspect(&reloaded, &share_id, false).unwrap()["HostConfig"]["IpcMode"], "shareable");
+        assert_eq!(super::container_inspect(&reloaded, &host_id, false).unwrap()["HostConfig"]["IpcMode"], "host");
+        assert_eq!(super::container_inspect(&reloaded, &none_id, false).unwrap()["HostConfig"]["IpcMode"], "none");
+        assert_eq!(super::container_inspect(&reloaded, &join_id, false).unwrap()["HostConfig"]["IpcMode"], format!("container:{share_id}"));
+        assert_eq!(super::container_inspect(&reloaded, &uts_id, false).unwrap()["HostConfig"]["UTSMode"], "host");
         drop(reloaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9260,7 +9293,7 @@ mod network_option_tests {
             json!({"Image": "demo:local", "Hostname": Value::Null, "Domainname": Value::Null, "HostConfig": {"UTSMode": "host"}}),
         ] {
             let id = create_body(ok.clone()).unwrap()["Id"].as_str().unwrap().to_owned();
-            let ins = super::container_inspect(&engine, &id).unwrap();
+            let ins = super::container_inspect(&engine, &id, false).unwrap();
             assert_eq!(ins["HostConfig"]["UTSMode"], "host");
             assert_eq!(ins["Config"]["Hostname"], &id[..12]);
             assert_eq!(ins["Config"]["Domainname"], "");
@@ -9277,7 +9310,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let ins = super::container_inspect(&engine, &id).unwrap();
+        let ins = super::container_inspect(&engine, &id, false).unwrap();
         assert_eq!(ins["Config"]["Hostname"], "customhost");
         assert_eq!(ins["Config"]["Domainname"], "example.com");
 
@@ -9337,7 +9370,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let v = container_inspect(&engine, &id).unwrap();
+        let v = container_inspect(&engine, &id, false).unwrap();
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
         v
@@ -9445,7 +9478,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let v1 = container_inspect(&engine, &id1).unwrap();
+        let v1 = container_inspect(&engine, &id1, false).unwrap();
 
         let mut recreate = v1["Config"].clone();
         recreate["HostConfig"] = v1["HostConfig"].clone();
@@ -9453,7 +9486,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let v2 = container_inspect(&engine, &id2).unwrap();
+        let v2 = container_inspect(&engine, &id2, false).unwrap();
 
         assert_eq!(v2["HostConfig"]["Binds"], v1["HostConfig"]["Binds"]);
         assert_eq!(v2["HostConfig"]["Mounts"], v1["HostConfig"]["Mounts"]);
@@ -9529,7 +9562,7 @@ mod network_option_tests {
             ],
         })).unwrap();
         let id = engine.create(Some("older".into()), spec, &image).unwrap();
-        let v = container_inspect(&engine, &id).unwrap();
+        let v = container_inspect(&engine, &id, false).unwrap();
         assert_eq!(
             v["HostConfig"]["Binds"],
             json!([
@@ -9562,7 +9595,7 @@ mod network_option_tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let v2 = container_inspect(&engine, &id2).unwrap();
+        let v2 = container_inspect(&engine, &id2, false).unwrap();
         let dsts: Vec<&str> = v2["Mounts"].as_array().unwrap().iter().map(|m| m["Destination"].as_str().unwrap()).collect();
         let unique: std::collections::HashSet<&str> = dsts.iter().copied().collect();
         assert_eq!(dsts.len(), unique.len(), "duplicate mount targets after legacy recreate: {dsts:?}");
@@ -9651,7 +9684,7 @@ mod network_option_tests {
         )
         .unwrap();
         let id = created["Id"].as_str().unwrap();
-        let ctr = super::container_inspect(&engine, id).unwrap();
+        let ctr = super::container_inspect(&engine, id, false).unwrap();
         assert_eq!(
             ctr["Config"]["Labels"],
             json!({
@@ -9693,7 +9726,7 @@ mod network_option_tests {
         let body = json!({"Image": "index.docker.io/library/alpine", "Cmd": ["true"], "HostConfig": {"NetworkMode": "none"}});
         let created = super::create(&Request::internal("POST", "/containers/create", &[("name", "idx-c")], serde_json::to_vec(&body).unwrap()), &engine).unwrap();
         let cid = created["Id"].as_str().unwrap();
-        assert_eq!(super::container_inspect(&engine, cid).unwrap()["Image"], digest);
+        assert_eq!(super::container_inspect(&engine, cid, false).unwrap()["Image"], digest);
         engine.remove(cid, true, false).unwrap();
 
         let removed = super::image_remove(&engine, "index.docker.io/kiri-test/app:1", false).unwrap();
@@ -10130,7 +10163,7 @@ mod leave_first_network_tests {
         engine.disconnect("bridge", &id).unwrap();
         let names = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         let networks: Vec<super::super::network::Network> = engine.lock_net().all().to_vec();
-        assert_eq!(names(&container_inspect(&engine, &id).unwrap()["NetworkSettings"]["Networks"]), ["probe-net"]);
+        assert_eq!(names(&container_inspect(&engine, &id, false).unwrap()["NetworkSettings"]["Networks"]), ["probe-net"]);
         assert_eq!(names(&engine.with(&id, |c| network_settings(c, &networks)).unwrap()["Networks"]), ["probe-net"]);
         let filter_has = |net: &str| {
             let filters = format!(r#"{{"network":["{net}"]}}"#);
@@ -10140,7 +10173,7 @@ mod leave_first_network_tests {
         assert!(filter_has("probe-net"));
         assert!(!filter_has("bridge"));
         engine.disconnect("probe-net", &id).unwrap();
-        assert!(names(&container_inspect(&engine, &id).unwrap()["NetworkSettings"]["Networks"]).is_empty());
+        assert!(names(&container_inspect(&engine, &id, false).unwrap()["NetworkSettings"]["Networks"]).is_empty());
         assert!(names(&engine.with(&id, |c| network_settings(c, &networks)).unwrap()["Networks"]).is_empty());
         assert!(!filter_has("probe-net"));
         assert!(!filter_has("none"));
@@ -10154,17 +10187,17 @@ mod leave_first_network_tests {
             "restart": {"name": "no", "max_retries": 0}
         })).unwrap();
         let nid = engine.create(Some("from-none".into()), none_spec, &image).unwrap();
-        assert_eq!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]), ["none"]);
+        assert_eq!(names(&container_inspect(&engine, &nid, false).unwrap()["NetworkSettings"]["Networks"]), ["none"]);
         assert_eq!(engine.network_members("none").len(), 1);
         assert!(matches!(engine.connect("probe-net", &nid, Vec::new(), String::new(), String::new(), String::new()), Err(Error::BadRequest(_))));
 
         engine.disconnect("none", &nid).unwrap();
-        assert!(names(&container_inspect(&engine, &nid).unwrap()["NetworkSettings"]["Networks"]).is_empty());
+        assert!(names(&container_inspect(&engine, &nid, false).unwrap()["NetworkSettings"]["Networks"]).is_empty());
         assert!(engine.network_members("none").is_empty());
         assert!(matches!(engine.disconnect("none", &nid), Err(Error::NotFound(_))));
 
         engine.connect("probe-net", &nid, vec!["joined".into()], String::new(), String::new(), String::new()).unwrap();
-        let inspected = container_inspect(&engine, &nid).unwrap();
+        let inspected = container_inspect(&engine, &nid, false).unwrap();
         assert_eq!(inspected["HostConfig"]["NetworkMode"], "probe-net");
         assert_eq!(names(&inspected["NetworkSettings"]["Networks"]), ["probe-net"]);
         assert_eq!(inspected["NetworkSettings"]["Networks"]["probe-net"]["Aliases"], json!(["joined"]));
@@ -10559,7 +10592,7 @@ mod resources_disk_tests {
             .unwrap(),
         );
         create_by(&host_req, &engine, &Caller::Host).unwrap();
-        let host_labels = container_inspect(&engine, "host-c").unwrap()["Config"]["Labels"].clone();
+        let host_labels = container_inspect(&engine, "host-c", false).unwrap()["Config"]["Labels"].clone();
         assert_eq!(host_labels, json!({"org.opencontainers.image.title": "clean", "dev.kiri.k8s": "1", "custom": "ok"}));
 
         // Container and WSL callers have dev.kiri.{k8s,k8s.*,machine,builder} stripped from request body too.
@@ -10584,7 +10617,7 @@ mod resources_disk_tests {
                 .unwrap(),
             );
             create_by(&req, &engine, &caller).unwrap();
-            let labels = container_inspect(&engine, &cname).unwrap()["Config"]["Labels"].clone();
+            let labels = container_inspect(&engine, &cname, false).unwrap()["Config"]["Labels"].clone();
             assert_eq!(labels, json!({"org.opencontainers.image.title": "clean", "dev.kiri.domain": "myapp", "app": "1"}));
         }
 
@@ -10880,7 +10913,7 @@ mod resources_disk_tests {
         );
         let created = create_inner(&ok_create, &engine, &Caller::Host, None).unwrap();
         let cid = created["Id"].as_str().unwrap().to_owned();
-        let inspected = container_inspect(&engine, &cid).unwrap();
+        let inspected = container_inspect(&engine, &cid, false).unwrap();
         assert!(inspected.get("ProcessLabel").is_some());
         assert!(inspected.get("MountLabel").is_some());
         assert_eq!(inspected["Mounts"][0]["Mode"], "z");
