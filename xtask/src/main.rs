@@ -203,8 +203,9 @@ fn main() -> ExitCode {
         // Packs the app already built, without rebuilding it.
         "pack" => release(&root, &root.join(arch.app_dir(false)), arch),
         "all" => guest(&root, arch).and_then(|()| host(&root, arch, Profile::Release)),
+        "cri-proto" => cri_proto(&root),
         _ => {
-            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all> [--arch arm64]");
+            eprintln!("usage: cargo xtask <guest|kernel|disk|host|linux|linux-dev|windows|windows-dev|msi|msi-pack|docker-win-arm64|app|app-lite|app-dev|release|sign|pack|all|cri-proto> [--arch arm64]");
             return ExitCode::FAILURE;
         }
     };
@@ -1674,4 +1675,29 @@ mod tests {
         sb[0x3a..0x3c].copy_from_slice(&0x0003u16.to_le_bytes());
         assert!(check_ext4_template_superblock(&sb, p).is_err());
     }
+}
+
+/// Regenerates the checked-in CRI v1 protobuf definitions for the daemon
+/// (`crates/kiri/src/daemon/cri/generated/`). This is a documented, reproducible
+/// dev-time task: same proto source + same tonic-prost-build version => same
+/// generated code. The definitions are checked in rather than generated at
+/// build time so `cargo build -p kiri` never needs protoc; run this task only
+/// when the pinned proto source (`proto/runtime/v1/api.proto`) changes.
+/// Requires `protoc` on PATH (tonic-prost-build shells out to it).
+fn cri_proto(root: &Path) -> io::Result<()> {
+    let proto = root.join("proto/runtime/v1/api.proto");
+    let include = root.join("proto/runtime/v1");
+    let out_dir = root.join("crates/kiri/src/daemon/cri/generated");
+    std::fs::create_dir_all(&out_dir)?;
+    tonic_prost_build::configure()
+        // Keep the generated file self-contained: no `_shares` submodule,
+        // no extra directory of plumbing.
+        .out_dir(&out_dir)
+        // Default stubs: every RPC except the three M2.2-implemented ones
+        // returns `Status::unimplemented` automatically; hand-implementing
+        // each method would add ~40 boilerplate methods to maintain.
+        .generate_default_stubs(true)
+        .compile_protos(&[&proto], &[&include])
+        .map_err(|e| io::Error::other(format!("tonic-prost-build failed: {e}")))?;
+    Ok(())
 }

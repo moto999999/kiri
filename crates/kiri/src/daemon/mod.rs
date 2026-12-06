@@ -15,6 +15,8 @@ mod buildfetch;
 mod buildports;
 mod buildssh;
 mod caller;
+#[cfg(target_os = "linux")]
+pub(crate) mod cri;
 mod daemon_json;
 pub mod dns;
 pub mod tls;
@@ -440,6 +442,50 @@ pub fn run(_args: &[String]) -> io::Result<()> {
 
     init_wsl_sockets(engine.clone());
 
+    // Native CRI v1 gRPC server (M2.2): bind the socket and serve on a
+    // dedicated Tokio thread, after the Engine boots and before the Docker
+    // accept loop. Independent of the Docker socket: Docker binding failure
+    // aborts the daemon, but CRI binding failure only logs and leaves the
+    // daemon serving Docker alone (`docs/native-cri/architecture.md` §4.2/§4.8).
+    // Capture and validate the runtime configuration exactly once, at server
+    // start, before any socket is touched or bound: nothing per-RPC ever
+    // reads the environment (`docs/native-cri/architecture.md` §4.8).
+    #[cfg(target_os = "linux")]
+    let mut cri_server = match cri::config::CriConfig::from_env() {
+        Ok(cri_config) => match cri::server::cri_socket_path() {
+            Ok(cri_socket) => match cri::server::CriServer::start(
+                &cri_socket,
+                access_group.as_deref(),
+                engine.clone(),
+                cri_config,
+            ) {
+                Ok(server) => {
+                    diag::info!(
+                        "CRI server ready",
+                        socket = format!("unix://{}", cri_socket.display())
+                    );
+                    Some(server)
+                }
+                Err(e) => {
+                    diag::error!(
+                        "CRI server not started",
+                        error = e,
+                        socket = cri_socket.display()
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                diag::error!("CRI socket path unavailable", error = e);
+                None
+            }
+        },
+        Err(e) => {
+            diag::error!("CRI runtime configuration unavailable", error = e);
+            None
+        }
+    };
+
     let on_signal = engine.clone();
     let sock = socket.clone();
     std::thread::Builder::new().name("kiri-signals".into()).spawn(move || {
@@ -452,6 +498,11 @@ pub fn run(_args: &[String]) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if manage_docker_sock {
             cleanup_docker_sock_symlink(std::path::Path::new(RUN_DOCKER_SOCK), std::path::Path::new(crate::client::SERVICE_SOCKET));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(server) = cri_server.as_mut() {
+            server.shutdown();
+            diag::info!("CRI server stopped");
         }
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_file(caller::container_socket(&sock));

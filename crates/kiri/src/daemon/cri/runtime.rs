@@ -1,0 +1,371 @@
+//! `RuntimeService` handlers — M2.2 scope.
+//!
+//! Implemented exactly: Version, RuntimeConfig, Status. Every other RPC is
+//! `tonic::Status::unimplemented` via the generated default stubs
+//! (`generate_default_stubs(true)`, checked in at `generated/runtime.v1.rs`).
+//!
+//! Semantics (approved design, `docs/native-cri/rpc-coverage.md`,
+//! `docs/native-cri/architecture.md` §4.6):
+//! - Version: `version="0.1.0"` (kubelet pins exactly this),
+//!   `runtime_name="Kiri"`, `runtime_version` = Kiri build semver,
+//!   `runtime_api_version="v1"` — never the Kubernetes release.
+//! - RuntimeConfig: `LinuxRuntimeConfiguration.cgroup_driver == CGROUPFS` —
+//!   the driver Kiri actually enforces (verified live via `/info`), never
+//!   SYSTEMD and never derived from the kubelet's config.
+//! - Status: conditions derived from actual subsystem state — RuntimeReady
+//!   (engine booted, storage readable, containers.json not damaged) and
+//!   NetworkReady (false at M2.2: no CNI; never true because the daemon
+//!   started). Never hardcoded true. `info` is empty unless Verbose.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tonic::{Request, Response, Status};
+
+use crate::daemon::cri::config::CriConfig;
+use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::engine::Engine;
+
+/// The `RuntimeReady` condition, derived from the engine's actual state —
+/// storage is readable and the container list is not damaged. Split out from
+/// the RPC `status` so every variant is unit-testable without a read-only
+/// fixture filesystem.
+fn runtime_ready_condition(
+    storage_readonly: Option<String>,
+    damage: &[String],
+) -> RuntimeCondition {
+    if let Some(message) = storage_readonly {
+        RuntimeCondition {
+            r#type: "RuntimeReady".into(),
+            status: false,
+            reason: "StorageReadonly".into(),
+            message,
+        }
+    } else if !damage.is_empty() {
+        RuntimeCondition {
+            r#type: "RuntimeReady".into(),
+            status: false,
+            reason: "RecordsDamaged".into(),
+            message: damage.join("; "),
+        }
+    } else {
+        RuntimeCondition {
+            r#type: "RuntimeReady".into(),
+            status: true,
+            reason: "EngineReady".into(),
+            message: "engine booted and the data directory is readable".into(),
+        }
+    }
+}
+
+/// The `NetworkReady` condition, derived from whether CNI networking is
+/// configured. Not configured at M2.2 — native CNI arrives at M2.4 — so
+/// this is false, never true merely because the daemon started or because
+/// the Docker bridge works.
+fn network_ready_condition() -> RuntimeCondition {
+    RuntimeCondition {
+        r#type: "NetworkReady".into(),
+        status: false,
+        reason: "CniNotConfigured".into(),
+        message: "native CNI networking is not configured at M2.2; CNI arrives at M2.4".into(),
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RuntimeServiceImpl {
+    engine: Arc<Engine>,
+    // Reserved for the M2.3 lifecycle RPCs (RunPodSandbox / CreateContainer
+    // and the rest), which resolve the pause image and the workload image
+    // through this configuration. Captured and validated once in
+    // `daemon::run`, never re-read per RPC.
+    #[allow(dead_code)]
+    config: CriConfig,
+}
+
+impl RuntimeServiceImpl {
+    pub(crate) fn new(engine: Arc<Engine>, config: CriConfig) -> Self {
+        Self { engine, config }
+    }
+}
+
+#[tonic::async_trait]
+impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
+    async fn version(
+        &self,
+        _request: Request<VersionRequest>,
+    ) -> Result<Response<VersionResponse>, Status> {
+        Ok(Response::new(VersionResponse {
+            version: "0.1.0".into(),
+            runtime_name: "Kiri".into(),
+            runtime_version: env!("CARGO_PKG_VERSION").into(),
+            runtime_api_version: "v1".into(),
+        }))
+    }
+
+    async fn runtime_config(
+        &self,
+        _request: Request<RuntimeConfigRequest>,
+    ) -> Result<Response<RuntimeConfigResponse>, Status> {
+        Ok(Response::new(RuntimeConfigResponse {
+            linux: Some(LinuxRuntimeConfiguration {
+                cgroup_driver: CgroupDriver::Cgroupfs as i32,
+            }),
+        }))
+    }
+
+    async fn status(
+        &self,
+        request: Request<StatusRequest>,
+    ) -> Result<Response<StatusResponse>, Status> {
+        let verbose = request.get_ref().verbose;
+        // Engine calls go through `spawn_blocking` so the async loop never
+        // blocks on a lock or an I/O-bound engine probe (approved pattern,
+        // `architecture.md` §4.4.2).
+        let engine = self.engine.clone();
+        let (storage, damage) = tokio::task::spawn_blocking(move || {
+            (engine.storage_readonly(), engine.records_damage())
+        })
+        .await
+        .map_err(|e| Status::internal(format!("engine status probe failed: {e}")))?;
+
+        let runtime_ready = runtime_ready_condition(storage, &damage);
+        let network_ready = network_ready_condition();
+
+        let info: HashMap<String, String> = if verbose {
+            // Verbose is the only case where info is populated (approved
+            // semantics, `architecture.md` §4.6). Actual values only.
+            [
+                ("runtime_name".to_string(), "Kiri".to_string()),
+                (
+                    "runtime_version".to_string(),
+                    env!("CARGO_PKG_VERSION").to_string(),
+                ),
+                ("runtime_api_version".to_string(), "v1".to_string()),
+                ("cgroup_driver".to_string(), "CGROUPFS".to_string()),
+                ("cni".to_string(), "not-configured".to_string()),
+            ]
+            .into_iter()
+            .collect()
+        } else {
+            HashMap::new()
+        };
+
+        Ok(Response::new(StatusResponse {
+            status: Some(RuntimeStatus {
+                conditions: vec![runtime_ready, network_ready],
+            }),
+            info,
+            runtime_handlers: vec![RuntimeHandler {
+                name: String::new(),
+                features: Some(RuntimeHandlerFeatures {
+                    recursive_read_only_mounts: false,
+                    user_namespaces: false,
+                }),
+            }],
+            features: Some(RuntimeFeatures {
+                supplemental_groups_policy: false,
+                user_namespaces_host_network: false,
+                // Not advertised yet: the CRI Mount -> Engine translation
+                // (CRI `Mount.mount_options` words -> Kiri mount options) is
+                // not implemented. The Docker-side `volumes::mount_options`
+                // path does not prove CRI support — the CRI CreateContainer
+                // path does not touch it yet. M2.3 implements and tests the
+                // translation; only then may this be advertised as true.
+                mount_options: false,
+            }),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::cri::generated::runtime_v1::runtime_service_server::RuntimeService;
+    use crate::daemon::engine::boot_without_vm;
+
+    fn default_config() -> CriConfig {
+        CriConfig::from_value("").unwrap()
+    }
+
+    fn engine_fixture(name: &str) -> (std::path::PathBuf, Arc<Engine>) {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-runtime-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        let engine = boot_without_vm(&root);
+        (root, engine)
+    }
+
+    #[tokio::test]
+    async fn version_reports_exact_approved_fields() {
+        let (root, engine) = engine_fixture("version");
+        let _ = root;
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .version(Request::new(VersionRequest {
+                version: "0.1.0".into(),
+            }))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        assert_eq!(got.version, "0.1.0");
+        assert_eq!(got.runtime_name, "Kiri");
+        assert_eq!(got.runtime_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(got.runtime_api_version, "v1");
+    }
+
+    #[tokio::test]
+    async fn runtime_config_reports_cgroupfs() {
+        let (_root, engine) = engine_fixture("config");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .runtime_config(Request::new(RuntimeConfigRequest {}))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        let linux = got.linux.as_ref().unwrap();
+        assert_eq!(linux.cgroup_driver, CgroupDriver::Cgroupfs as i32);
+    }
+
+    #[test]
+    fn runtime_ready_condition_maps_actual_state() {
+        // Storage read-only wins over any damage message.
+        let c = runtime_ready_condition(Some("storage is read-only".into()), &["d1".into()]);
+        assert_eq!(c.r#type, "RuntimeReady");
+        assert!(!c.status);
+        assert_eq!(c.reason, "StorageReadonly");
+        assert_eq!(c.message, "storage is read-only");
+
+        // Containers.json damaged, storage fine.
+        let c = runtime_ready_condition(None, &["d1".into(), "d2".into()]);
+        assert!(!c.status);
+        assert_eq!(c.reason, "RecordsDamaged");
+        assert_eq!(c.message, "d1; d2");
+
+        // Healthy: engine booted, storage readable, no damage.
+        let c = runtime_ready_condition(None, &[]);
+        assert!(c.status);
+        assert_eq!(c.reason, "EngineReady");
+    }
+
+    #[test]
+    fn network_ready_is_false_before_cni() {
+        let c = network_ready_condition();
+        assert_eq!(c.r#type, "NetworkReady");
+        assert!(!c.status);
+        assert_eq!(c.reason, "CniNotConfigured");
+    }
+
+    #[tokio::test]
+    async fn status_returns_actual_conditions_and_empty_info() {
+        let (_root, engine) = engine_fixture("status");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .status(Request::new(StatusRequest { verbose: false }))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        let cond = &got.status.as_ref().unwrap().conditions;
+        assert_eq!(cond.len(), 2);
+        // Fresh temp store: not readonly, not damaged.
+        assert_eq!(cond[0].r#type, "RuntimeReady");
+        assert!(cond[0].status);
+        assert_eq!(cond[0].reason, "EngineReady");
+        assert_eq!(cond[1].r#type, "NetworkReady");
+        assert!(!cond[1].status);
+        assert!(got.info.is_empty());
+        let handlers = got.runtime_handlers.as_slice();
+        assert_eq!(handlers.len(), 1);
+        let features = handlers[0].features.as_ref().unwrap();
+        assert!(!features.recursive_read_only_mounts);
+        assert!(!features.user_namespaces);
+        let feats = got.features.as_ref().unwrap();
+        assert!(!feats.supplemental_groups_policy);
+        assert!(!feats.user_namespaces_host_network);
+        // Not advertised until the CRI Mount -> Engine translation
+        // (Mount.mount_options) is implemented and tested — see M2.3.
+        assert!(!feats.mount_options);
+    }
+
+    #[tokio::test]
+    async fn status_does_not_advertise_mount_options_yet() {
+        // `mount_options` is a capability: Kiri must only advertise it once
+        // the CRI CreateContainer path actually applies the requested OCI
+        // words (noexec/nodev/nosuid) to container mounts. M2.3 implements
+        // that translation and only then may the capability be advertised.
+        let (_root, engine) = engine_fixture("mount-options-capability");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .status(Request::new(StatusRequest { verbose: false }))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        let feats = got.features.as_ref().unwrap();
+        assert!(!feats.mount_options);
+    }
+
+    #[tokio::test]
+    async fn status_populates_info_only_when_verbose() {
+        let (_root, engine) = engine_fixture("verbose");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .status(Request::new(StatusRequest { verbose: true }))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        assert_eq!(
+            got.info.get("runtime_name").map(String::as_str),
+            Some("Kiri")
+        );
+        assert_eq!(
+            got.info.get("runtime_api_version").map(String::as_str),
+            Some("v1")
+        );
+        assert_eq!(
+            got.info.get("runtime_version").map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(
+            got.info.get("cgroup_driver").map(String::as_str),
+            Some("CGROUPFS")
+        );
+        assert_eq!(
+            got.info.get("cni").map(String::as_str),
+            Some("not-configured")
+        );
+    }
+
+    #[tokio::test]
+    async fn unsupported_rpc_defaults_to_unimplemented() {
+        let (_root, engine) = engine_fixture("unimplemented");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        // Directly drive the generated default method: every RPC except the
+        // three implemented ones must be UNIMPLEMENTED via the default stub.
+        let err = svc
+            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                config: None,
+                runtime_handler: String::new(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        let err = svc
+            .list_containers(Request::new(ListContainersRequest { filter: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn version_ignores_kubelet_version_input() {
+        // The RPC answers with the Kiri-pinned version regardless of the
+        // kubelet's requested version; the implemented RPC never errors.
+        let (_root, engine) = engine_fixture("ignore_input");
+        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let resp = svc
+            .version(Request::new(VersionRequest { version: "".into() }))
+            .await
+            .unwrap();
+        assert_eq!(resp.get_ref().version, "0.1.0");
+    }
+}

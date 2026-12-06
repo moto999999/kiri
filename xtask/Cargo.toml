@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tonic-prost-build = "0.14.9"
 
 [lints]
 workspace = true
