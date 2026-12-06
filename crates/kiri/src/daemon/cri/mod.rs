@@ -1,19 +1,22 @@
 //! Native Kubernetes CRI v1 gRPC server (`daemon/cri/`).
 //!
-//! M2.2 + M2.3a scope — **gRPC foundation plus the durable sandbox
-//! persistence/recovery foundation**. The two CRI services are registered on
-//! a dedicated Tokio thread (`server.rs`) and exactly the three lightweight
-//! RPCs (`RuntimeService/Version`, `RuntimeService/RuntimeConfig`,
-//! `RuntimeService/Status`) are implemented. Everything else — including all
-//! pod/container lifecycle RPCs — returns `tonic::Status::unimplemented`,
-//! and `mount_options` remains unadvertised. No CNI, no image operations.
+//! M2.2 + M2.3a + M2.3b scope — **gRPC foundation, the durable sandbox
+//! persistence/recovery foundation, and the five PodSandbox lifecycle
+//! RPCs**. The two CRI services are registered on a dedicated Tokio thread
+//! (`server.rs`). Implemented: the three lightweight RPCs
+//! (`RuntimeService/Version`, `RuntimeService/RuntimeConfig`,
+//! `RuntimeService/Status`) and the five PodSandbox lifecycle RPCs
+//! (`RunPodSandbox`, `StopPodSandbox`, `RemovePodSandbox`,
+//! `PodSandboxStatus`, `ListPodSandbox`). Everything else — including all
+//! container lifecycle RPCs — returns `tonic::Status::unimplemented`, and
+//! `mount_options` remains unadvertised. No CNI, no image operations.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
 //! override `KIRI_CRI_SANDBOX_IMAGE` with the default
 //! `registry.k8s.io/pause:3.10.2`. The resolution helper resolves exclusively
 //! through Kiri's local image Store — no pull, no annotation parsing — and
-//! is reserved for the lifecycle RPCs.
+//! backs the RunPodSandbox handler.
 //!
 //! `pod.rs` (M2.3a) is the durable persistence/recovery foundation:
 //! `sandboxes.json` (atomic tmp+rename save, corruption salvage, exactly
@@ -22,7 +25,12 @@
 //! state machine (`CREATING → READY → STOPPING → STOPPED → REMOVING →
 //! REMOVED`, terminal tombstones preserved), and a one-time recovery pass in
 //! `server.rs::serve_until_shutdown` (before the listener accepts
-//! requests). The lifecycle RPCs land at M2.3b/c/d.
+//! requests). `lifecycle.rs` (M2.3b) is the thin adapter over that
+//! foundation and the Engine: it validates the request, reserves the
+//! stable opaque CRI id, resolves + creates + starts the pause container
+//! (isolation or host networking, both through the same Engine path) and
+//! persists the Engine id + READY transition immediately after a
+//! successful start. Container lifecycle RPCs land at M2.3c/d.
 //!
 //! Design: `docs/native-cri/architecture.md` §3.2 (sandbox model), §4 (server/
 //! lifecycle/socket) and §4.8 (startup sequence), §4.6 (readiness reporting),
@@ -53,6 +61,7 @@
 pub(crate) mod config;
 pub(crate) mod generated;
 pub(crate) mod image;
+pub(crate) mod lifecycle;
 pub(crate) mod pod;
 pub(crate) mod runtime;
 pub(crate) mod server;

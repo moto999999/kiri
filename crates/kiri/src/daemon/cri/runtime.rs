@@ -75,11 +75,10 @@ fn network_ready_condition() -> RuntimeCondition {
 #[derive(Debug)]
 pub(crate) struct RuntimeServiceImpl {
     engine: Arc<Engine>,
-    // Reserved for the M2.3 lifecycle RPCs (RunPodSandbox / CreateContainer
-    // and the rest), which resolve the pause image and the workload image
-    // through this configuration. Captured and validated once in
-    // `daemon::run`, never re-read per RPC.
-    #[allow(dead_code)]
+    // Captured and validated once in `daemon::run`, never re-read per RPC.
+    // The M2.3b lifecycle RPCs resolve the pause image through this
+    // (`resolve_sandbox_image`); the M2.3c create-container path will
+    // resolve the workload image the same way.
     config: CriConfig,
     // Durable CRI sandbox records (M2.3a). The Status handler reports the
     // load-time damage as part of RuntimeReady; the lifecycle RPCs in M2.3b
@@ -88,6 +87,10 @@ pub(crate) struct RuntimeServiceImpl {
     // One-time diagnostics from the startup recovery pass, reported in
     // verbose status info so a crash recovery is visible without logs.
     recovery_diagnostics: Vec<String>,
+    // Per-sandbox coordination locks, keyed by stable CRI sandbox id. A
+    // put-then-lock dance before any lifecycle state mutation, held across
+    // the whole RPC's engine work — unrelated sandboxes stay independent.
+    sandbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl RuntimeServiceImpl {
@@ -102,7 +105,45 @@ impl RuntimeServiceImpl {
             config,
             pod_store,
             recovery_diagnostics,
+            sandbox_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The Engine, shared with the lifecycle handlers.
+    pub(crate) fn engine(&self) -> Arc<Engine> {
+        self.engine.clone()
+    }
+
+    /// The captured CRI configuration (pause image), read-only.
+    pub(crate) fn config(&self) -> &CriConfig {
+        &self.config
+    }
+
+    /// The durable sandbox store, mounted behind a lock shared with the
+    /// lifecycle handlers.
+    pub(crate) fn pod_store(&self) -> &Arc<Mutex<PodSandboxStore>> {
+        &self.pod_store
+    }
+
+    /// The per-sandbox coordination lock for `sandbox_id` — unrelated
+    /// sandboxes stay independent, and concurrent callers of the same
+    /// sandbox serialize. Held across the whole RPC's engine work (never
+    /// across the global store mutex, which is only held briefly to
+    /// persist intent/results).
+    pub(crate) fn sandbox_lock(&self, sandbox_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.sandbox_locks
+            .lock()
+            .map(|mut locks| {
+                locks
+                    .entry(sandbox_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            })
+            .unwrap_or_else(|e| {
+                // A poisoned lock map is unrecoverable: the caller will see
+                // the honest internal error from the lock, not a silent one.
+                panic!("sandbox lock map poisoned: {e}")
+            })
     }
 }
 
@@ -204,11 +245,46 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
                 // (CRI `Mount.mount_options` words -> Kiri mount options) is
                 // not implemented. The Docker-side `volumes::mount_options`
                 // path does not prove CRI support — the CRI CreateContainer
-                // path does not touch it yet. M2.3 implements and tests the
-                // translation; only then may this be advertised as true.
+                // path does not touch it yet. The translation lands at
+                // M2.3d; only then may this be advertised as true.
                 mount_options: false,
             }),
         }))
+    }
+
+    async fn run_pod_sandbox(
+        &self,
+        request: Request<RunPodSandboxRequest>,
+    ) -> Result<Response<RunPodSandboxResponse>, Status> {
+        self.run_pod_sandbox(request.into_inner()).await
+    }
+
+    async fn stop_pod_sandbox(
+        &self,
+        request: Request<StopPodSandboxRequest>,
+    ) -> Result<Response<StopPodSandboxResponse>, Status> {
+        self.stop_pod_sandbox(request.into_inner()).await
+    }
+
+    async fn remove_pod_sandbox(
+        &self,
+        request: Request<RemovePodSandboxRequest>,
+    ) -> Result<Response<RemovePodSandboxResponse>, Status> {
+        self.remove_pod_sandbox(request.into_inner()).await
+    }
+
+    async fn pod_sandbox_status(
+        &self,
+        request: Request<PodSandboxStatusRequest>,
+    ) -> Result<Response<PodSandboxStatusResponse>, Status> {
+        self.pod_sandbox_status(request.into_inner()).await
+    }
+
+    async fn list_pod_sandbox(
+        &self,
+        request: Request<ListPodSandboxRequest>,
+    ) -> Result<Response<ListPodSandboxResponse>, Status> {
+        self.list_pod_sandbox(request.into_inner()).await
     }
 }
 
@@ -381,17 +457,18 @@ mod tests {
         let (root, engine) = engine_fixture("unimplemented");
         let svc = test_impl(&root, engine);
         // Directly drive the generated default method: every RPC except the
-        // three implemented ones must be UNIMPLEMENTED via the default stub.
+        // eight implemented ones must be UNIMPLEMENTED via the default stub.
         let err = svc
-            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
-                config: None,
-                runtime_handler: String::new(),
-            }))
+            .list_containers(Request::new(ListContainersRequest { filter: None }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
         let err = svc
-            .list_containers(Request::new(ListContainersRequest { filter: None }))
+            .create_container(Request::new(CreateContainerRequest {
+                pod_sandbox_id: String::new(),
+                config: None,
+                sandbox_config: None,
+            }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);

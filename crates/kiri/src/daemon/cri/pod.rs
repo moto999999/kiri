@@ -50,6 +50,18 @@ const STORE_VERSION: u32 = 1;
 /// checks it for consistency.
 pub(crate) const SANDBOX_LABEL: &str = "dev.kiri.sandbox.id";
 
+/// Ownership marker label a pause (sandbox) container carries, tying it to
+/// the CRI PodSandbox lifecycle. Recovery checks **both** labels before it
+/// associates a container with a record — a container whose sandbox id
+/// matches but whose ownership marker is missing or wrong is never
+/// adopted. The value is fixed (`OWNER_POD_SANDBOX`) so a container with a
+/// matching id but a wrong marker (e.g. a workload container) is never
+/// associated.
+pub(crate) const OWNER_LABEL: &str = "dev.kiri.cri.owner";
+
+/// The value of `OWNER_LABEL` on a pause container.
+pub(crate) const OWNER_POD_SANDBOX: &str = "pod-sandbox";
+
 /// The durable lifecycle states of a sandbox record (and, in the same
 /// shape, a workload-container record).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +111,11 @@ pub(crate) fn new_cri_id() -> String {
 pub(crate) struct DnsConfigRecord {
     pub(crate) nameservers: Vec<String>,
     pub(crate) searches: Vec<String>,
+    /// Resolved DNS options (`dns_config.options` in the CRI proto), kept
+    /// for honest record round-trips — the Engine at M2.3 does not apply
+    /// them (no CNI).
+    #[serde(default)]
+    pub(crate) options: Vec<String>,
 }
 
 /// A host port mapping, stored for reference — not applied at M2.3 (no CNI;
@@ -165,6 +182,17 @@ pub(crate) struct ContainerRecord {
     pub(crate) exit_code: i32,
 }
 
+/// Normalized namespace modes, persisted with the sandbox record so the
+/// status handler can report them honestly. Only the POD(0)/NODE(2) values
+/// can reach this record — anything else is rejected at translation time
+/// (M2.3b), so the record never holds an unsupported mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NamespaceOptionsRecord {
+    pub(crate) network: i32,
+    pub(crate) pid: i32,
+    pub(crate) ipc: i32,
+}
+
 /// What `sandboxes.json` holds for one pod sandbox — including its workload
 /// association — with lifecycle state preserved for crash recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +215,20 @@ pub(crate) struct PodSandboxRecord {
     pub(crate) state: RecordState,
     /// Unix nanoseconds.
     pub(crate) created_ns: u64,
+    /// The runtime handler the request carried (empty selects the default).
+    #[serde(default)]
+    pub(crate) runtime_handler: String,
+    /// The cgroup parent the kubelet passes for the sandbox. Kiri does not
+    /// enforce per-pod cgroups at M2.3, so this is **recorded, never
+    /// applied** — kept on the record so it is never silently dropped
+    /// (design §3.7, risks.md R10: the cgroup-parent mapping is a future
+    /// per-pod-cgroup design question).
+    #[serde(default)]
+    pub(crate) cgroup_parent: String,
+    /// The normalized namespace modes the sandbox was created with —
+    /// reported in the status handler, never re-parsed from the config.
+    #[serde(default)]
+    pub(crate) namespace_options: Option<NamespaceOptionsRecord>,
     /// The workload association — persisted with the sandbox so a crash
     /// between CreateContainer and Engine create is recoverable, and a
     /// retry never creates a duplicate pause container.
@@ -255,6 +297,40 @@ fn unique_corrupt_path(path: &Path) -> PathBuf {
         }
     }
     unreachable!("a unique corrupt path always exists")
+}
+
+/// The outcome of scanning for a pause container carrying both ownership
+/// labels: none, exactly one (with the Engine's status), or more than one
+/// (ambiguous — never adopted).
+#[derive(Debug)]
+enum PauseMatch {
+    None,
+    Unique(String, Status),
+    Ambiguous,
+}
+
+/// Scans the Engine for a container carrying BOTH the sandbox id label and
+/// the ownership marker label. Only a unique, confidently associated
+/// container is returned — ambiguity is reported, never guessed.
+fn find_pause_by_labels(engine: &Engine, sandbox_id: &str) -> PauseMatch {
+    let matches: Vec<(String, Status)> = engine.each(|c| {
+        let labels = &c.spec.labels;
+        let id_ok = labels.get(SANDBOX_LABEL).and_then(|v| v.as_str()) == Some(sandbox_id);
+        let owner_ok = labels.get(OWNER_LABEL).and_then(|v| v.as_str()) == Some(OWNER_POD_SANDBOX);
+        if id_ok && owner_ok {
+            Some((c.id.clone(), c.status))
+        } else {
+            None
+        }
+    });
+    match matches.len() {
+        0 => PauseMatch::None,
+        1 => {
+            let (id, status) = matches.into_iter().next().expect("one match");
+            PauseMatch::Unique(id, status)
+        }
+        _ => PauseMatch::Ambiguous,
+    }
 }
 
 /// The durable CRI records, loaded once at server start and kept in memory
@@ -480,7 +556,13 @@ impl PodSandboxStore {
     /// - never fabricates READY for a sandbox whose pause was never real;
     /// - never deletes a container it cannot confidently associate;
     /// - never creates a duplicate pause container — the reservation record
-    ///   exists before Engine create, so a retry sees it.
+    ///   exists before Engine create, so a retry sees it;
+    /// - adopts the pause created inside the crash window (CREATING
+    ///   persisted, Engine create/start succeeded, crash before the Engine
+    ///   ID was persisted) ONLY when it carries BOTH ownership labels and
+    ///   is uniquely identifiable — never on guessed names, timestamps or
+    ///   partial label matches; never tombstones a real container; never
+    ///   adopts on ambiguity.
     pub(crate) fn recover(&mut self, engine: &Engine) -> Vec<String> {
         let mut diagnostics = Vec::new();
         for i in 0..self.sandboxes.len() {
@@ -505,14 +587,21 @@ impl PodSandboxStore {
                             .get(SANDBOX_LABEL)
                             .and_then(|v| v.as_str())
                             .map(|text| text.to_string()),
+                        c.spec
+                            .labels
+                            .get(OWNER_LABEL)
+                            .and_then(|v| v.as_str())
+                            .map(|text| text.to_string()),
                     )
                 }) {
-                    Ok((status, label)) => {
-                        let label_matches = label.as_deref() == Some(sandbox_id.as_str());
+                    Ok((status, label, owner)) => {
+                        let label_matches = label.as_deref() == Some(sandbox_id.as_str())
+                            && owner.as_deref() == Some(OWNER_POD_SANDBOX);
                         if !label_matches {
                             diagnostics.push(format!(
-                                "sandbox {sandbox_id}: pause container {pause_id} has mismatched {SANDBOX_LABEL:?} label (expected {sandbox_id:?}, found {actual:?}); record left untouched",
-                                actual = label.as_deref().unwrap_or("<none>")
+                                "sandbox {sandbox_id}: pause container {pause_id} has mismatched {SANDBOX_LABEL:?} label (expected {sandbox_id:?}, found {actual:?}), or is missing/misset {OWNER_LABEL:?} ownership marker (expected {OWNER_POD_SANDBOX:?}, found {owner_actual:?}); record left untouched",
+                                actual = label.as_deref().unwrap_or("<none>"),
+                                owner_actual = owner.as_deref().unwrap_or("<none>")
                             ));
                         } else if record_state == RecordState::Creating && status == Status::Running
                         {
@@ -557,15 +646,46 @@ impl PodSandboxStore {
                 },
                 None => match record_state {
                     RecordState::Creating => {
-                        if has_real_workload {
-                            diagnostics.push(format!(
-                                "sandbox {sandbox_id}: pause container never reached Engine create but live workload container(s) exist; record left untouched in CREATING"
-                            ));
-                        } else {
-                            diagnostics.push(format!(
-                                "sandbox {sandbox_id}: never reached Engine create (no pause container); tombstoned as REMOVED"
-                            ));
-                            self.sandboxes[i].state = RecordState::Removed;
+                        // Crash window: the pause was created and started but
+                        // the crash happened before the Engine ID was persisted
+                        // and the record advanced past CREATING. Adopt the
+                        // pause only when it is confidently associated (both
+                        // ownership labels, uniquely); never tombstone or
+                        // guess.
+                        match find_pause_by_labels(engine, &sandbox_id) {
+                            PauseMatch::Ambiguous => {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: multiple pause containers match both ownership labels; record left untouched in CREATING"
+                                ));
+                            }
+                            PauseMatch::Unique(pause_id, status) => {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container {pause_id} created but never persisted (crash window); recovered from ownership labels"
+                                ));
+                                self.sandboxes[i].pause_container_id = Some(pause_id.clone());
+                                if status == Status::Running {
+                                    self.sandboxes[i].state = RecordState::Ready;
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: pause container is running; advanced CREATING to READY"
+                                    ));
+                                } else {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: pause container {pause_id} exists but is not running (status {status:?}); record left in CREATING"
+                                    ));
+                                }
+                            }
+                            PauseMatch::None => {
+                                if has_real_workload {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: pause container never reached Engine create but live workload container(s) exist; record left untouched in CREATING"
+                                    ));
+                                } else {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: never reached Engine create (no pause container); tombstoned as REMOVED"
+                                    ));
+                                    self.sandboxes[i].state = RecordState::Removed;
+                                }
+                            }
                         }
                     }
                     _ => {
@@ -668,6 +788,7 @@ mod tests {
             dns_config: Some(DnsConfigRecord {
                 nameservers: vec!["10.96.0.10".to_string()],
                 searches: vec!["default.svc.cluster.local".to_string()],
+                options: vec!["ndots:2".to_string()],
             }),
             port_mappings: vec![PortMappingRecord {
                 protocol: "TCP".to_string(),
@@ -679,6 +800,13 @@ mod tests {
             annotations: BTreeMap::from([("a".to_string(), "b".to_string())]),
             state: RecordState::Ready,
             created_ns: unix_ns(),
+            runtime_handler: String::new(),
+            cgroup_parent: "kiri/default/web-abc123".to_string(),
+            namespace_options: Some(NamespaceOptionsRecord {
+                network: 0,
+                pid: 0,
+                ipc: 0,
+            }),
             workload_containers: vec![container_record("container-1")],
         }
     }
@@ -1020,7 +1148,10 @@ mod tests {
 
     fn live_container(engine: &Engine, name: &str, label: Option<&str>) -> String {
         let labels = match label {
-            Some(id) => serde_json::json!({ SANDBOX_LABEL: id }),
+            Some(id) => serde_json::json!({
+                SANDBOX_LABEL: id,
+                OWNER_LABEL: OWNER_POD_SANDBOX,
+            }),
             None => serde_json::json!({}),
         };
         let spec: crate::daemon::engine::Spec =

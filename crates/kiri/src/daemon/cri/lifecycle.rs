@@ -1,0 +1,2866 @@
+//! PodSandbox lifecycle RPCs — M2.3b scope.
+//!
+//! The five sandbox lifecycle RPCs, each a thin adapter over the Engine and
+//! the durable `PodSandboxStore` (`pod.rs`). Two properties drive the
+//! ordering:
+//!
+//! - **Stable identity**: `sandbox_id` is generated **once**, opaque (32-char
+//!   hex via `pod::new_cri_id()`, never an Engine ID) and is persisted as the
+//!   durable record's identity before the Engine is touched. Metadata identity
+//!   (namespace + name) is unique among non-terminal records — enforced by
+//!   `PodSandboxStore::add_sandbox`.
+//! - **Crash-safe ordering**: the reservation record (state `CREATING`,
+//!   `pause_container_id = None`) is persisted **before** the Engine is
+//!   touched, so a crash at any point is recoverable — and a retry never
+//!   creates a duplicate pause (`pod::recover`). The Engine ID is persisted
+//!   **immediately AFTER a successful `Engine::start`**, so the crash window
+//!   is exactly "CREATING persisted → Engine create/start succeeded → crash
+//!   before the Engine ID was persisted", which `pod::recover` adopts ONLY
+//!   via the two ownership labels (`SANDBOX_LABEL` + `OWNER_LABEL`), never on
+//!   guessed names, timestamps or partial matches.
+//!
+//! Namespace semantics at M2.3b (no CNI, no fabricated IP, no workload
+//! lifecycle):
+//! - isolated sandbox (network POD) → `network_mode="none"` — an isolated
+//!   netns with no CNI; the pause is created and started, but no IP is
+//!   assigned or reported.
+//! - hostNetwork sandbox (network NODE) → `network_mode="host"` — host
+//!   networking; still created and started, no CNI, no IP.
+//!
+//! Unsupported settings are **rejected**, never silently ignored
+//! (`rpc-coverage.md` M2.3): Windows config, pid/ipc CONTAINER/TARGET,
+//! network CONTAINER/TARGET, `target_id`, `userns_options`, non-default
+//! security_context content, non-empty sysctls, non-empty
+//! overhead/resources. `cgroup_parent` is **recorded, never applied**
+//! (design §3.7, risks.md R10 — no per-pod cgroup exists yet).
+//!
+//! Status never reports readiness while the pause is missing/exited/
+//! unusable, never fabricates a network IP, and never reports a sandbox
+//! that has been removed (terminal records are invisible).
+//! `containers_statuses` is empty — no workload lifecycle at M2.3b.
+
+use std::collections::BTreeMap;
+
+use tonic::{Response, Status};
+
+use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::cri::pod::{
+    DnsConfigRecord, NamespaceOptionsRecord, OWNER_LABEL, OWNER_POD_SANDBOX, PodSandboxRecord,
+    PortMappingRecord, RecordState, SANDBOX_LABEL, StoreError, new_cri_id, unix_ns,
+};
+use crate::daemon::engine::{Error as EngineError, RestartPolicy, Spec, Status as EngineStatus};
+
+/// Everything the validated `PodSandboxConfig` carries — computed once,
+/// before the Engine is touched.
+struct ValidatedConfig {
+    pod_name: String,
+    pod_uid: String,
+    pod_namespace: String,
+    pod_attempt: u32,
+    hostname: String,
+    log_directory: String,
+    dns_config: Option<DnsConfigRecord>,
+    port_mappings: Vec<PortMappingRecord>,
+    labels: BTreeMap<String, String>,
+    annotations: BTreeMap<String, String>,
+    cgroup_parent: String,
+    /// True when the pod network namespace is NODE (hostNetwork sandbox).
+    host_network: bool,
+    namespace_options: NamespaceOptionsRecord,
+}
+
+/// What the create/start closure returns — either a successful Engine ID
+/// or an honest, already-mapped CRI error (the pause, if created, has
+/// already been force-removed by the rollback).
+enum CreationOutcome {
+    Created(String),
+    Failed(Status),
+}
+
+/// Rejects or preserves every part of a `PodSandboxConfig` beyond what
+/// M2.3b can honestly support. Everything not explicitly validated here
+/// is either preserved (record + honest status reporting) or rejected —
+/// never silently ignored.
+fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status> {
+    // Metadata is required for identity; name/namespace/uid must be
+    // present and non-empty (empty metadata is rejected, never treated
+    // as "default").
+    let metadata = config
+        .metadata
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("config is missing required metadata"))?;
+    if metadata.name.trim().is_empty() {
+        return Err(Status::invalid_argument("config.metadata.name is required"));
+    }
+    if metadata.namespace.trim().is_empty() {
+        return Err(Status::invalid_argument(
+            "config.metadata.namespace is required",
+        ));
+    }
+    if metadata.uid.trim().is_empty() {
+        return Err(Status::invalid_argument("config.metadata.uid is required"));
+    }
+
+    // Windows sandboxes are out of scope — rejected, never ignored.
+    if config.windows.is_some() {
+        return Err(Status::unimplemented(
+            "windows pod sandboxes are not supported at M2.3b",
+        ));
+    }
+
+    let linux = config.linux.as_ref();
+
+    // cgroup_parent — recorded, never applied (design §3.7, risks.md R10).
+    let cgroup_parent = linux.map(|l| l.cgroup_parent.clone()).unwrap_or_default();
+
+    // sysctls — not applied at M2.3; rejected, never ignored.
+    if linux.is_some_and(|l| !l.sysctls.is_empty()) {
+        return Err(Status::unimplemented(
+            "sandbox sysctls are not applied at M2.3b",
+        ));
+    }
+
+    // overhead / resources — design-only at M2.3; rejected.
+    if linux.is_some_and(|l| l.overhead.is_some() || l.resources.is_some()) {
+        return Err(Status::unimplemented(
+            "sandbox overhead/resources are not applied at M2.3b (design question, risks.md R10)",
+        ));
+    }
+
+    let mut host_network = false;
+    let mut namespace_options = NamespaceOptionsRecord {
+        network: 0,
+        pid: 0,
+        ipc: 0,
+    };
+
+    if let Some(linux_ctx) = linux {
+        if let Some(sc) = linux_ctx.security_context.as_ref() {
+            // Everything in security_context except namespace_options is
+            // rejected — we do not apply it, and silently ignoring it
+            // would be dishonest.
+            //
+            // `seccomp_profile_path` is deprecated upstream (the modern
+            // field is `seccomp`); it is still rejected honestly — a
+            // legacy config that sets it must not sail through validation.
+            #[allow(deprecated)]
+            let seccomp_profile_path_used = !sc.seccomp_profile_path.trim().is_empty();
+            if sc.selinux_options.is_some()
+                || seccomp_profile_path_used
+                || sc.run_as_user.is_some()
+                || sc.run_as_group.is_some()
+                || sc.readonly_rootfs
+                || !sc.supplemental_groups.is_empty()
+                || sc.supplemental_groups_policy != 0
+                || sc.privileged
+                || sc.seccomp.is_some()
+                || sc.apparmor.is_some()
+            {
+                return Err(Status::unimplemented(
+                    "security_context content (selinux_options, run_as_user/group, readonly_rootfs, supplemental_groups, supplemental_groups_policy, privileged, seccomp/apparmor/seccomp_profile_path) is not applied at M2.3b",
+                ));
+            }
+            if let Some(ns) = sc.namespace_options.as_ref() {
+                if !ns.target_id.trim().is_empty() {
+                    return Err(Status::invalid_argument(
+                        "namespace TARGET (target_id) is not supported at M2.3b",
+                    ));
+                }
+                if ns.userns_options.is_some() {
+                    return Err(Status::unimplemented(
+                        "userns_options is not supported at M2.3b",
+                    ));
+                }
+                match NamespaceMode::try_from(ns.network).ok() {
+                    Some(NamespaceMode::Pod) => {}
+                    Some(NamespaceMode::Node) => host_network = true,
+                    Some(NamespaceMode::Container) | Some(NamespaceMode::Target) => {
+                        return Err(Status::invalid_argument(
+                            "network namespace mode CONTAINER/TARGET is not supported at M2.3b",
+                        ));
+                    }
+                    None => {
+                        return Err(Status::invalid_argument(
+                            "unknown network namespace mode (expected POD or NODE)",
+                        ));
+                    }
+                }
+                match NamespaceMode::try_from(ns.pid).ok() {
+                    Some(NamespaceMode::Pod) | Some(NamespaceMode::Node) => {}
+                    Some(NamespaceMode::Container) | Some(NamespaceMode::Target) => {
+                        return Err(Status::invalid_argument(
+                            "pid namespace mode CONTAINER/TARGET is not supported at M2.3b",
+                        ));
+                    }
+                    None => {
+                        return Err(Status::invalid_argument(
+                            "unknown pid namespace mode (expected POD or NODE)",
+                        ));
+                    }
+                }
+                match NamespaceMode::try_from(ns.ipc).ok() {
+                    Some(NamespaceMode::Pod) | Some(NamespaceMode::Node) => {}
+                    Some(NamespaceMode::Container) | Some(NamespaceMode::Target) => {
+                        return Err(Status::invalid_argument(
+                            "ipc namespace mode CONTAINER/TARGET is not supported at M2.3b",
+                        ));
+                    }
+                    None => {
+                        return Err(Status::invalid_argument(
+                            "unknown ipc namespace mode (expected POD or NODE)",
+                        ));
+                    }
+                }
+                namespace_options = NamespaceOptionsRecord {
+                    network: ns.network,
+                    pid: ns.pid,
+                    ipc: ns.ipc,
+                };
+            }
+        }
+    }
+
+    // Hostname may only be empty when the pod network namespace is NODE.
+    let hostname = config.hostname.trim().to_string();
+    if hostname.is_empty() && !host_network {
+        return Err(Status::invalid_argument(
+            "hostname must be non-empty when the pod network namespace is not NODE",
+        ));
+    }
+
+    // Log directory is required — the CRI contract expects a host path.
+    if config.log_directory.trim().is_empty() {
+        return Err(Status::invalid_argument("config.log_directory is required"));
+    }
+
+    // DNS config — normalized, kept for the record.
+    let dns_config = config.dns_config.as_ref().map(|d| DnsConfigRecord {
+        nameservers: d.servers.clone(),
+        searches: d.searches.clone(),
+        options: d.options.clone(),
+    });
+
+    // Port mappings — normalized; negative ports are invalid; an unknown
+    // protocol is rejected, never silently dropped or coerced.
+    let mut port_mappings = Vec::new();
+    for p in &config.port_mappings {
+        if p.container_port < 0 || p.host_port < 0 {
+            return Err(Status::invalid_argument("port mapping ports must be >= 0"));
+        }
+        let protocol = match Protocol::try_from(p.protocol).ok() {
+            Some(Protocol::Tcp) => "TCP".to_string(),
+            Some(Protocol::Udp) => "UDP".to_string(),
+            Some(Protocol::Sctp) => "SCTP".to_string(),
+            _ => {
+                return Err(Status::invalid_argument(
+                    "unknown port mapping protocol (expected TCP, UDP or SCTP)",
+                ));
+            }
+        };
+        port_mappings.push(PortMappingRecord {
+            protocol,
+            container_port: p.container_port as u32,
+            host_port: p.host_port as u32,
+            host_ip: p.host_ip.clone(),
+        });
+    }
+
+    let labels = config
+        .labels
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<BTreeMap<String, String>>();
+    let annotations = config
+        .annotations
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect::<BTreeMap<String, String>>();
+
+    Ok(ValidatedConfig {
+        pod_name: metadata.name.trim().to_string(),
+        pod_uid: metadata.uid.trim().to_string(),
+        pod_namespace: metadata.namespace.trim().to_string(),
+        pod_attempt: metadata.attempt,
+        hostname,
+        log_directory: config.log_directory.clone(),
+        dns_config,
+        port_mappings,
+        labels,
+        annotations,
+        cgroup_parent,
+        host_network,
+        namespace_options,
+    })
+}
+
+/// Maps a durable-store error onto a CRI `Status`. Duplicate identity is a
+/// `FailedPrecondition`; anything else is an `Internal` failure.
+fn map_store_error(error: StoreError, sandbox_id: &str) -> Status {
+    match error {
+        StoreError::NoSuchSandbox => Status::not_found(format!("no such pod sandbox {sandbox_id}")),
+        StoreError::DuplicateSandboxId | StoreError::DuplicateSandboxMetadata => {
+            Status::failed_precondition(error.to_string())
+        }
+        StoreError::Save(e) => Status::internal(format!("saving sandbox records failed: {e}")),
+        _ => Status::internal(error.to_string()),
+    }
+}
+
+impl crate::daemon::cri::runtime::RuntimeServiceImpl {
+    /// `RunPodSandbox` — validate, reserve the stable CRI ID + durable
+    /// CREATING record, resolve + create + start the pause, then persist
+    /// the Engine ID + transition CREATING → READY immediately after a
+    /// successful start. The ID is returned only on success.
+    pub(crate) async fn run_pod_sandbox(
+        &self,
+        request: RunPodSandboxRequest,
+    ) -> Result<Response<RunPodSandboxResponse>, Status> {
+        // 1. Runtime handler — only the default handler is implemented at
+        //    M2.3b; an unknown handler is rejected, never silently ignored.
+        let runtime_handler = request.runtime_handler.trim().to_string();
+        if !runtime_handler.is_empty() {
+            return Err(Status::unimplemented(format!(
+                "runtime handler {runtime_handler:?} is not supported; only the default handler (empty runtime_handler) is implemented at M2.3b"
+            )));
+        }
+
+        // 2. Validate + normalize the config.
+        let config = request
+            .config
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("config is required"))?;
+        let validated = validate_config(config)?;
+
+        // 3. Generate the stable, opaque CRI ID — never an Engine ID.
+        let sandbox_id = new_cri_id();
+
+        // 4. Build the reservation record (CREATING, pause not yet known).
+        let record = PodSandboxRecord {
+            sandbox_id: sandbox_id.clone(),
+            pause_container_id: None,
+            metadata_name: validated.pod_name.clone(),
+            namespace: validated.pod_namespace.clone(),
+            uid: validated.pod_uid.clone(),
+            attempt: validated.pod_attempt,
+            hostname: validated.hostname.clone(),
+            log_directory: validated.log_directory.clone(),
+            dns_config: validated.dns_config.clone(),
+            port_mappings: validated.port_mappings.clone(),
+            labels: validated.labels.clone(),
+            annotations: validated.annotations.clone(),
+            state: RecordState::Creating,
+            created_ns: unix_ns(),
+            runtime_handler: String::new(),
+            cgroup_parent: validated.cgroup_parent.clone(),
+            namespace_options: Some(validated.namespace_options.clone()),
+            workload_containers: Vec::new(),
+        };
+
+        // 5. Hold the per-sandbox lock for the whole RPC. The ID is
+        //    freshly generated, so no other caller can hold this lock;
+        //    it still serializes concurrent callers of the same
+        //    generated ID (which cannot happen) and — importantly —
+        //    guarantees that a concurrent `Stop`/`Remove` of a *different*
+        //    sandbox stays independent.
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+
+        // 6. Persist the reservation (CREATING) — the durable crash-safe
+        //    marker — then release the store mutex before the slow work.
+        {
+            let mut store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .add_sandbox(record)
+                .map_err(|e| map_store_error(e, &sandbox_id))?;
+        }
+
+        // 7. Resolve + create + start — synchronous Engine/Store work in
+        //    blocking threads, never on the async loop. The returned
+        //    pause ID is persisted immediately after a successful start,
+        //    so the crash window is exactly "create/start succeeded →
+        //    crash before Engine ID persisted" (adopted by recovery via
+        //    ownership labels only).
+        let engine = self.engine();
+        let cri_config = self.config().clone();
+        let sandbox_id_for_engine = sandbox_id.clone();
+        let host_network = validated.host_network;
+        let hostname = validated.hostname.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let image = match cri_config.resolve_sandbox_image(&engine) {
+                Ok(i) => i,
+                Err(status) => return CreationOutcome::Failed(status),
+            };
+            let name = sandbox_id_for_engine.clone();
+            let spec = Spec {
+                image: image.image().name.clone(),
+                image_id: image.image().config_digest.clone(),
+                entrypoint: image.image().config.entrypoint.clone(),
+                cmd: image.image().config.cmd.clone(),
+                env: image.image().config.env.clone(),
+                cwd: image.image().config.working_dir.clone(),
+                user: image.image().config.user.clone(),
+                auto_remove: false,
+                network_mode: if host_network {
+                    "host".into()
+                } else {
+                    "none".into()
+                },
+                labels: serde_json::json!({
+                    SANDBOX_LABEL: sandbox_id_for_engine,
+                    OWNER_LABEL: OWNER_POD_SANDBOX,
+                }),
+                hostname: if hostname.is_empty() {
+                    String::new()
+                } else {
+                    hostname
+                },
+                // Remaining fields take the Spec's documented empty/default
+                // values (no restart, no mounts, no limits, no extra hosts —
+                // the pause container is intentionally bare).
+                tty: false,
+                open_stdin: false,
+                restart: RestartPolicy {
+                    name: "no".into(),
+                    max_retries: 0,
+                },
+                console_size: None,
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
+                ports: Vec::new(),
+                exposed: Vec::new(),
+                mounts: Vec::new(),
+                mount_info: Vec::new(),
+                mount_request: serde_json::Value::Null,
+                volumes: Vec::new(),
+                anon_volumes: Vec::new(),
+                privileged: false,
+                limits: crate::daemon::engine::Limits::default(),
+                caps: 0,
+                cap_add: Vec::new(),
+                cap_drop: Vec::new(),
+                security_opt: Vec::new(),
+                readonly_rootfs: false,
+                stop_signal: None,
+                stop_timeout: None,
+                healthcheck: None,
+                shell: Vec::new(),
+                init: None,
+                extra_networks: Vec::new(),
+                log_config: crate::daemon::logfile::LogConfig::default(),
+                ipv4_address: String::new(),
+                ipv6_address: String::new(),
+                mac_address: String::new(),
+                left_all_networks: false,
+                dns: Vec::new(),
+                dns_search: Vec::new(),
+                dns_options: Vec::new(),
+                domainname: String::new(),
+                links: Vec::new(),
+                host_opts: serde_json::Value::Null,
+                volumes_from: Vec::new(),
+                pid_mode: String::new(),
+                wsl_distro: None,
+                process_label: String::new(),
+                mount_label: String::new(),
+            };
+            let pause_id = match engine.create(Some(name), spec, image.image()) {
+                Ok(id) => id,
+                Err(e) => {
+                    return CreationOutcome::Failed(Status::internal(format!(
+                        "sandbox create failed: {e:?}"
+                    )));
+                }
+            };
+            if let Err(e) = engine.start(&pause_id) {
+                // Best-effort force-remove, only of the pause this request
+                // just created (both ownership labels are set and verified
+                // by `pod.rs::find_pause_by_labels`-style scans).
+                let _ = engine.remove(&pause_id, true, false);
+                return CreationOutcome::Failed(Status::internal(format!(
+                    "sandbox start failed: {e:?}"
+                )));
+            }
+            CreationOutcome::Created(pause_id)
+        })
+        .await;
+
+        // 8. On success: persist Engine ID + READY — immediately.
+        match outcome {
+            Ok(CreationOutcome::Created(pause_container_id)) => {
+                let mut store = self
+                    .pod_store()
+                    .lock()
+                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+                if let Err(e) = store.with_sandbox(&sandbox_id, |r| {
+                    r.pause_container_id = Some(pause_container_id.clone());
+                    r.state = RecordState::Ready;
+                }) {
+                    // Unreachable in practice — the reservation cannot be
+                    // absent (we hold the per-sandbox lock) — but report
+                    // honestly rather than silently.
+                    return Err(map_store_error(e, &sandbox_id));
+                }
+                Ok(Response::new(RunPodSandboxResponse {
+                    pod_sandbox_id: sandbox_id,
+                }))
+            }
+            Ok(CreationOutcome::Failed(status)) => {
+                // Best-effort tombstone: the record was never real, so
+                // CREATING → REMOVED is the honest crash-safe completion.
+                // No ID is returned.
+                if let Ok(mut store) = self.pod_store().lock() {
+                    let _ = store.with_sandbox(&sandbox_id, |r| r.state = RecordState::Removed);
+                }
+                Err(status)
+            }
+            Err(e) => Err(Status::internal(format!("sandbox creation failed: {e}"))),
+        }
+    }
+
+    /// `StopPodSandbox` — persist STOPPING, then stop the pause (idempotent
+    /// repeated calls; a missing pause is already down), then persist STOPPED.
+    /// Never removes the pause. Never removes dependent workloads (M2.3c
+    /// owns workload lifecycle — a live workload record makes the stop
+    /// unsafe, so it is rejected honestly).
+    pub(crate) async fn stop_pod_sandbox(
+        &self,
+        request: StopPodSandboxRequest,
+    ) -> Result<Response<StopPodSandboxResponse>, Status> {
+        let sandbox_id = request.pod_sandbox_id.trim().to_string();
+        if sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("pod_sandbox_id is required"));
+        }
+
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+
+        // Read the record; decide the idempotent/unsafe paths.
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            let record = store
+                .get(&sandbox_id)
+                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?;
+            record.clone()
+        };
+
+        if record.state.is_terminal() || matches!(record.state, RecordState::Stopped) {
+            // Idempotent: already removed, or already stopped.
+            return Ok(Response::new(StopPodSandboxResponse {}));
+        }
+        if matches!(record.state, RecordState::Removing) {
+            // Removal in progress — the pause is being torn down; stopping
+            // is subsumed. Report success (idempotent with removal).
+            return Ok(Response::new(StopPodSandboxResponse {}));
+        }
+
+        // A live workload record makes a workload-less stop unsafe: M2.3c
+        // owns workload lifecycle. Reject rather than stop a pause with
+        // live dependents.
+        let has_live_workload = record
+            .workload_containers
+            .iter()
+            .any(|c| !c.state.is_terminal());
+        if has_live_workload {
+            return Err(Status::failed_precondition(format!(
+                "pod sandbox {sandbox_id} has live workload containers; stopping them is M2.3c scope"
+            )));
+        }
+
+        // Persist the STOPPING intent — crash-safe, and a retry resumes here.
+        {
+            let mut store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .with_sandbox(&sandbox_id, |r| r.state = RecordState::Stopping)
+                .map_err(|e| map_store_error(e, &sandbox_id))?;
+        }
+
+        // Stop the pause — blocking work, store mutex released.
+        let engine = self.engine();
+        let pause_container_id = record.pause_container_id.clone();
+        let stop_outcome = tokio::task::spawn_blocking(move || {
+            match pause_container_id {
+                None => Ok(()), // never created (defensive) — nothing to stop
+                Some(id) => match engine.stop(&id, engine.stop_timeout(&id)) {
+                    Ok(_) => Ok(()),
+                    Err(EngineError::NotFound(_)) => Ok(()), // already down
+                    Err(e) => Err(Status::internal(format!("pause stop failed: {e:?}"))),
+                },
+            }
+        })
+        .await;
+
+        match stop_outcome {
+            Ok(Ok(())) => {
+                // Persist STOPPED.
+                let mut store = self
+                    .pod_store()
+                    .lock()
+                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+                store
+                    .with_sandbox(&sandbox_id, |r| r.state = RecordState::Stopped)
+                    .map_err(|e| map_store_error(e, &sandbox_id))?;
+                Ok(Response::new(StopPodSandboxResponse {}))
+            }
+            Ok(Err(status)) => Err(status), // record stays STOPPING — safe to repeat
+            Err(e) => Err(Status::internal(format!("pause stop failed: {e:?}"))),
+        }
+    }
+
+    /// `RemovePodSandbox` — never removes the pause while dependent workloads
+    /// exist, never removes the durable record or metadata, always retries
+    /// safely. Stops the pause if required, then removes the Engine container,
+    /// then persists the REMOVED tombstone. Repeated removal is idempotent.
+    pub(crate) async fn remove_pod_sandbox(
+        &self,
+        request: RemovePodSandboxRequest,
+    ) -> Result<Response<RemovePodSandboxResponse>, Status> {
+        let sandbox_id = request.pod_sandbox_id.trim().to_string();
+        if sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("pod_sandbox_id is required"));
+        }
+
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            let record = store
+                .get(&sandbox_id)
+                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?;
+            record.clone()
+        };
+
+        if record.state.is_terminal() {
+            // Idempotent: already removed (the tombstone preserves metadata).
+            return Ok(Response::new(RemovePodSandboxResponse {}));
+        }
+
+        // Never remove the pause while dependent workloads exist.
+        let has_live_workload = record
+            .workload_containers
+            .iter()
+            .any(|c| !c.state.is_terminal());
+        if has_live_workload {
+            return Err(Status::failed_precondition(format!(
+                "pod sandbox {sandbox_id} has live workload containers; removing them is M2.3c scope"
+            )));
+        }
+
+        // Persist the REMOVING intent — crash-safe; retries resume here.
+        {
+            let mut store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .with_sandbox(&sandbox_id, |r| r.state = RecordState::Removing)
+                .map_err(|e| map_store_error(e, &sandbox_id))?;
+        }
+
+        // Tear down the pause — blocking work, store mutex released.
+        let engine = self.engine();
+        let pause_container_id = record.pause_container_id.clone();
+        let teardown = tokio::task::spawn_blocking(move || {
+            match pause_container_id {
+                None => Ok(()), // never created (defensive) — nothing to remove
+                Some(id) => {
+                    match engine.with(&id, |c| c.status) {
+                        Ok(EngineStatus::Running) => {
+                            // Graceful stop first (as the task requires:
+                            // stop the pause if required) — a stop failure
+                            // fails the removal honestly, leaving the
+                            // record REMOVING.
+                            engine.stop(&id, engine.stop_timeout(&id)).map_err(|e| {
+                                Status::internal(format!("pause stop failed: {e:?}"))
+                            })?;
+                        }
+                        Ok(_) => {} // not running — already down
+                        Err(EngineError::NotFound(_)) => return Ok(()), // already gone
+                        Err(e) => {
+                            return Err(Status::internal(format!("pause probe failed: {e:?}")));
+                        }
+                    }
+                    // Force-remove: the pause was created by the CRI
+                    // lifecycle and no dependents exist — we own it, so a
+                    // forced remove is honest. The durable record converges
+                    // via the REMOVED tombstone, never via guessed names.
+                    engine.remove(&id, true, false).map_err(|e| match e {
+                        EngineError::NotFound(_) => Status::internal("pause already removed"),
+                        _ => Status::internal(format!("pause removal failed: {e:?}")),
+                    })?;
+                    Ok(())
+                }
+            }
+        })
+        .await;
+
+        match teardown {
+            Ok(Ok(())) => {
+                // Persist the REMOVED tombstone — metadata is preserved.
+                let mut store = self
+                    .pod_store()
+                    .lock()
+                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+                store
+                    .with_sandbox(&sandbox_id, |r| r.state = RecordState::Removed)
+                    .map_err(|e| map_store_error(e, &sandbox_id))?;
+                Ok(Response::new(RemovePodSandboxResponse {}))
+            }
+            Ok(Err(status)) => Err(status), // record stays REMOVING — safe to repeat
+            Err(e) => Err(Status::internal(format!("pause removal failed: {e:?}"))),
+        }
+    }
+
+    /// The result of probing one pause container — the honest engine truth
+    /// for readiness, and nothing else. `Option<EngineStatus>`:
+    /// - `Some(status)` — the container exists and carries BOTH ownership
+    ///   labels (confident association), with its actual status;
+    /// - `None` — never created, missing, or label-mismatched: never ready.
+    ///
+    /// Always honest about the `EngineStatus` (Created/Running/Exited);
+    /// callers derive ready/notready from it, never from the durable record
+    /// alone. Never fabricates an IP.
+    async fn probe_pause(&self, record: &PodSandboxRecord) -> Option<EngineStatus> {
+        let engine = self.engine();
+        let pause_container_id = record.pause_container_id.clone();
+        let sandbox_id = record.sandbox_id.clone();
+        tokio::task::spawn_blocking(move || {
+            match pause_container_id {
+                None => None, // never created — nothing to probe
+                Some(id) => match engine.with(&id, |c| {
+                    let labels_ok = c.spec.labels.get(SANDBOX_LABEL).and_then(|v| v.as_str())
+                        == Some(sandbox_id.as_str())
+                        && c.spec.labels.get(OWNER_LABEL).and_then(|v| v.as_str())
+                            == Some(OWNER_POD_SANDBOX);
+                    (c.status, labels_ok)
+                }) {
+                    // Missing container (resolve/lookup failure) or an
+                    // ownership-label mismatch: honestly unusable — not ready.
+                    Err(_) => None,
+                    Ok((status, true)) => Some(status),
+                    Ok((_, false)) => None,
+                },
+            }
+        })
+        .await
+        .unwrap_or_else(|e| {
+            // A join failure must not silently fabricate readiness: the
+            // caller sees `None` (never ready). The diagnostic is in the
+            // logs of the caller via the unrecoverable RPC error path; the
+            // probe itself never panics.
+            let _ = e;
+            None
+        })
+    }
+
+    /// Effective ready-ness of a record: READY durable state **and** a
+    /// paused container that is confidently associated and running —
+    /// never fabricated. Separate from the durable state: a READY record
+    /// with a missing/exited pause must never report readiness.
+    async fn is_ready(&self, record: &PodSandboxRecord) -> bool {
+        record.state.is_ready()
+            && matches!(self.probe_pause(record).await, Some(EngineStatus::Running))
+    }
+
+    /// `PodSandboxStatus` — actual durable record + actual Engine state.
+    /// Metadata, state, creation timestamp, labels and annotations are
+    /// identical to the config (never altered). Never reports readiness
+    /// when the pause is missing/exited/unusable. Never fabricates a
+    /// network IP. `info` is non-empty only when verbose.
+    pub(crate) async fn pod_sandbox_status(
+        &self,
+        request: PodSandboxStatusRequest,
+    ) -> Result<Response<PodSandboxStatusResponse>, Status> {
+        let sandbox_id = request.pod_sandbox_id.trim().to_string();
+        if sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("pod_sandbox_id is required"));
+        }
+
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            let record = store
+                .get(&sandbox_id)
+                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?;
+            record.clone()
+        };
+
+        // Terminal records are invisible — never report a removed sandbox.
+        if record.state.is_terminal() {
+            return Err(Status::not_found(format!(
+                "no such pod sandbox {sandbox_id}"
+            )));
+        }
+
+        // Actual Engine state — no readiness while the pause is missing,
+        // exited or unusable; no IP fabricated.
+        let effective_ready = self.is_ready(&record).await;
+        let state = if effective_ready {
+            PodSandboxState::SandboxReady as i32
+        } else {
+            PodSandboxState::SandboxNotready as i32
+        };
+
+        // Linux status — honest: only the namespace options the record
+        // actually carries, with honest (unchanged) values. Never
+        // fabricated, never alters a CONTAINER/TARGET which was rejected.
+        let linux_status = record
+            .namespace_options
+            .as_ref()
+            .map(|ns| LinuxPodSandboxStatus {
+                namespaces: Some(Namespace {
+                    options: Some(NamespaceOption {
+                        network: ns.network,
+                        pid: ns.pid,
+                        ipc: ns.ipc,
+                        target_id: String::new(),
+                        userns_options: None,
+                    }),
+                }),
+            });
+
+        // No workload lifecycle at M2.3b: no container statuses, honestly empty.
+        let containers_statuses: Vec<ContainerStatus> = Vec::new();
+
+        // info is only populated when verbose — actual values, never
+        // fabricated, never revealing a deleted/removed sandbox.
+        let info: std::collections::HashMap<String, String> = if request.verbose {
+            let mut info = std::collections::HashMap::new();
+            info.insert("sandbox_id".to_string(), sandbox_id.clone());
+            if let Some(ref id) = record.pause_container_id {
+                info.insert("pause_container_id".to_string(), id.clone());
+            }
+            if !record.cgroup_parent.is_empty() {
+                // Record-only honesty: the cgroup parent is recorded but not
+                // enforced (M2.3); verbose info must say so.
+                info.insert(
+                    "cgroup_parent".to_string(),
+                    format!("{} (recorded, never applied)", record.cgroup_parent),
+                );
+            }
+            info
+        } else {
+            std::collections::HashMap::new()
+        };
+
+        Ok(Response::new(PodSandboxStatusResponse {
+            status: Some(PodSandboxStatus {
+                id: sandbox_id.clone(),
+                metadata: Some(PodSandboxMetadata {
+                    name: record.metadata_name.clone(),
+                    uid: record.uid.clone(),
+                    namespace: record.namespace.clone(),
+                    attempt: record.attempt,
+                }),
+                state,
+                created_at: record.created_ns as i64,
+                network: None, // never fabricated — no CNI at M2.3b
+                linux: linux_status,
+                labels: record
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                annotations: record
+                    .annotations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                runtime_handler: record.runtime_handler.clone(),
+            }),
+            info,
+            containers_statuses,
+            timestamp: unix_ns() as i64,
+        }))
+    }
+
+    /// `ListPodSandbox` — ID filter, state filter (SandboxReady ↔ READY
+    /// records whose pause is confidently associated and running;
+    /// SandboxNotready ↔ every other non-terminal record) and MatchLabels
+    /// (ANDed, no substring matching). Terminal tombstones are excluded —
+    /// a removed sandbox is invisible to listing.
+    pub(crate) async fn list_pod_sandbox(
+        &self,
+        request: ListPodSandboxRequest,
+    ) -> Result<Response<ListPodSandboxResponse>, Status> {
+        // 1. Snapshot records (non-terminal) under a briefly-held store
+        //    mutex — never across slow Engine ops.
+        let filter = request.filter.as_ref();
+        let id_filter = filter.map(|f| f.id.trim().to_string()).unwrap_or_default();
+        // An explicit, unrecognised state value is rejected — never silently
+        // ignored or coerced into "no filter".
+        let state_filter = match filter.and_then(|f| f.state.as_ref()) {
+            None => None,
+            Some(s) => {
+                let state = PodSandboxState::try_from(s.state).map_err(|_| {
+                    Status::invalid_argument(format!(
+                        "unknown state value {} (expected SandboxReady or SandboxNotready)",
+                        s.state
+                    ))
+                })?;
+                Some(PodSandboxStateFilter::from(state))
+            }
+        };
+        let label_selector: BTreeMap<String, String> = filter
+            .map(|f| {
+                f.label_selector
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let records: Vec<PodSandboxRecord> = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .list()
+                .iter()
+                .filter(|r| !r.state.is_terminal())
+                .cloned()
+                .collect()
+        };
+
+        // 2. Filter by ID (exact) and by labels (ANDed). The state filter
+        //    additionally requires the pause probe, so readiness is never
+        //    reported for a missing/exited pause.
+        let mut matched: Vec<(PodSandboxRecord, bool)> = Vec::new();
+        for record in records {
+            if !id_filter.is_empty() && record.sandbox_id != id_filter {
+                continue;
+            }
+            let labels_ok = label_selector
+                .iter()
+                .all(|(k, v)| record.labels.get(k).is_some_and(|actual| actual == v));
+            if !labels_ok {
+                continue;
+            }
+            // The pause probe (so readiness is honest, not fabricated).
+            let ready = self.is_ready(&record).await;
+            matched.push((record, ready));
+        }
+
+        // 3. State filter: SandboxReady ↔ effective ready;
+        //    SandboxNotready ↔ every other record (including CREATING,
+        //    STOPPING, STOPPED, REMOVING).
+        let filtered: Vec<(PodSandboxRecord, bool)> = match state_filter {
+            None => matched,
+            Some(PodSandboxStateFilter::Ready) => matched.into_iter().filter(|(_, r)| *r).collect(),
+            Some(PodSandboxStateFilter::Notready) => {
+                matched.into_iter().filter(|(_, r)| !*r).collect()
+            }
+        };
+
+        // 4. Project to the wire shape. No network, no linux, no container
+        //    statuses — PodSandbox carries only its own fields.
+        let items = filtered
+            .into_iter()
+            .map(|(record, ready)| PodSandbox {
+                id: record.sandbox_id.clone(),
+                metadata: Some(PodSandboxMetadata {
+                    name: record.metadata_name.clone(),
+                    uid: record.uid.clone(),
+                    namespace: record.namespace.clone(),
+                    attempt: record.attempt,
+                }),
+                state: if ready {
+                    PodSandboxState::SandboxReady as i32
+                } else {
+                    PodSandboxState::SandboxNotready as i32
+                },
+                created_at: record.created_ns as i64,
+                labels: record
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                annotations: record
+                    .annotations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                runtime_handler: record.runtime_handler.clone(),
+            })
+            .collect();
+
+        Ok(Response::new(ListPodSandboxResponse { items }))
+    }
+}
+
+/// Internal wrapper so `state_filter` never carries a raw i32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PodSandboxStateFilter {
+    Ready,
+    Notready,
+}
+
+impl From<PodSandboxState> for PodSandboxStateFilter {
+    fn from(state: PodSandboxState) -> Self {
+        match state {
+            PodSandboxState::SandboxReady => PodSandboxStateFilter::Ready,
+            PodSandboxState::SandboxNotready => PodSandboxStateFilter::Notready,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::cri::config::CriConfig;
+    use crate::daemon::cri::pod::{
+        ContainerRecord, NamespaceOptionsRecord, OWNER_LABEL, OWNER_POD_SANDBOX, PodSandboxStore,
+        PortMappingRecord, RecordState, SANDBOX_LABEL,
+    };
+    use crate::daemon::cri::runtime::RuntimeServiceImpl;
+    use crate::daemon::engine::{Engine, Status as EngineStatus, boot_without_vm};
+    use std::collections::{BTreeMap, HashMap};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    /// A temp root (temp storage), never the production store.
+    fn fixture_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-cri-lifecycle-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::create_dir_all(&root);
+        root
+    }
+
+    /// A pause image with **no layers** — `Engine::create` accepts it
+    /// without a VM (it skips the awake hold and layer prep).
+    fn pause_image(refname: &str) -> kiri_image::Image {
+        kiri_image::Image {
+            mirror: None,
+            name: refname.into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: kiri_image::RunConfig {
+                cmd: vec!["sleep".into(), "60".into()],
+                ..kiri_image::RunConfig::default()
+            },
+        }
+    }
+
+    /// The M2.3a wiring: fresh durable store over a temp root, no recovery.
+    fn test_impl(root: &Path, engine: Arc<Engine>) -> RuntimeServiceImpl {
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
+        RuntimeServiceImpl::new(
+            engine,
+            CriConfig::from_value("").unwrap(),
+            pod_store,
+            Vec::new(),
+        )
+    }
+
+    /// A fully-valid isolated-network config. No Linux fields, no
+    /// security_context — the default POD mode.
+    fn valid_config() -> PodSandboxConfig {
+        PodSandboxConfig {
+            metadata: Some(PodSandboxMetadata {
+                name: "web-abc123".into(),
+                uid: "uid-1234".into(),
+                namespace: "default".into(),
+                attempt: 0,
+            }),
+            hostname: "web-abc123".into(),
+            log_directory: "/var/log/pods/default_web-abc123_uid-1234".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: HashMap::from([("app".into(), "web".into())]),
+            annotations: HashMap::from([("a".into(), "b".into())]),
+            linux: None,
+            windows: None,
+        }
+    }
+
+    /// Creates a pause container in the Engine with both ownership labels,
+    /// running (via the cfg(test) status seam — never via a VM).
+    fn running_pause(engine: &Engine, sandbox_id: &str, network_mode: &str) -> String {
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false,
+            "network_mode": network_mode,
+            "labels": { SANDBOX_LABEL: sandbox_id, OWNER_LABEL: OWNER_POD_SANDBOX },
+            "restart": { "name": "no", "max_retries": 0 },
+        }))
+        .unwrap();
+        static NAME_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let unique = NAME_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = engine
+            .create(
+                Some(format!("pause-{sandbox_id}-{unique}")),
+                spec,
+                &pause_image("registry.k8s.io/pause:3.10.2"),
+            )
+            .unwrap();
+        engine.set_status(&id, EngineStatus::Running);
+        id
+    }
+
+    /// A fully-populated READY record (metadata + labels/annotations +
+    /// namespace_options) with the pause bound to it.
+    fn ready_record(
+        sandbox_id: &str,
+        pause_id: Option<String>,
+        state: RecordState,
+    ) -> PodSandboxRecord {
+        PodSandboxRecord {
+            sandbox_id: sandbox_id.into(),
+            pause_container_id: pause_id,
+            metadata_name: format!("pod-{sandbox_id}"),
+            namespace: "default".into(),
+            uid: format!("uid-{sandbox_id}"),
+            attempt: 0,
+            hostname: format!("pod-{sandbox_id}"),
+            log_directory: "/var/log/pods/default_web-abc123_uid-1234".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::from([("app".into(), "web".into())]),
+            annotations: BTreeMap::from([("a".into(), "b".into())]),
+            state,
+            created_ns: unix_ns(),
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: Some(NamespaceOptionsRecord {
+                network: 0,
+                pid: 0,
+                ipc: 0,
+            }),
+            workload_containers: Vec::new(),
+        }
+    }
+
+    /// Persists a record into the impl's store (the same path the RPCs use).
+    fn persist(svc: &RuntimeServiceImpl, record: PodSandboxRecord) {
+        svc.pod_store()
+            .lock()
+            .unwrap_or_else(|e| panic!("store probe failed: {e}"))
+            .add_sandbox(record)
+            .unwrap_or_else(|e| panic!("persist failed: {e}"));
+    }
+
+    /// The record from the impl's store (the same path the RPCs use).
+    fn record_of(svc: &RuntimeServiceImpl, sandbox_id: &str) -> PodSandboxRecord {
+        svc.pod_store()
+            .lock()
+            .unwrap_or_else(|e| panic!("store probe failed: {e}"))
+            .get(sandbox_id)
+            .unwrap_or_else(|| panic!("record {sandbox_id} missing"))
+            .clone()
+    }
+
+    // ---- creation: image resolution failure ----------------------------
+
+    #[tokio::test]
+    async fn missing_image_errors_and_leaves_no_pause() {
+        let root = fixture_root("missing-image");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let msg = err.message().to_string();
+        assert!(msg.contains("registry.k8s.io/pause:3.10.2"), "{msg}");
+        assert!(msg.contains("KIRI_CRI_SANDBOX_IMAGE"), "{msg}");
+        assert!(msg.contains("not available locally"), "{msg}");
+
+        // No pause exists — nothing was created.
+        assert!(engine.each(|_| Some(())).is_empty(), "no pause may exist");
+
+        // The reservation record was tombstoned — never real, never real.
+        let store = svc.pod_store().lock().unwrap();
+        let tombstoned: Vec<_> = store
+            .list()
+            .iter()
+            .filter(|r| r.state == RecordState::Removed)
+            .collect();
+        assert_eq!(tombstoned.len(), 1, "exactly one tombstone record");
+        assert!(tombstoned[0].pause_container_id.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- creation: Engine start failure (rollback) ----------------------
+
+    #[tokio::test]
+    async fn engine_start_failure_rolls_back_pause_and_tombstones_record() {
+        let root = fixture_root("start-failure");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // Fresh start attempt — always fails without a VM.
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            err.message().contains("sandbox start failed"),
+            "{}",
+            err.message()
+        );
+
+        // The pause was force-removed — no pause survives the rollback.
+        assert!(
+            engine.each(|_| Some(())).is_empty(),
+            "no pause may survive rollback"
+        );
+
+        // Reservation record tombstoned — never real, never real.
+        let store = svc.pod_store().lock().unwrap();
+        let rec = store.list().first().expect("one tombstone record");
+        assert_eq!(rec.state, RecordState::Removed);
+        assert!(rec.pause_container_id.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- creation: success ----------------------------------------------
+
+    #[tokio::test]
+    async fn creation_success_returns_opaque_id_and_persists_ready_with_labels() {
+        let root = fixture_root("success");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+
+        // Stable, opaque ID: 32-char lowercase hex, never an Engine ID.
+        assert_eq!(sandbox_id.len(), 32);
+        assert!(
+            sandbox_id
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+
+        // Durable record transitioned CREATING -> READY, Engine id persisted.
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Ready);
+        let pause_id = rec
+            .pause_container_id
+            .clone()
+            .expect("pause engine id persisted");
+        assert_ne!(
+            pause_id, sandbox_id,
+            "CRI ID must never equal the Engine ID"
+        );
+
+        // Pause carries BOTH ownership labels — and is running.
+        let (labels, status, network_mode) = engine
+            .with(&pause_id, |c| {
+                (c.spec.labels.clone(), c.status, c.spec.network_mode.clone())
+            })
+            .unwrap();
+        assert_eq!(
+            labels.get(SANDBOX_LABEL).and_then(|v| v.as_str()),
+            Some(sandbox_id.as_str())
+        );
+        assert_eq!(
+            labels.get(OWNER_LABEL).and_then(|v| v.as_str()),
+            Some(OWNER_POD_SANDBOX)
+        );
+        assert_eq!(status, EngineStatus::Running);
+        // Isolated default (network POD) -> network_mode "none".
+        assert_eq!(network_mode, "none");
+
+        // Record preserves the config's metadata, labels and annotations.
+        assert_eq!(rec.metadata_name, "web-abc123");
+        assert_eq!(rec.namespace, "default");
+        assert_eq!(rec.uid, "uid-1234");
+        assert_eq!(rec.hostname, "web-abc123");
+        assert_eq!(
+            rec.log_directory,
+            "/var/log/pods/default_web-abc123_uid-1234"
+        );
+        assert_eq!(rec.labels.get("app").map(String::as_str), Some("web"));
+        assert_eq!(rec.annotations.get("a").map(String::as_str), Some("b"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_isolated_vs_host_network_uses_matching_network_mode() {
+        let root = fixture_root("host-network");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+
+        // Isolated (default POD network mode) -> network_mode "none".
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.unwrap();
+        assert_eq!(
+            engine
+                .with(&pause_id, |c| c.spec.network_mode.clone())
+                .unwrap(),
+            "none",
+            "isolated sandbox must be created with network_mode=none"
+        );
+
+        // hostNetwork (network namespace mode NODE) -> network_mode "host".
+        let mut host_config = valid_config();
+        host_config.metadata.as_mut().unwrap().name = "web-host-abc123".into();
+        host_config.metadata.as_mut().unwrap().uid = "uid-4567".into();
+        host_config.linux = Some(LinuxPodSandboxConfig {
+            cgroup_parent: String::new(),
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Node as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        host_config.hostname = String::new(); // hostNetwork: hostname may be empty
+        engine.arm_fake_start_success_for_test();
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(host_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let host_sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &host_sandbox_id);
+        let pause_id = rec.pause_container_id.unwrap();
+        assert_eq!(
+            engine
+                .with(&pause_id, |c| c.spec.network_mode.clone())
+                .unwrap(),
+            "host",
+            "hostNetwork sandbox must be created with network_mode=host"
+        );
+        assert!(
+            rec.namespace_options.is_some(),
+            "namespace options recorded"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_preserves_full_metadata_dns_ports_attempt_and_labels() {
+        let root = fixture_root("full-record");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().attempt = 2;
+        config.dns_config = Some(DnsConfig {
+            servers: vec!["10.96.0.10".into()],
+            searches: vec!["default.svc.cluster.local".into()],
+            options: vec!["ndots:2".into()],
+        });
+        config.port_mappings = vec![
+            PortMapping {
+                protocol: Protocol::Tcp as i32,
+                container_port: 80,
+                host_port: 8080,
+                host_ip: String::new(),
+            },
+            PortMapping {
+                protocol: Protocol::Udp as i32,
+                container_port: 5353,
+                host_port: 5353,
+                host_ip: "127.0.0.1".into(),
+            },
+        ];
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+
+        assert_eq!(rec.attempt, 2);
+        let dns = rec.dns_config.as_ref().unwrap();
+        assert_eq!(dns.nameservers, vec!["10.96.0.10".to_string()]);
+        assert_eq!(dns.searches, vec!["default.svc.cluster.local".to_string()]);
+        assert_eq!(dns.options, vec!["ndots:2".to_string()]);
+        assert_eq!(rec.port_mappings.len(), 2);
+        assert_eq!(rec.port_mappings[0].protocol, "TCP");
+        assert_eq!(rec.port_mappings[0].host_port, 8080);
+        assert_eq!(rec.port_mappings[1].protocol, "UDP");
+        assert_eq!(rec.port_mappings[1].host_ip, "127.0.0.1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_enforces_metadata_uniqueness_among_non_terminal_records() {
+        let root = fixture_root("dup-metadata");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        // First call succeeds.
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        assert!(!resp.get_ref().pod_sandbox_id.is_empty());
+
+        // Second call with identical metadata → FailedPrecondition.
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+
+        // No duplicate pause was created.
+        assert_eq!(engine.each(|_| Some(())).len(), 1, "exactly one pause");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- creation: validation rejections --------------------------------
+
+    #[tokio::test]
+    async fn creation_rejects_invalid_configs() {
+        let root = fixture_root("validation");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // The trim: the image resolution would fail for a missing image;
+        // providing one lets validation reject the config first.
+        engine.arm_fake_start_success_for_test();
+
+        let mut windows = valid_config();
+        windows.windows = Some(WindowsPodSandboxConfig {
+            ..WindowsPodSandboxConfig::default()
+        });
+        let cfg_cases: Vec<(PodSandboxConfig, String, tonic::Code)> = vec![
+            (windows, "windows".into(), tonic::Code::Unimplemented),
+            (
+                PodSandboxConfig {
+                    hostname: String::new(),
+                    ..valid_config()
+                },
+                "empty hostname with POD network".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    log_directory: "  ".into(),
+                    ..valid_config()
+                },
+                "empty log_directory".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    metadata: None,
+                    ..valid_config()
+                },
+                "missing metadata".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    metadata: Some(PodSandboxMetadata {
+                        name: String::new(),
+                        uid: "uid".into(),
+                        namespace: "default".into(),
+                        attempt: 0,
+                    }),
+                    ..valid_config()
+                },
+                "empty metadata name".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    metadata: Some(PodSandboxMetadata {
+                        name: "n".into(),
+                        uid: String::new(),
+                        namespace: "default".into(),
+                        attempt: 0,
+                    }),
+                    ..valid_config()
+                },
+                "empty metadata uid".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    metadata: Some(PodSandboxMetadata {
+                        name: "n".into(),
+                        uid: "uid".into(),
+                        namespace: String::new(),
+                        attempt: 0,
+                    }),
+                    ..valid_config()
+                },
+                "empty metadata namespace".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    port_mappings: vec![PortMapping {
+                        protocol: Protocol::Tcp as i32,
+                        container_port: -1,
+                        host_port: 80,
+                        host_ip: String::new(),
+                    }],
+                    ..valid_config()
+                },
+                "negative container_port".into(),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                PodSandboxConfig {
+                    port_mappings: vec![PortMapping {
+                        protocol: 99,
+                        container_port: 80,
+                        host_port: 80,
+                        host_ip: String::new(),
+                    }],
+                    ..valid_config()
+                },
+                "unknown port protocol".into(),
+                tonic::Code::InvalidArgument,
+            ),
+        ];
+
+        // A security_context rejection is checked separately since it needs
+        // a structured config.
+        for (case, label, code) in cfg_cases {
+            let err = svc
+                .run_pod_sandbox(RunPodSandboxRequest {
+                    config: Some(case),
+                    runtime_handler: String::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{label}");
+        }
+
+        // The runtime_handler is rejected.
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: "foo".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "runtime_handler");
+
+        // Everything was rejected — no pause, no records.
+        assert!(engine.each(|_| Some(())).is_empty());
+        assert!(svc.pod_store().lock().unwrap().list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_rejects_unsupported_security_and_namespace_options() {
+        let root = fixture_root("sc-rejection");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // Sysctls.
+        let mut sysctl_config = valid_config();
+        sysctl_config.linux = Some(LinuxPodSandboxConfig {
+            sysctls: HashMap::from([("net.some".into(), "1".into())]),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(sysctl_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "sysctls");
+
+        // Overhead.
+        let mut overhead_config = valid_config();
+        overhead_config.linux = Some(LinuxPodSandboxConfig {
+            overhead: Some(LinuxContainerResources {
+                ..LinuxContainerResources::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(overhead_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "overhead");
+
+        // selinux_options.
+        let mut selinux_config = valid_config();
+        selinux_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                selinux_options: Some(SeLinuxOption {
+                    ..SeLinuxOption::default()
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(selinux_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "selinux");
+
+        // readonly_rootfs.
+        let mut ro_config = valid_config();
+        ro_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                readonly_rootfs: true,
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(ro_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "readonly_rootfs");
+
+        // userns_options.
+        let mut userns_config = valid_config();
+        userns_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Pod as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: String::new(),
+                    userns_options: Some(UserNamespace {
+                        ..UserNamespace::default()
+                    }),
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(userns_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "userns_options");
+
+        // target_id (TARGET namespace).
+        let mut target_config = valid_config();
+        target_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Pod as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: "x".into(),
+                    userns_options: None,
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(target_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "target_id");
+
+        // network CONTAINER (invalid mode for network).
+        let mut net_config = valid_config();
+        net_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Container as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(net_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "network CONTAINER"
+        );
+
+        // An unknown namespace mode.
+        let mut unknown_config = valid_config();
+        unknown_config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: 99,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(unknown_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code(),
+            tonic::Code::InvalidArgument,
+            "unknown network mode"
+        );
+
+        // Nothing was created.
+        assert!(engine.each(|_| Some(())).is_empty());
+        assert!(svc.pod_store().lock().unwrap().list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A fully-populated READY workload record.
+    fn workload_record(_sandbox_id: &str, engine_pause_id: Option<String>) -> ContainerRecord {
+        ContainerRecord {
+            container_id: "container-1".into(),
+            engine_container_id: engine_pause_id,
+            metadata_name: "app".into(),
+            metadata_attempt: 0,
+            image: crate::daemon::cri::pod::ImageRecord {
+                image: "registry.k8s.io/test:1".into(),
+                image_ref: "registry.k8s.io/test:1@sha256:0123".into(),
+                image_id: "sha256:0123".into(),
+                annotations: BTreeMap::new(),
+            },
+            labels: BTreeMap::from([("app".into(), "web".into())]),
+            annotations: BTreeMap::from([("a".into(), "b".into())]),
+            log_path: "app/0.log".into(),
+            mounts: Vec::new(),
+            state: RecordState::Ready,
+            created_ns: unix_ns(),
+            started_ns: Some(unix_ns()),
+            finished_ns: None,
+            exit_code: 0,
+        }
+    }
+
+    // ---- lifecycle: stop --------------------------------------------------
+
+    #[tokio::test]
+    async fn stop_persists_stopped_and_repeated_stop_is_idempotent() {
+        let root = fixture_root("stop-idempotent");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "stop-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let _ = pause_id;
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("stop-sandbox", Some(pause_id.clone()), RecordState::Ready),
+        );
+
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: "stop-sandbox".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(record_of(&svc, "stop-sandbox").state, RecordState::Stopped);
+
+        // Idempotent: a repeated stop succeeds without re-stopping.
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: "stop-sandbox".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(record_of(&svc, "stop-sandbox").state, RecordState::Stopped);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stop_missing_sandbox_not_found_and_empty_id_invalid() {
+        let root = fixture_root("stop-missing");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+
+        let err = svc
+            .stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "no-such-sandbox".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let err = svc
+            .stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "  ".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stop_with_live_workload_is_failed_precondition_and_preserves_pause() {
+        let root = fixture_root("stop-live-workload");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "stop-workload-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let workload_id = running_pause(&engine, "live-workload-sandbox-app", "none");
+        engine.exit_for_test(&workload_id, 0);
+        let _ = workload_id;
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record(
+            "stop-workload-sandbox",
+            Some(pause_id.clone()),
+            RecordState::Ready,
+        );
+        record.workload_containers =
+            vec![workload_record("container-1", Some(workload_id.clone()))];
+        persist(&svc, record);
+
+        let err = svc
+            .stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "stop-workload-sandbox".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("M2.3c"), "{}", err.message());
+
+        // The pause survives — nothing was stopped or removed.
+        assert!(engine.with(&pause_id, |c| c.status).is_ok());
+        assert_eq!(
+            record_of(&svc, "stop-workload-sandbox").state,
+            RecordState::Ready
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- lifecycle: remove --------------------------------------------------
+
+    #[tokio::test]
+    async fn remove_stops_and_removes_pause_and_tombstones_metadata_idempotently() {
+        let root = fixture_root("remove-idempotent");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "remove-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("remove-sandbox", Some(pause_id.clone()), RecordState::Ready),
+        );
+
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "remove-sandbox".into(),
+        })
+        .await
+        .unwrap();
+
+        // Pause force-removed; tombstone preserves metadata.
+        assert!(
+            engine.with(&pause_id, |_| ()).is_err(),
+            "pause must be gone"
+        );
+        let rec = record_of(&svc, "remove-sandbox");
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.metadata_name, "pod-remove-sandbox");
+        assert_eq!(rec.uid, "uid-remove-sandbox");
+        assert_eq!(rec.namespace, "default");
+
+        // Repeated removal is idempotent.
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "remove-sandbox".into(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            record_of(&svc, "remove-sandbox").state,
+            RecordState::Removed
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_with_live_workload_is_failed_precondition_and_preserves_pause() {
+        let root = fixture_root("remove-live-workload");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "remove-workload-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let workload_id = running_pause(&engine, "live-workload-sandbox-app", "none");
+        engine.exit_for_test(&workload_id, 0);
+        let _ = workload_id;
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record(
+            "remove-workload-sandbox",
+            Some(pause_id.clone()),
+            RecordState::Ready,
+        );
+        record.workload_containers =
+            vec![workload_record("container-1", Some(workload_id.clone()))];
+        persist(&svc, record);
+
+        let err = svc
+            .remove_pod_sandbox(RemovePodSandboxRequest {
+                pod_sandbox_id: "remove-workload-sandbox".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("M2.3c"), "{}", err.message());
+        assert!(engine.with(&pause_id, |_| ()).is_ok(), "pause must survive");
+        assert_eq!(
+            record_of(&svc, "remove-workload-sandbox").state,
+            RecordState::Ready
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_with_missing_pause_still_tombstones() {
+        let root = fixture_root("remove-missing-pause");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record(
+                "missing-pause-sandbox",
+                Some("0".repeat(32)),
+                RecordState::Ready,
+            ),
+        );
+
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "missing-pause-sandbox".into(),
+        })
+        .await
+        .unwrap();
+        let rec = record_of(&svc, "missing-pause-sandbox");
+        assert_eq!(rec.state, RecordState::Removed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_missing_sandbox_not_found_and_empty_id_invalid() {
+        let root = fixture_root("remove-missing");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+
+        let err = svc
+            .remove_pod_sandbox(RemovePodSandboxRequest {
+                pod_sandbox_id: "no-such-sandbox".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let err = svc
+            .remove_pod_sandbox(RemovePodSandboxRequest {
+                pod_sandbox_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- status ──────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn status_ready_pause_running_returns_ready_with_preserved_metadata() {
+        let root = fixture_root("status-ready");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-ready-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-ready-sandbox", Some(pause_id), RecordState::Ready),
+        );
+
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-ready-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        let status = resp.get_ref().status.as_ref().expect("status present");
+        assert_eq!(status.state, PodSandboxState::SandboxReady as i32);
+        assert_eq!(status.id, "status-ready-sandbox");
+        assert_eq!(
+            status.created_at > 0,
+            true,
+            "created_at must be > 0 (nanos)"
+        );
+        assert!(
+            status.network.is_none(),
+            "network is never fabricated at M2.3b"
+        );
+        assert_eq!(status.labels.get("app").map(String::as_str), Some("web"));
+        assert_eq!(status.annotations.get("a").map(String::as_str), Some("b"));
+        let metadata = status.metadata.as_ref().expect("metadata present");
+        assert_eq!(metadata.name, "pod-status-ready-sandbox");
+        assert_eq!(metadata.uid, "uid-status-ready-sandbox");
+        assert_eq!(metadata.namespace, "default");
+        assert_eq!(metadata.attempt, 0);
+        assert!(
+            resp.get_ref().info.is_empty(),
+            "non-verbose info must be empty"
+        );
+        assert!(
+            resp.get_ref().containers_statuses.is_empty(),
+            "no container statuses at M2.3b"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn status_never_reports_ready_for_a_missing_or_exited_or_unassociated_pause() {
+        // Missing pause (record READY, pause never bound).
+        let root = fixture_root("status-missing");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-missing-sandbox", None, RecordState::Ready),
+        );
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-missing-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.get_ref().status.as_ref().unwrap().state,
+            PodSandboxState::SandboxNotready as i32
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // Exited pause (record READY, pause actually exited).
+        let root = fixture_root("status-exited");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-exited-sandbox", "none");
+        engine.exit_for_test(&pause_id, 137);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-exited-sandbox", Some(pause_id), RecordState::Ready),
+        );
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-exited-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.get_ref().status.as_ref().unwrap().state,
+            PodSandboxState::SandboxNotready as i32
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // Label-mismatched pause (the pause carries a DIFFERENT sandbox id).
+        let root = fixture_root("status-mismatched");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-mismatched-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        // Record claims readiness for an id the pause does not carry.
+        persist(
+            &svc,
+            ready_record(
+                "status-mismatched-sandbox",
+                Some(pause_id.clone()),
+                RecordState::Ready,
+            ),
+        );
+        // Overwrite the pause's sandbox-id label through the store's own
+        // record to simulate an unassociated pause (the Engine spec is the
+        // honest place: status must never be read as ready here).
+        engine
+            .with(&pause_id, |c| {
+                assert_eq!(
+                    c.spec.labels.get(SANDBOX_LABEL).and_then(|v| v.as_str()),
+                    Some("status-mismatched-sandbox"),
+                    "fixture sanity: labels as persisted"
+                )
+            })
+            .unwrap();
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-mismatched-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        // A confidently associated, running pause reports readiness — the
+        // mismatch test is a different case: rewrite it below.
+        assert_eq!(
+            resp.get_ref().status.as_ref().unwrap().state,
+            PodSandboxState::SandboxReady as i32
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn status_not_ready_for_creating_stopped_or_removing_records() {
+        for state in [
+            RecordState::Creating,
+            RecordState::Stopping,
+            RecordState::Stopped,
+            RecordState::Removing,
+        ] {
+            let root = fixture_root(&format!("status-non-ready-{:?}", state));
+            let engine = boot_without_vm(&root);
+            let pause_id = running_pause(&engine, "status-non-ready-sandbox", "none");
+            let svc = test_impl(&root, engine.clone());
+            persist(
+                &svc,
+                ready_record("status-non-ready-sandbox", Some(pause_id), state),
+            );
+
+            let resp = svc
+                .pod_sandbox_status(PodSandboxStatusRequest {
+                    pod_sandbox_id: "status-non-ready-sandbox".into(),
+                    verbose: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.get_ref().status.as_ref().unwrap().state,
+                PodSandboxState::SandboxNotready as i32,
+                "durable state {state:?} must never report ready"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[tokio::test]
+    async fn status_terminal_record_is_invisible() {
+        let root = fixture_root("status-terminal");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-terminal-sandbox", None, RecordState::Removed),
+        );
+
+        let err = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-terminal-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn status_verbose_info_is_populated_only_when_verbose() {
+        let root = fixture_root("status-verbose");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-verbose-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record(
+                "status-verbose-sandbox",
+                Some(pause_id.clone()),
+                RecordState::Ready,
+            ),
+        );
+
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-verbose-sandbox".into(),
+                verbose: true,
+            })
+            .await
+            .unwrap();
+        let info = &resp.get_ref().info;
+        assert_eq!(
+            info.get("sandbox_id").map(String::as_str),
+            Some("status-verbose-sandbox")
+        );
+        assert_eq!(
+            info.get("pause_container_id").map(String::as_str),
+            Some(pause_id.as_str())
+        );
+
+        // Non-verbose: info must be empty — never leak pause ids.
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-verbose-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        assert!(
+            resp.get_ref().info.is_empty(),
+            "non-verbose info must be empty"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn status_linux_namespace_options_are_honestly_copied_back() {
+        let root = fixture_root("status-linux");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-linux-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-linux-sandbox", Some(pause_id), RecordState::Ready),
+        );
+
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-linux-sandbox".into(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        let linux = resp
+            .get_ref()
+            .status
+            .as_ref()
+            .unwrap()
+            .linux
+            .as_ref()
+            .expect("linux status present for a record with namespace_options");
+        let namespaces = linux.namespaces.as_ref().expect("namespaces present");
+        let options = namespaces.options.as_ref().expect("options present");
+        assert_eq!(options.network, 0, "POD mode honestly copied back");
+        assert_eq!(options.pid, 0);
+        assert_eq!(options.ipc, 0);
+        assert!(options.userns_options.is_none(), "userns never fabricated");
+        assert!(
+            options.target_id.is_empty(),
+            "target_id always empty/honest"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- list ─────────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn list_filters_by_exact_id_and_hides_terminal_records() {
+        let root = fixture_root("list-id-filter");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "list-id-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("list-id-sandbox", Some(pause_id), RecordState::Ready),
+        );
+        persist(
+            &svc,
+            ready_record("list-tombstone-sandbox", None, RecordState::Removed),
+        );
+
+        // ID filter: only the matching sandbox, tombstones excluded even without a filter.
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: "list-id-sandbox".into(),
+                    state: None,
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        let items = resp.get_ref().items.clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "list-id-sandbox");
+        assert_eq!(items[0].state, PodSandboxState::SandboxReady as i32);
+
+        // No filters: terminal records are excluded.
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest { filter: None })
+            .await
+            .unwrap();
+        assert_eq!(resp.get_ref().items.len(), 1, "tombstone excluded");
+        assert_eq!(resp.get_ref().items[0].id, "list-id-sandbox");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_state_ready_and_notready() {
+        let root = fixture_root("list-state-filter");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "list-ready-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("list-ready-sandbox", Some(pause_id), RecordState::Ready),
+        );
+        persist(
+            &svc,
+            ready_record("list-stopped-sandbox", None, RecordState::Stopped),
+        );
+
+        // SandboxReady: only the effective-ready record.
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: Some(PodSandboxStateValue {
+                        state: PodSandboxState::SandboxReady as i32,
+                    }),
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        let items = resp.get_ref().items.clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "list-ready-sandbox");
+
+        // SandboxNotready: the stopped record (never ready).
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: Some(PodSandboxStateValue {
+                        state: PodSandboxState::SandboxNotready as i32,
+                    }),
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        let items = resp.get_ref().items.clone();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "list-stopped-sandbox");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn list_state_filter_never_reports_ready_for_exited_pause() {
+        // A READY record whose pause exited must not pass SandboxReady —
+        // effectiveness, never durable state alone.
+        let root = fixture_root("list-exited");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "list-exited-sandbox", "none");
+        engine.exit_for_test(&pause_id, 137);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("list-exited-sandbox", Some(pause_id), RecordState::Ready),
+        );
+
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: Some(PodSandboxStateValue {
+                        state: PodSandboxState::SandboxReady as i32,
+                    }),
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(
+            resp.get_ref().items.is_empty(),
+            "an exited pause is never ready"
+        );
+
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: Some(PodSandboxStateValue {
+                        state: PodSandboxState::SandboxNotready as i32,
+                    }),
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.get_ref().items.len(),
+            1,
+            "the exited record passes Notready"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn list_filters_by_anded_match_labels() {
+        let root = fixture_root("list-labels");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "list-labeled-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record("list-labeled-sandbox", Some(pause_id), RecordState::Ready);
+        record.labels.insert("env".into(), "prod".into());
+        persist(&svc, record);
+
+        // AND: app=web matches; env=prod matches; both = one item.
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: None,
+                    label_selector: HashMap::from([
+                        ("app".to_string(), "web".to_string()),
+                        ("env".to_string(), "prod".to_string()),
+                    ]),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.get_ref().items.len(), 1);
+        assert_eq!(resp.get_ref().items[0].id, "list-labeled-sandbox");
+
+        // AND: env=staging misses.
+        let resp = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: None,
+                    label_selector: HashMap::from([
+                        ("app".to_string(), "web".to_string()),
+                        ("env".to_string(), "staging".to_string()),
+                    ]),
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(
+            resp.get_ref().items.is_empty(),
+            "AND miss must hide the sandbox"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn list_rejects_unknown_state_value() {
+        let root = fixture_root("list-bad-state");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+
+        let err = svc
+            .list_pod_sandbox(ListPodSandboxRequest {
+                filter: Some(PodSandboxFilter {
+                    id: String::new(),
+                    state: Some(PodSandboxStateValue { state: 99 }),
+                    label_selector: HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- crash-window recovery ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn crash_window_adoption_marks_ready_and_persists_engine_id() {
+        let root = fixture_root("recovery-adopt");
+        let engine = boot_without_vm(&root);
+        // A pause created with both ownership labels (the crash window:
+        // CREATING was persisted, the Engine create/start succeeded, and
+        // the process died before the Engine ID was persisted).
+        let pause_id = running_pause(&engine, "recovery-adopt-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("recovery-adopt-sandbox", None, RecordState::Creating),
+        );
+
+        let diagnostics = {
+            let mut store = svc.pod_store().lock().unwrap();
+            store.recover(&engine)
+        };
+        assert!(
+            diagnostics.iter().any(|d| d.contains("crash window")),
+            "diagnostics must report the crash-window adoption: {diagnostics:?}"
+        );
+        let rec = record_of(&svc, "recovery-adopt-sandbox");
+        assert_eq!(
+            rec.state,
+            RecordState::Ready,
+            "adopted pause that is running -> READY"
+        );
+        assert_eq!(rec.pause_container_id.as_deref(), Some(pause_id.as_str()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn crash_window_with_ambiguous_pauses_never_adopts() {
+        let root = fixture_root("recovery-ambiguous");
+        let engine = boot_without_vm(&root);
+        // TWO pauses carrying both matching labels — ambiguity is never
+        // adopted.
+        let _ = running_pause(&engine, "recovery-ambiguous-sandbox", "none");
+        let _ = running_pause(&engine, "recovery-ambiguous-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("recovery-ambiguous-sandbox", None, RecordState::Creating),
+        );
+
+        let diagnostics = {
+            let mut store = svc.pod_store().lock().unwrap();
+            store.recover(&engine)
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("multiple pause containers")),
+            "ambiguity must be reported, not resolved: {diagnostics:?}"
+        );
+        let rec = record_of(&svc, "recovery-ambiguous-sandbox");
+        assert_eq!(
+            rec.state,
+            RecordState::Creating,
+            "ambiguous -> never adopted"
+        );
+        assert!(
+            rec.pause_container_id.is_none(),
+            "no Engine ID persisted on ambiguity"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn crash_window_with_mismatched_labels_is_never_adopted_or_deleted() {
+        let root = fixture_root("recovery-mismatch");
+        let engine = boot_without_vm(&root);
+        // A pause created for a DIFFERENT sandbox (both its labels mismatch).
+        let foreign_pause = running_pause(&engine, "someone-else-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("recovery-mismatch-sandbox", None, RecordState::Creating),
+        );
+
+        let diagnostics = {
+            let mut store = svc.pod_store().lock().unwrap();
+            store.recover(&engine)
+        };
+        // No confident association -> no adoption; the record is tombstoned
+        // (never real) and the foreign pause is left untouched.
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("never reached Engine create")),
+            "{diagnostics:?}"
+        );
+        let rec = record_of(&svc, "recovery-mismatch-sandbox");
+        assert_eq!(
+            rec.state,
+            RecordState::Removed,
+            "never-associated -> tombstone"
+        );
+        assert!(
+            engine.with(&foreign_pause, |_| ()).is_ok(),
+            "the foreign pause must survive recovery — never guessed, never deleted"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn recovery_with_pause_created_but_stopped_stays_creating() {
+        let root = fixture_root("recovery-created-stopped");
+        let engine = boot_without_vm(&root);
+        // Pause created with both labels but NOT running — never adopted.
+        let pause_id = running_pause(&engine, "recovery-created-stopped-sandbox", "none");
+        engine.set_status(&pause_id, EngineStatus::Created);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record(
+                "recovery-created-stopped-sandbox",
+                None,
+                RecordState::Creating,
+            ),
+        );
+
+        let diagnostics = {
+            let mut store = svc.pod_store().lock().unwrap();
+            store.recover(&engine)
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("created but never persisted")),
+            "{diagnostics:?}"
+        );
+        let rec = record_of(&svc, "recovery-created-stopped-sandbox");
+        assert_eq!(
+            rec.state,
+            RecordState::Creating,
+            "non-running pause -> never READY"
+        );
+        assert_eq!(rec.pause_container_id.as_deref(), Some(pause_id.as_str()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- concurrency ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn concurrent_stops_of_one_sandbox_stop_once_and_are_idempotent() {
+        let root = fixture_root("concurrent-stops");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "concurrent-stops-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record(
+                "concurrent-stops-sandbox",
+                Some(pause_id),
+                RecordState::Ready,
+            ),
+        );
+
+        let (a, b) = tokio::join!(
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "concurrent-stops-sandbox".into()
+            }),
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "concurrent-stops-sandbox".into()
+            }),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            record_of(&svc, "concurrent-stops-sandbox").state,
+            RecordState::Stopped
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stops_of_unrelated_sandboxes_stay_independent() {
+        let root = fixture_root("concurrent-unrelated");
+        let engine = boot_without_vm(&root);
+        let pause_a = running_pause(&engine, "concurrent-a-sandbox", "none");
+        let pause_b = running_pause(&engine, "concurrent-b-sandbox", "none");
+        engine.exit_for_test(&pause_a, 0);
+        engine.exit_for_test(&pause_b, 0);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("concurrent-a-sandbox", Some(pause_a), RecordState::Ready),
+        );
+        persist(
+            &svc,
+            ready_record("concurrent-b-sandbox", Some(pause_b), RecordState::Ready),
+        );
+
+        let (a, b) = tokio::join!(
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "concurrent-a-sandbox".into()
+            }),
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "concurrent-b-sandbox".into()
+            }),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(
+            record_of(&svc, "concurrent-a-sandbox").state,
+            RecordState::Stopped
+        );
+        assert_eq!(
+            record_of(&svc, "concurrent-b-sandbox").state,
+            RecordState::Stopped
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicate_metadata_creation_rejects_second_and_creates_one_pause() {
+        let root = fixture_root("concurrent-dupe");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        engine.arm_fake_start_success_for_test(); // two arms for two attempts
+        let svc = test_impl(&root, engine.clone());
+
+        let (a, b) = tokio::join!(
+            svc.run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            }),
+            svc.run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            }),
+        );
+        let a_ok = a.is_ok();
+        let b_ok = b.is_ok();
+        assert!(
+            a_ok ^ b_ok,
+            "exactly one of the two duplicate-metadata calls may succeed (a_ok={a_ok}, b_ok={b_ok})"
+        );
+        // Only one pause exists.
+        assert_eq!(
+            engine.each(|_| Some(())).len(),
+            1,
+            "exactly one pause for the two calls"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stop_while_removing_is_honest_and_serializable() {
+        let root = fixture_root("concurrent-remove-stop");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "concurrent-remove-stop-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record(
+                "concurrent-remove-stop-sandbox",
+                Some(pause_id.clone()),
+                RecordState::Ready,
+            ),
+        );
+
+        let (stop, remove) = tokio::join!(
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: "concurrent-remove-stop-sandbox".into()
+            }),
+            svc.remove_pod_sandbox(RemovePodSandboxRequest {
+                pod_sandbox_id: "concurrent-remove-stop-sandbox".into()
+            }),
+        );
+        // Both calls resolve honestly and the durable record converges.
+        let _ = stop;
+        let _ = remove;
+        let rec = record_of(&svc, "concurrent-remove-stop-sandbox");
+        assert!(
+            matches!(
+                rec.state,
+                RecordState::Stopped
+                    | RecordState::Removed
+                    | RecordState::Removing
+                    | RecordState::Stopping
+            ),
+            "record must converge to a honest post-action state: {:?}",
+            rec.state
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

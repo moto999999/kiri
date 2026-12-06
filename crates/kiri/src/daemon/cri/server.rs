@@ -308,14 +308,9 @@ mod tests {
         ))
         .await
         .unwrap();
-        let err = client
-            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
-                config: None,
-                runtime_handler: String::new(),
-            }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        // RunPodSandbox is implemented (M2.3b) — the five lifecycle RPCs are
+        // not UNIMPLEMENTED stubs. Unimplemented RPCs over a real unix
+        // socket are covered by the ImageService stub below.
 
         let mut image_client =
             image_service_client::ImageServiceClient::connect(format!("unix://{}", sock.display()))

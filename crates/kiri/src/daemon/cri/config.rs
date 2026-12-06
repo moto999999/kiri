@@ -79,9 +79,6 @@ impl CriConfig {
     /// Note: this is a synchronous Store access — the RPC handler must call
     /// it inside `spawn_blocking`, as every other Engine access does
     /// (`docs/native-cri/architecture.md` §4.4.2).
-    // Reserved for the M2.3 lifecycle handlers (`RunPodSandbox` /
-    // `CreateContainer`); nothing in the M2.2/M2.3-config surface calls it yet.
-    #[allow(dead_code)]
     pub(crate) fn resolve_sandbox_image(&self, engine: &Engine) -> Result<SandboxImage, Status> {
         let name = self.sandbox_image().to_string();
         let (image, pins) = engine
@@ -95,7 +92,6 @@ impl CriConfig {
     /// The CRI error for a configured image that is not present locally.
     /// Every resolution failure shares this shape so the RPC error never
     /// blames the wrong cause.
-    #[allow(dead_code)]
     fn not_available(name: &str) -> Status {
         Status::not_found(format!(
             "sandbox image {name:?} is not available locally; pull it with `kiri pull {name}` or set {SANDBOX_IMAGE_ENV} to a locally available image (default is {DEFAULT_SANDBOX_IMAGE:?})"
@@ -105,10 +101,6 @@ impl CriConfig {
 
 /// A resolved local sandbox image plus the blob pins held for it. Dropping
 /// the guard releases the pins.
-///
-/// Reserved for the M2.3 lifecycle handlers; constructed by the dead-coded
-/// `resolve_sandbox_image`.
-#[allow(dead_code)]
 #[derive(Debug)]
 pub(crate) struct SandboxImage {
     image: kiri_image::Image,
@@ -117,7 +109,6 @@ pub(crate) struct SandboxImage {
 
 impl SandboxImage {
     /// The resolved image. Suitable for `Engine::create`.
-    #[allow(dead_code)]
     pub(crate) fn image(&self) -> &kiri_image::Image {
         &self.image
     }

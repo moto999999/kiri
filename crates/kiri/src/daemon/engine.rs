@@ -2342,6 +2342,10 @@ pub struct Engine {
     #[cfg(test)]
     boot_attempts: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
+    /// Test seam: when armed, the next `start` succeeds (status -> Running)
+    /// without a VM. Never set in production builds.
+    fake_start_success_until_test: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     create_layer_fixture: OnceLock<CreateLayerFixture>,
     #[cfg(test)]
     copy_fixture: OnceLock<CopyFixture>,
@@ -2613,6 +2617,8 @@ impl Engine {
             waking: Mutex::new(()),
             #[cfg(test)]
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fake_start_success_until_test: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             create_layer_fixture: OnceLock::new(),
             #[cfg(test)]
@@ -5703,6 +5709,17 @@ impl Engine {
                     STOPPED,
                 )));
             }
+        }
+        #[cfg(test)]
+        if self
+            .fake_start_success_until_test
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            // Test seam: a fake successful start without a VM. Never set in
+            // production builds; used by the CRI lifecycle tests.
+            let id = self.resolve(key)?;
+            self.set_status(&id, Status::Running);
+            return Ok(());
         }
         drop(_starting);
         let _awake = self.hold_awake();
@@ -13286,6 +13303,14 @@ pub fn boot_without_vm(root: &std::path::Path) -> Arc<Engine> {
 impl Engine {
     pub(super) fn set_status(&self, id: &str, status: Status) {
         self.lock().containers.get_mut(id).unwrap().status = status;
+    }
+
+    /// Arms the fake-start test seam: the next `Engine::start` on this
+    /// engine succeeds (status -> Running) without booting or touching a
+    /// VM. Never set in production builds.
+    pub(super) fn arm_fake_start_success_for_test(&self) {
+        self.fake_start_success_until_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(super) fn exit_for_test(&self, id: &str, code: i32) {
