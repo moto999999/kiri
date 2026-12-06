@@ -12,10 +12,13 @@
 //!   Engine IDs. Engine IDs are assigned only after the Engine creates the
 //!   container, so records carry `Option<String>` engine ids while in
 //!   `Creating` state.
-//! - Lifecycle state machine (sandbox and container alike):
+//! - Sandbox lifecycle state machine (pause container record):
 //!   `CREATING → READY → STOPPING → STOPPED → REMOVING → REMOVED`.
-//!   `Removed` is a tombstone: the record stays durably with its metadata
-//!   preserved, so repeated removals are idempotent.
+//!   Workload-container lifecycle state machine (workload record):
+//!   `CREATING → CREATED → STARTING → RUNNING → STOPPING → EXITED →
+//!   REMOVING → REMOVED`. `Removed` is a tombstone in both machines: the
+//!   record stays durably with its metadata preserved, so repeated
+//!   removals are idempotent.
 //! - The workload association is persisted with the sandbox record, so a
 //!   crash between CreateContainer and Engine create is recoverable and a
 //!   retry never creates a duplicate pause container.
@@ -62,8 +65,77 @@ pub(crate) const OWNER_LABEL: &str = "dev.kiri.cri.owner";
 /// The value of `OWNER_LABEL` on a pause container.
 pub(crate) const OWNER_POD_SANDBOX: &str = "pod-sandbox";
 
-/// The durable lifecycle states of a sandbox record (and, in the same
-/// shape, a workload-container record).
+/// Label a workload container carries, tying it to its parent durable
+/// PodSandboxRecord. Recovery checks it together with the ownership
+/// marker and the workload-id label before it associates a container
+/// with a record — a container whose sandbox association matches but
+/// whose workload-id label or ownership marker is missing or wrong is
+/// never adopted.
+pub(crate) const WORKLOAD_SANDBOX_LABEL: &str = "dev.kiri.workload.sandbox";
+
+/// Label a workload container carries, tying it to one durable
+/// workload-container record. Recovery checks it together with the
+/// parent sandbox label and the ownership marker — a container whose
+/// workload-id matches but whose sandbox association or ownership
+/// marker is missing or wrong is never adopted.
+pub(crate) const WORKLOAD_LABEL: &str = "dev.kiri.workload.id";
+
+/// The value of `OWNER_LABEL` on a workload container — distinct from
+/// `OWNER_POD_SANDBOX` (the pause's value), so a container with a
+/// matching sandbox association but the wrong marker value (the other
+/// way around) is never adopted. The value itself is the durable kind
+/// marker: `pod-sandbox` is the pause, `workload` is the workload.
+pub(crate) const OWNER_WORKLOAD: &str = "workload";
+
+/// The durable lifecycle states of a workload-container record. The
+/// pause (sandbox) record keeps its own 6-variant `RecordState` machine;
+/// this is the workload machine, with eight states. `Removed` is the
+/// terminal tombstone.
+///
+/// - `Creating`: the reservation record is persisted, no Engine container
+///   exists yet (the crash window between reservation and Engine create).
+/// - `Created`: the Engine create succeeded, the Engine id is persisted,
+///   the container has not been started yet.
+/// - `Starting`: the start intent is persisted, the Engine start is in
+///   progress or succeeded but the Running transition was not persisted.
+/// - `Running`: the start succeeded, the Engine id and timestamps are
+///   persisted.
+/// - `Stopping`: the stop intent is persisted, the Engine stop is in
+///   progress or succeeded but the Exited transition was not persisted.
+/// - `Exited`: the stop succeeded (or the container exited without a
+///   stop request), the Engine id and timestamps are persisted.
+/// - `Removing`: the removal intent is persisted, the Engine removal is
+///   in progress or succeeded but the Removed tombstone was not persisted.
+/// - `Removed`: terminal tombstone — metadata preserved, never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkloadState {
+    Creating,
+    Created,
+    Starting,
+    Running,
+    Stopping,
+    Exited,
+    Removing,
+    Removed,
+}
+
+impl WorkloadState {
+    /// Terminal records are left alone by recovery and by every caller.
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, WorkloadState::Removed)
+    }
+
+    /// True for states in which the container is (or is about to be)
+    /// running — excluded from ListContainers only when the actual Engine
+    /// state says otherwise (the record is intent, the Engine is the
+    /// truth).
+    pub(crate) fn implies_running(self) -> bool {
+        matches!(self, WorkloadState::Starting | WorkloadState::Running)
+    }
+}
+
+/// The durable lifecycle states of a sandbox record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RecordState {
@@ -174,7 +246,7 @@ pub(crate) struct ContainerRecord {
     /// Path relative to the sandbox's `log_directory`.
     pub(crate) log_path: String,
     pub(crate) mounts: Vec<MountRecord>,
-    pub(crate) state: RecordState,
+    pub(crate) state: WorkloadState,
     /// Unix nanoseconds.
     pub(crate) created_ns: u64,
     pub(crate) started_ns: Option<u64>,
@@ -330,6 +402,45 @@ fn find_pause_by_labels(engine: &Engine, sandbox_id: &str) -> PauseMatch {
             PauseMatch::Unique(id, status)
         }
         _ => PauseMatch::Ambiguous,
+    }
+}
+
+/// The outcome of scanning for a workload container carrying all three
+/// workload ownership labels: none, exactly one (with the Engine's status),
+/// or more than one (ambiguous — never adopted).
+#[derive(Debug)]
+enum WorkloadMatch {
+    None,
+    Unique(String, Status),
+    Ambiguous,
+}
+
+/// Scans the Engine for a container carrying ALL of the workload ownership
+/// labels: the parent CRI sandbox id, the CRI workload-container id and
+/// the ownership marker. Only a unique, confidently associated container is
+/// returned — ambiguity is reported, never guessed; never adopts on
+/// guessed names, timestamps or partial label matches; never adopts a
+/// pause container (the ownership marker value is distinct).
+fn find_workload_by_labels(engine: &Engine, sandbox_id: &str, container_id: &str) -> WorkloadMatch {
+    let matches: Vec<(String, Status)> = engine.each(|c| {
+        let labels = &c.spec.labels;
+        let sandbox_ok =
+            labels.get(WORKLOAD_SANDBOX_LABEL).and_then(|v| v.as_str()) == Some(sandbox_id);
+        let id_ok = labels.get(WORKLOAD_LABEL).and_then(|v| v.as_str()) == Some(container_id);
+        let owner_ok = labels.get(OWNER_LABEL).and_then(|v| v.as_str()) == Some(OWNER_WORKLOAD);
+        if sandbox_ok && id_ok && owner_ok {
+            Some((c.id.clone(), c.status))
+        } else {
+            None
+        }
+    });
+    match matches.len() {
+        0 => WorkloadMatch::None,
+        1 => {
+            let (id, status) = matches.into_iter().next().expect("one match");
+            WorkloadMatch::Unique(id, status)
+        }
+        _ => WorkloadMatch::Ambiguous,
     }
 }
 
@@ -696,30 +807,222 @@ impl PodSandboxStore {
                 },
             }
 
-            // 2. Workload association: never-created records are tombstoned
-            // (safe — they were never real); records with missing Engine
-            // containers are diagnosed and left untouched. Terminal records
-            // are left alone — their tombstone is the final state.
+            // 2. Workload association: terminal records are left alone.
+            // Records with a missing Engine container are diagnosed and
+            // left untouched — with one safe completion path, a REMOVING
+            // record whose Engine container is gone (removal is effectively
+            // complete). Records in the crash window (CREATING, no Engine
+            // id) are adopted via the three ownership labels only — never
+            // guessed — or, when no Engine container matches at all,
+            // tombstoned as REMOVED (safe: they were never real).
             for workload in &mut self.sandboxes[i].workload_containers {
                 if workload.state.is_terminal() {
                     continue;
                 }
+                let container_id = workload.container_id.clone();
                 match workload.engine_container_id.as_ref() {
                     Some(engine_id) => {
                         if engine.with(engine_id, |_| ()).is_err() {
+                            if workload.state == WorkloadState::Removing {
+                                // The Engine container is gone while the
+                                // record is REMOVING: the removal is
+                                // effectively complete, so the tombstone is
+                                // the honest state.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?}'s Engine container {engine_id} is missing while in REMOVING; removal is effectively complete; tombstoned as REMOVED"
+                                ));
+                                workload.state = WorkloadState::Removed;
+                            } else {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?}'s Engine container {engine_id} not found; record left untouched in state {cstate:?}",
+                                    cstate = workload.state
+                                ));
+                            }
+                            continue;
+                        }
+                        // Engine container is present: reconcile the
+                        // recorded state with the actual Engine status.
+                        // The engine probe above succeeded, so `actual` is
+                        // always Some; a probe failure here would mean
+                        // the container vanished mid-recovery, which is
+                        // left untouched with a diagnostic.
+                        let Some(actual) = engine.with(engine_id, |c| c.status).ok() else {
                             diagnostics.push(format!(
-                                "sandbox {sandbox_id}: workload container {container_id:?}'s Engine container {engine_id} not found; record left untouched in state {cstate:?}",
-                                container_id = workload.container_id,
-                                cstate = workload.state
+                                "sandbox {sandbox_id}: workload container {container_id:?}'s Engine container {engine_id} could not be probed; record left untouched"
                             ));
+                            continue;
+                        };
+                        let recorded = workload.state;
+                        match (recorded, actual) {
+                            (WorkloadState::Creating, _) => {
+                                // CREATING never persists an Engine id;
+                                // inconsistent. Leave untouched.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is CREATING but carries an Engine id; record left untouched"
+                                ));
+                            }
+                            (WorkloadState::Created, Status::Running) => {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is CREATED but is running; advanced to RUNNING"
+                                ));
+                                workload.state = WorkloadState::Running;
+                                workload.started_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Created, Status::Exited) => {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is CREATED but is exited; advanced to EXITED"
+                                ));
+                                workload.state = WorkloadState::Exited;
+                                workload.finished_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Starting, Status::Created) => {
+                                // Start was persisted but the Engine never
+                                // started it — back to CREATED (the
+                                // container exists but was never started).
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STARTING but the Engine never started it; advanced to CREATED"
+                                ));
+                                workload.state = WorkloadState::Created;
+                            }
+                            (WorkloadState::Starting, Status::Running) => {
+                                // Start happened but the RUNNING transition
+                                // was never persisted — advance.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STARTING but is running; advanced to RUNNING"
+                                ));
+                                workload.state = WorkloadState::Running;
+                                workload.started_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Starting, Status::Exited) => {
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STARTING but is exited; advanced to EXITED"
+                                ));
+                                workload.state = WorkloadState::Exited;
+                                workload.finished_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Stopping, Status::Running) => {
+                                // Stop was persisted but never happened —
+                                // back to RUNNING.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STOPPING but is running; advanced to RUNNING"
+                                ));
+                                workload.state = WorkloadState::Running;
+                            }
+                            (WorkloadState::Stopping, Status::Exited) => {
+                                // Stop happened but the EXITED tombstone
+                                // was never persisted — advance.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STOPPING but is exited; advanced to EXITED"
+                                ));
+                                workload.state = WorkloadState::Exited;
+                                workload.finished_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Stopping, Status::Created) => {
+                                // Container was never started and stop was
+                                // persisted — inconsistent; leave untouched.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is STOPPING but the Engine never started it; record left untouched"
+                                ));
+                            }
+                            (WorkloadState::Running, Status::Exited) => {
+                                // Engine recorded the exit but the record
+                                // didn't — advance.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is RUNNING but is exited; advanced to EXITED"
+                                ));
+                                workload.state = WorkloadState::Exited;
+                                workload.finished_ns = Some(unix_ns());
+                            }
+                            (WorkloadState::Running, Status::Created) => {
+                                // Engine says the container was never
+                                // started — inconsistent with RUNNING.
+                                // Leave untouched (never fabricated state).
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is RUNNING but the Engine never started it; record left untouched"
+                                ));
+                            }
+                            (WorkloadState::Exited, Status::Running) => {
+                                // Exited with a running Engine container —
+                                // inconsistent. Leave untouched.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is EXITED but is running; record left untouched"
+                                ));
+                            }
+                            (WorkloadState::Exited, Status::Created) => {
+                                // Exited with an unstarted container —
+                                // inconsistent. Leave untouched.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: workload container {container_id:?} is EXITED but the Engine never started it; record left untouched"
+                                ));
+                            }
+                            (WorkloadState::Removing, _) => {
+                                // Removal in progress — leave untouched.
+                            }
+                            (WorkloadState::Removed, _) => {
+                                // Unreachable: terminal records are
+                                // skipped at the top of the loop.
+                            }
+                            (WorkloadState::Created, Status::Created)
+                            | (WorkloadState::Running, Status::Running)
+                            | (WorkloadState::Exited, Status::Exited) => {
+                                // Consistent — nothing to reconcile.
+                            }
                         }
                     }
                     None => {
-                        diagnostics.push(format!(
-                            "sandbox {sandbox_id}: workload container {container_id:?} never reached Engine create; tombstoned as REMOVED",
-                            container_id = workload.container_id
-                        ));
-                        workload.state = RecordState::Removed;
+                        // Crash window: the reservation was persisted but
+                        // the Engine id never made it to the record.
+                        // Adopt only via the three ownership labels, never
+                        // on guessed names, timestamps or partial matches.
+                        if workload.state == WorkloadState::Creating {
+                            match find_workload_by_labels(
+                                engine,
+                                &sandbox_id,
+                                &workload.container_id,
+                            ) {
+                                WorkloadMatch::Ambiguous => {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: multiple workload containers match all three ownership labels; record left untouched in CREATING"
+                                    ));
+                                }
+                                WorkloadMatch::Unique(id, status) => {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: workload container {container_id:?} created but never persisted (crash window); recovered from ownership labels"
+                                    ));
+                                    workload.engine_container_id = Some(id.clone());
+                                    match status {
+                                        Status::Running => {
+                                            workload.state = WorkloadState::Running;
+                                            workload.started_ns = Some(unix_ns());
+                                        }
+                                        Status::Exited => {
+                                            workload.state = WorkloadState::Exited;
+                                            workload.finished_ns = Some(unix_ns());
+                                        }
+                                        Status::Created => {
+                                            workload.state = WorkloadState::Created;
+                                        }
+                                    }
+                                }
+                                WorkloadMatch::None => {
+                                    // No Engine container carries the
+                                    // labels: the container was never real.
+                                    // The tombstone is safe.
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: workload container {container_id:?} never reached Engine create (no matching Engine container); tombstoned as REMOVED"
+                                    ));
+                                    workload.state = WorkloadState::Removed;
+                                }
+                            }
+                        } else {
+                            // A non-CREATING record with no Engine id is
+                            // inconsistent — the state machine never
+                            // persists such a transition. Leave untouched.
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: workload container {container_id:?} is in state {cstate:?} but never recorded an Engine id; record left untouched",
+                                cstate = workload.state
+                            ));
+                        }
                     }
                 }
             }
@@ -767,7 +1070,7 @@ mod tests {
                 readonly: true,
                 mount_options: vec!["noexec".to_string()],
             }],
-            state: RecordState::Ready,
+            state: WorkloadState::Running,
             created_ns: unix_ns(),
             started_ns: Some(unix_ns()),
             finished_ns: None,
@@ -838,7 +1141,7 @@ mod tests {
         assert_eq!(rec.workload_containers.len(), 1);
         let container = &rec.workload_containers[0];
         assert_eq!(container.container_id, "container-1");
-        assert_eq!(container.state, RecordState::Ready);
+        assert_eq!(container.state, WorkloadState::Running);
         assert_eq!(container.mounts.len(), 1);
         assert_eq!(container.mounts[0].mount_options, vec!["noexec"]);
         assert_eq!(container.image.image_id, "sha256:0123");
@@ -1077,10 +1380,11 @@ mod tests {
         let mut store = PodSandboxStore::load(&root).0;
         let mut record = sandbox_record("workload-sandbox");
         record.workload_containers[0].engine_container_id = None;
+        record.workload_containers[0].state = WorkloadState::Creating;
         store.add_sandbox(record).unwrap();
         let diagnostics = store.recover(&_engine);
         let rec = store.get("workload-sandbox").unwrap();
-        assert_eq!(rec.workload_containers[0].state, RecordState::Removed);
+        assert_eq!(rec.workload_containers[0].state, WorkloadState::Removed);
         assert!(
             diagnostics
                 .iter()
@@ -1286,6 +1590,166 @@ mod tests {
             "a sandbox with live workload associations must not be tombstoned"
         );
         assert!(diagnostics.iter().any(|d| d.contains("left untouched")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Creates an Engine container carrying all three workload ownership
+    /// labels, never via a VM (Engine::create accepts the no-layers test
+    /// image without a VM).
+    fn live_workload(engine: &Engine, name: &str, sandbox_id: &str, container_id: &str) -> String {
+        let labels = serde_json::json!({
+            WORKLOAD_SANDBOX_LABEL: sandbox_id,
+            WORKLOAD_LABEL: container_id,
+            OWNER_LABEL: OWNER_WORKLOAD,
+        });
+        let spec: crate::daemon::engine::Spec =
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none",
+                "labels": labels,
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+        engine
+            .create(Some(name.into()), spec, &test_image())
+            .unwrap()
+    }
+
+    #[test]
+    fn recovery_crash_window_adopts_unique_label_match() {
+        let root = fixture_root("crash-window-adopt");
+        let engine = boot_without_vm(&root);
+        let engine_id = live_workload(&engine, "app", "crash-window-adopt-sandbox", "container-1");
+        engine.set_status(&engine_id, crate::daemon::engine::Status::Running);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("crash-window-adopt-sandbox");
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: None,
+            state: WorkloadState::Creating,
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("crash-window-adopt-sandbox").unwrap();
+        let workload = &rec.workload_containers[0];
+        assert_eq!(
+            workload.engine_container_id.as_deref(),
+            Some(engine_id.as_str()),
+            "the confidently associated workload must be adopted"
+        );
+        assert_eq!(
+            workload.state,
+            WorkloadState::Running,
+            "a running Engine container must be reported RUNNING"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains("crash window")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_crash_window_adoption_maps_exit_and_created_status() {
+        let root = fixture_root("crash-window-exit");
+        let engine = boot_without_vm(&root);
+        let engine_id = live_workload(&engine, "app", "crash-window-exit-sandbox", "container-1");
+        engine.set_status(&engine_id, crate::daemon::engine::Status::Exited);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("crash-window-exit-sandbox");
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: None,
+            state: WorkloadState::Creating,
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let _ = store.recover(&engine);
+        let rec = store.get("crash-window-exit-sandbox").unwrap();
+        let workload = &rec.workload_containers[0];
+        assert_eq!(
+            workload.engine_container_id.as_deref(),
+            Some(engine_id.as_str())
+        );
+        assert_eq!(workload.state, WorkloadState::Exited);
+        assert!(workload.finished_ns.is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_crash_window_ambiguous_match_leaves_unresolved() {
+        let root = fixture_root("crash-window-ambiguous");
+        let engine = boot_without_vm(&root);
+        let engine_a = live_workload(
+            &engine,
+            "app-a",
+            "crash-window-ambiguous-sandbox",
+            "container-1",
+        );
+        let engine_b = live_workload(
+            &engine,
+            "app-b",
+            "crash-window-ambiguous-sandbox",
+            "container-1",
+        );
+        let _ = (engine_a, engine_b);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("crash-window-ambiguous-sandbox");
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: None,
+            state: WorkloadState::Creating,
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("crash-window-ambiguous-sandbox").unwrap();
+        let workload = &rec.workload_containers[0];
+        assert!(
+            workload.engine_container_id.is_none(),
+            "an ambiguous match must never be adopted"
+        );
+        assert_eq!(workload.state, WorkloadState::Creating);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("multiple workload containers")),
+            "ambiguity must be reported: {diagnostics:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_missing_engine_container_in_removing_advances_to_tombstone() {
+        let root = fixture_root("removing-missing");
+        let engine = boot_without_vm(&root);
+        let engine_id = live_workload(&engine, "app", "removing-missing-sandbox", "container-1");
+        // Simulate the engine container disappearing (removal completed on
+        // the engine side, tombstone never persisted): the only way for it
+        // to vanish is an Engine remove, which a test can perform through
+        // the public seam — the Engine record must then be gone.
+        engine.remove(&engine_id, false, false).unwrap();
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("removing-missing-sandbox");
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: Some(engine_id.clone()),
+            state: WorkloadState::Removing,
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("removing-missing-sandbox").unwrap();
+        let workload = &rec.workload_containers[0];
+        assert_eq!(
+            workload.state,
+            WorkloadState::Removed,
+            "a removal whose Engine container is gone is effectively complete"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("effectively complete")),
+            "the completion must be reported: {diagnostics:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

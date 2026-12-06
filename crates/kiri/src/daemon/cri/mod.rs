@@ -1,15 +1,18 @@
 //! Native Kubernetes CRI v1 gRPC server (`daemon/cri/`).
 //!
-//! M2.2 + M2.3a + M2.3b scope — **gRPC foundation, the durable sandbox
-//! persistence/recovery foundation, and the five PodSandbox lifecycle
-//! RPCs**. The two CRI services are registered on a dedicated Tokio thread
-//! (`server.rs`). Implemented: the three lightweight RPCs
+//! M2.2 + M2.3a + M2.3b + M2.3c scope — **gRPC foundation, the durable
+//! sandbox persistence/recovery foundation, the five PodSandbox lifecycle
+//! RPCs and the six workload-container lifecycle RPCs**. The two CRI
+//! services are registered on a dedicated Tokio thread (`server.rs`).
+//! Implemented: the three lightweight RPCs
 //! (`RuntimeService/Version`, `RuntimeService/RuntimeConfig`,
-//! `RuntimeService/Status`) and the five PodSandbox lifecycle RPCs
+//! `RuntimeService/Status`), the five PodSandbox lifecycle RPCs
 //! (`RunPodSandbox`, `StopPodSandbox`, `RemovePodSandbox`,
-//! `PodSandboxStatus`, `ListPodSandbox`). Everything else — including all
-//! container lifecycle RPCs — returns `tonic::Status::unimplemented`, and
-//! `mount_options` remains unadvertised. No CNI, no image operations.
+//! `PodSandboxStatus`, `ListPodSandbox`) and the six workload-container
+//! RPCs (`CreateContainer`, `StartContainer`, `StopContainer`,
+//! `RemoveContainer`, `ContainerStatus`, `ListContainers`). Everything else
+//! returns `tonic::Status::unimplemented`, and `mount_options` remains
+//! unadvertised (`mount_options: false`). No CNI, no image operations.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
@@ -18,19 +21,28 @@
 //! through Kiri's local image Store — no pull, no annotation parsing — and
 //! backs the RunPodSandbox handler.
 //!
-//! `pod.rs` (M2.3a) is the durable persistence/recovery foundation:
+//! `pod.rs` (M2.3a/c1) is the durable persistence/recovery foundation:
 //! `sandboxes.json` (atomic tmp+rename save, corruption salvage, exactly
 //! like containers.json and volumes.json), `PodSandboxRecord` +
-//! `ContainerRecord` with stable opaque CRI ids, the durable lifecycle
-//! state machine (`CREATING → READY → STOPPING → STOPPED → REMOVING →
-//! REMOVED`, terminal tombstones preserved), and a one-time recovery pass in
-//! `server.rs::serve_until_shutdown` (before the listener accepts
-//! requests). `lifecycle.rs` (M2.3b) is the thin adapter over that
-//! foundation and the Engine: it validates the request, reserves the
-//! stable opaque CRI id, resolves + creates + starts the pause container
-//! (isolation or host networking, both through the same Engine path) and
-//! persists the Engine id + READY transition immediately after a
-//! successful start. Container lifecycle RPCs land at M2.3c/d.
+//! `ContainerRecord` (workload records inside the sandbox record) with
+//! stable opaque CRI ids, the durable lifecycle state machine (sandbox:
+//! `CREATING → READY → STOPPING → STOPPED → REMOVING → REMOVED`; workload:
+//! `CREATING → CREATED → STARTING → RUNNING → STOPPING → EXITED →
+//! REMOVING → REMOVED`, terminal tombstones preserved), and a one-time
+//! recovery pass in `server.rs::serve_until_shutdown` (before the listener
+//! accepts requests). `lifecycle.rs` (M2.3b) is the thin adapter over that
+//! foundation and the Engine: it validates the request, reserves the stable
+//! opaque CRI id, resolves + creates + starts the pause container (isolation
+//! or host networking, both through the same Engine path) and persists the
+//! Engine id + READY transition immediately after a successful start.
+//! `containers.rs` (M2.3c) is the workload-container adapter over the same
+//! foundation: it validates the request, reserves the stable opaque CRI id,
+//! and persists the reservation record (state CREATING) before the Engine is
+//! touched, then creates the workload container (never started — start is
+//! the separate `StartContainer` RPC) and persists the Engine id + CREATED
+//! transition immediately after a successful create. The remaining
+//! workload RPCs cover start/stop/remove/status/list; `StopPodSandbox` and
+//! `RemovePodSandbox` handle their dependent workloads before the pause.
 //!
 //! Design: `docs/native-cri/architecture.md` §3.2 (sandbox model), §4 (server/
 //! lifecycle/socket) and §4.8 (startup sequence), §4.6 (readiness reporting),
@@ -59,6 +71,7 @@
 //! `daemon/mod.rs::run` — from needing `protoc` on PATH.
 
 pub(crate) mod config;
+pub(crate) mod containers;
 pub(crate) mod generated;
 pub(crate) mod image;
 pub(crate) mod lifecycle;

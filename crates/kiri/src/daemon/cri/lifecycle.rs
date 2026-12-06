@@ -19,8 +19,7 @@
 //!   via the two ownership labels (`SANDBOX_LABEL` + `OWNER_LABEL`), never on
 //!   guessed names, timestamps or partial matches.
 //!
-//! Namespace semantics at M2.3b (no CNI, no fabricated IP, no workload
-//! lifecycle):
+//! Namespace semantics at M2.3b (no CNI, no fabricated IP):
 //! - isolated sandbox (network POD) → `network_mode="none"` — an isolated
 //!   netns with no CNI; the pause is created and started, but no IP is
 //!   assigned or reported.
@@ -34,10 +33,17 @@
 //! overhead/resources. `cgroup_parent` is **recorded, never applied**
 //! (design §3.7, risks.md R10 — no per-pod cgroup exists yet).
 //!
+//! The pause is created with IPC shareable (`IpcMode: "shareable"`) so a
+//! workload container in IPC POD can join its IPC namespace at M2.3c; the
+//! pause itself shares nothing else (no network, PID, mount or UTS join
+//! with its workloads).
+//!
 //! Status never reports readiness while the pause is missing/exited/
 //! unusable, never fabricates a network IP, and never reports a sandbox
 //! that has been removed (terminal records are invisible).
-//! `containers_statuses` is empty — no workload lifecycle at M2.3b.
+//! `containers_statuses` is empty — sandbox status does not aggregate
+//! workload statuses at M2.3c; the kubelet uses `ContainerStatus` and
+//! `ListContainers` for that.
 
 use std::collections::BTreeMap;
 
@@ -460,7 +466,14 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 dns_options: Vec::new(),
                 domainname: String::new(),
                 links: Vec::new(),
-                host_opts: serde_json::Value::Null,
+                // Shareable IPC: a workload container in IPC POD joins the
+                // pause's IPC namespace via `host_opts.IpcMode ==
+                // "container:<pause-id>"` (engine.rs `ipc_container`), which
+                // requires the pause to be created with
+                // `IpcMode: "shareable"`. The pause stays effectively bare —
+                // it shares no network, PID or mount namespace with its
+                // workloads; only IPC is shareable.
+                host_opts: serde_json::json!({ "IpcMode": "shareable" }),
                 volumes_from: Vec::new(),
                 pid_mode: String::new(),
                 wsl_distro: None,
@@ -523,9 +536,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
 
     /// `StopPodSandbox` — persist STOPPING, then stop the pause (idempotent
     /// repeated calls; a missing pause is already down), then persist STOPPED.
-    /// Never removes the pause. Never removes dependent workloads (M2.3c
-    /// owns workload lifecycle — a live workload record makes the stop
-    /// unsafe, so it is rejected honestly).
+    /// Never removes the pause or the durable records. Stops the dependent
+    /// workload containers first (M2.3c), then the pause: a running workload
+    /// joined the pause's namespaces, so the pause cannot be stopped safely
+    /// while a dependent process still runs.
     pub(crate) async fn stop_pod_sandbox(
         &self,
         request: StopPodSandboxRequest,
@@ -560,19 +574,6 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             return Ok(Response::new(StopPodSandboxResponse {}));
         }
 
-        // A live workload record makes a workload-less stop unsafe: M2.3c
-        // owns workload lifecycle. Reject rather than stop a pause with
-        // live dependents.
-        let has_live_workload = record
-            .workload_containers
-            .iter()
-            .any(|c| !c.state.is_terminal());
-        if has_live_workload {
-            return Err(Status::failed_precondition(format!(
-                "pod sandbox {sandbox_id} has live workload containers; stopping them is M2.3c scope"
-            )));
-        }
-
         // Persist the STOPPING intent — crash-safe, and a retry resumes here.
         {
             let mut store = self
@@ -583,6 +584,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .with_sandbox(&sandbox_id, |r| r.state = RecordState::Stopping)
                 .map_err(|e| map_store_error(e, &sandbox_id))?;
         }
+
+        // Stop the dependent workload containers first. Each one persists
+        // its own STOPPING intent and actual final state; a failure leaves
+        // the sandbox STOPPING (safe to retry).
+        self.stop_sandbox_workloads(&sandbox_id, &record.workload_containers)
+            .await?;
 
         // Stop the pause — blocking work, store mutex released.
         let engine = self.engine();
@@ -616,10 +623,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }
     }
 
-    /// `RemovePodSandbox` — never removes the pause while dependent workloads
-    /// exist, never removes the durable record or metadata, always retries
-    /// safely. Stops the pause if required, then removes the Engine container,
-    /// then persists the REMOVED tombstone. Repeated removal is idempotent.
+    /// `RemovePodSandbox` — never removes the durable record or metadata,
+    /// always retries safely. Force-removes the dependent workload containers
+    /// first (M2.3c, `docker rm -f` semantics), then stops/removes the pause,
+    /// then persists the sandbox REMOVED tombstone. Repeated removal is
+    /// idempotent.
     pub(crate) async fn remove_pod_sandbox(
         &self,
         request: RemovePodSandboxRequest,
@@ -648,17 +656,6 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             return Ok(Response::new(RemovePodSandboxResponse {}));
         }
 
-        // Never remove the pause while dependent workloads exist.
-        let has_live_workload = record
-            .workload_containers
-            .iter()
-            .any(|c| !c.state.is_terminal());
-        if has_live_workload {
-            return Err(Status::failed_precondition(format!(
-                "pod sandbox {sandbox_id} has live workload containers; removing them is M2.3c scope"
-            )));
-        }
-
         // Persist the REMOVING intent — crash-safe; retries resume here.
         {
             let mut store = self
@@ -669,6 +666,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .with_sandbox(&sandbox_id, |r| r.state = RecordState::Removing)
                 .map_err(|e| map_store_error(e, &sandbox_id))?;
         }
+
+        // Force-remove the dependent workload containers first (each keeps
+        // its REMOVED tombstone). A failure leaves the sandbox REMOVING —
+        // safe to retry.
+        self.remove_sandbox_workloads(&sandbox_id, &record.workload_containers)
+            .await?;
 
         // Tear down the pause — blocking work, store mutex released.
         let engine = self.engine();
@@ -733,7 +736,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// Always honest about the `EngineStatus` (Created/Running/Exited);
     /// callers derive ready/notready from it, never from the durable record
     /// alone. Never fabricates an IP.
-    async fn probe_pause(&self, record: &PodSandboxRecord) -> Option<EngineStatus> {
+    pub(crate) async fn probe_pause(&self, record: &PodSandboxRecord) -> Option<EngineStatus> {
         let engine = self.engine();
         let pause_container_id = record.pause_container_id.clone();
         let sandbox_id = record.sandbox_id.clone();
@@ -770,7 +773,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// paused container that is confidently associated and running —
     /// never fabricated. Separate from the durable state: a READY record
     /// with a missing/exited pause must never report readiness.
-    async fn is_ready(&self, record: &PodSandboxRecord) -> bool {
+    pub(crate) async fn is_ready(&self, record: &PodSandboxRecord) -> bool {
         record.state.is_ready()
             && matches!(self.probe_pause(record).await, Some(EngineStatus::Running))
     }
@@ -837,7 +840,9 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 }),
             });
 
-        // No workload lifecycle at M2.3b: no container statuses, honestly empty.
+        // Workload lifecycle is handled by containers.rs at M2.3c; the
+        // pod-sandbox status path is not wired to report workload statuses
+        // at this slice — honestly empty.
         let containers_statuses: Vec<ContainerStatus> = Vec::new();
 
         // info is only populated when verbose — actual values, never
@@ -1029,7 +1034,7 @@ mod tests {
     use crate::daemon::cri::config::CriConfig;
     use crate::daemon::cri::pod::{
         ContainerRecord, NamespaceOptionsRecord, OWNER_LABEL, OWNER_POD_SANDBOX, PodSandboxStore,
-        PortMappingRecord, RecordState, SANDBOX_LABEL,
+        PortMappingRecord, RecordState, SANDBOX_LABEL, WorkloadState,
     };
     use crate::daemon::cri::runtime::RuntimeServiceImpl;
     use crate::daemon::engine::{Engine, Status as EngineStatus, boot_without_vm};
@@ -1315,6 +1320,16 @@ mod tests {
         assert_eq!(status, EngineStatus::Running);
         // Isolated default (network POD) -> network_mode "none".
         assert_eq!(network_mode, "none");
+        // Shareable IPC: the pause carries IpcMode "shareable" so workload
+        // containers in IPC POD can join it at M2.3c.
+        let host_opts = engine
+            .with(&pause_id, |c| c.spec.host_opts.clone())
+            .unwrap();
+        assert_eq!(
+            host_opts.get("IpcMode").and_then(|v| v.as_str()),
+            Some("shareable"),
+            "pause must be created with IpcMode=shareable for IPC POD joins"
+        );
 
         // Record preserves the config's metadata, labels and annotations.
         assert_eq!(rec.metadata_name, "web-abc123");
@@ -1847,7 +1862,7 @@ mod tests {
             annotations: BTreeMap::from([("a".into(), "b".into())]),
             log_path: "app/0.log".into(),
             mounts: Vec::new(),
-            state: RecordState::Ready,
+            state: WorkloadState::Running,
             created_ns: unix_ns(),
             started_ns: Some(unix_ns()),
             finished_ns: None,
@@ -1912,14 +1927,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_with_live_workload_is_failed_precondition_and_preserves_pause() {
+    async fn stop_with_live_workload_stops_workload_then_pause() {
         let root = fixture_root("stop-live-workload");
         let engine = boot_without_vm(&root);
         let pause_id = running_pause(&engine, "stop-workload-sandbox", "none");
-        engine.exit_for_test(&pause_id, 0);
         let workload_id = running_pause(&engine, "live-workload-sandbox-app", "none");
-        engine.exit_for_test(&workload_id, 0);
-        let _ = workload_id;
+        // Both exited before the stop lands (a real stop signalling through
+        // a VM does the same): the Engine records the workload's code.
+        engine.exit_for_test(&pause_id, 0);
+        engine.exit_for_test(&workload_id, 7);
         let svc = test_impl(&root, engine.clone());
         let mut record = ready_record(
             "stop-workload-sandbox",
@@ -1930,21 +1946,65 @@ mod tests {
             vec![workload_record("container-1", Some(workload_id.clone()))];
         persist(&svc, record);
 
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: "stop-workload-sandbox".into(),
+        })
+        .await
+        .unwrap();
+
+        // The dependent workload was stopped first, with its actual exit
+        // code and finish time persisted — never a fabricated exit.
+        let rec = record_of(&svc, "stop-workload-sandbox");
+        assert_eq!(rec.state, RecordState::Stopped);
+        let workload = &rec.workload_containers[0];
+        assert_eq!(workload.state, WorkloadState::Exited);
+        assert_eq!(workload.exit_code, 7);
+        assert!(workload.finished_ns.is_some());
+        // Neither Engine container was removed by a stop.
+        assert!(engine.with(&pause_id, |_| ()).is_ok());
+        assert!(engine.with(&workload_id, |_| ()).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stop_with_unconfirmable_workload_is_honest_and_leaves_sandbox_stopping() {
+        let root = fixture_root("stop-workload-missing");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "stop-missing-workload-sandbox", "none");
+        engine.exit_for_test(&pause_id, 0);
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record(
+            "stop-missing-workload-sandbox",
+            Some(pause_id.clone()),
+            RecordState::Ready,
+        );
+        // Durable intent RUNNING, but the Engine container is gone: the stop
+        // cannot be confirmed and must never fabricate an exit.
+        record.workload_containers = vec![workload_record(
+            "container-1",
+            Some("gone-engine-id".into()),
+        )];
+        persist(&svc, record);
+
         let err = svc
             .stop_pod_sandbox(StopPodSandboxRequest {
-                pod_sandbox_id: "stop-workload-sandbox".into(),
+                pod_sandbox_id: "stop-missing-workload-sandbox".into(),
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(err.message().contains("M2.3c"), "{}", err.message());
-
-        // The pause survives — nothing was stopped or removed.
-        assert!(engine.with(&pause_id, |c| c.status).is_ok());
-        assert_eq!(
-            record_of(&svc, "stop-workload-sandbox").state,
-            RecordState::Ready
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            err.message().contains("workload container container-1"),
+            "{}",
+            err.message()
         );
+
+        // The sandbox stays STOPPING (safe retry) and the pause is untouched.
+        let rec = record_of(&svc, "stop-missing-workload-sandbox");
+        assert_eq!(rec.state, RecordState::Stopping);
+        assert_eq!(rec.workload_containers[0].state, WorkloadState::Stopping);
+        assert!(rec.workload_containers[0].finished_ns.is_none());
+        assert!(engine.with(&pause_id, |_| ()).is_ok());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1993,36 +2053,72 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_with_live_workload_is_failed_precondition_and_preserves_pause() {
+    async fn remove_with_live_workload_force_removes_workloads_and_pause() {
         let root = fixture_root("remove-live-workload");
         let engine = boot_without_vm(&root);
         let pause_id = running_pause(&engine, "remove-workload-sandbox", "none");
-        engine.exit_for_test(&pause_id, 0);
         let workload_id = running_pause(&engine, "live-workload-sandbox-app", "none");
-        engine.exit_for_test(&workload_id, 0);
-        let _ = workload_id;
+        // The fake process exits before the forced removal (a real SIGKILL
+        // through a VM does the same); no VM is needed.
+        engine.exit_for_test(&pause_id, 0);
+        engine.exit_for_test(&workload_id, 137);
         let svc = test_impl(&root, engine.clone());
         let mut record = ready_record(
             "remove-workload-sandbox",
             Some(pause_id.clone()),
             RecordState::Ready,
         );
-        record.workload_containers =
-            vec![workload_record("container-1", Some(workload_id.clone()))];
+        let mut with_engine = workload_record("container-1", Some(workload_id.clone()));
+        with_engine.metadata_name = "app".into();
+        let mut without_engine = workload_record("container-2", None);
+        without_engine.container_id = "container-2".into();
+        without_engine.state = WorkloadState::Creating;
+        without_engine.metadata_name = "sidecar".into();
+        record.workload_containers = vec![with_engine, without_engine];
         persist(&svc, record);
 
-        let err = svc
-            .remove_pod_sandbox(RemovePodSandboxRequest {
-                pod_sandbox_id: "remove-workload-sandbox".into(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
-        assert!(err.message().contains("M2.3c"), "{}", err.message());
-        assert!(engine.with(&pause_id, |_| ()).is_ok(), "pause must survive");
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "remove-workload-sandbox".into(),
+        })
+        .await
+        .unwrap();
+
+        // Both the pause and the workload Engine container are gone; the
+        // sandbox and its workloads keep their metadata as tombstones.
+        assert!(
+            engine.with(&pause_id, |_| ()).is_err(),
+            "pause must be gone"
+        );
+        assert!(
+            engine.with(&workload_id, |_| ()).is_err(),
+            "workload container must be gone"
+        );
+        let rec = record_of(&svc, "remove-workload-sandbox");
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.metadata_name, "pod-remove-workload-sandbox");
+        let states: Vec<_> = rec
+            .workload_containers
+            .iter()
+            .map(|c| (c.container_id.as_str(), c.state))
+            .collect();
+        assert_eq!(
+            states,
+            vec![
+                ("container-1", WorkloadState::Removed),
+                ("container-2", WorkloadState::Removed),
+            ]
+        );
+        assert!(rec.workload_containers[0].finished_ns.is_none());
+
+        // Repeated removal is idempotent.
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "remove-workload-sandbox".into(),
+        })
+        .await
+        .unwrap();
         assert_eq!(
             record_of(&svc, "remove-workload-sandbox").state,
-            RecordState::Ready
+            RecordState::Removed
         );
         let _ = fs::remove_dir_all(&root);
     }

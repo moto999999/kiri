@@ -1,6 +1,9 @@
 //! `RuntimeService` handlers — M2.2 scope.
 //!
-//! Implemented exactly: Version, RuntimeConfig, Status. Every other RPC is
+//! Implemented: Version, RuntimeConfig, Status (M2.2), the five PodSandbox
+//! lifecycle RPCs (M2.3b) and the six workload-container lifecycle RPCs
+//! (M2.3c: CreateContainer, StartContainer, StopContainer, RemoveContainer,
+//! ContainerStatus, ListContainers). Every other RPC is
 //! `tonic::Status::unimplemented` via the generated default stubs
 //! (`generate_default_stubs(true)`, checked in at `generated/runtime.v1.rs`).
 //!
@@ -286,6 +289,48 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
     ) -> Result<Response<ListPodSandboxResponse>, Status> {
         self.list_pod_sandbox(request.into_inner()).await
     }
+
+    async fn create_container(
+        &self,
+        request: Request<CreateContainerRequest>,
+    ) -> Result<Response<CreateContainerResponse>, Status> {
+        self.create_container(request.into_inner()).await
+    }
+
+    async fn start_container(
+        &self,
+        request: Request<StartContainerRequest>,
+    ) -> Result<Response<StartContainerResponse>, Status> {
+        self.start_container(request.into_inner()).await
+    }
+
+    async fn stop_container(
+        &self,
+        request: Request<StopContainerRequest>,
+    ) -> Result<Response<StopContainerResponse>, Status> {
+        self.stop_container(request.into_inner()).await
+    }
+
+    async fn remove_container(
+        &self,
+        request: Request<RemoveContainerRequest>,
+    ) -> Result<Response<RemoveContainerResponse>, Status> {
+        self.remove_container(request.into_inner()).await
+    }
+
+    async fn container_status(
+        &self,
+        request: Request<ContainerStatusRequest>,
+    ) -> Result<Response<ContainerStatusResponse>, Status> {
+        self.container_status(request.into_inner()).await
+    }
+
+    async fn list_containers(
+        &self,
+        request: Request<ListContainersRequest>,
+    ) -> Result<Response<ListContainersResponse>, Status> {
+        self.list_containers(request.into_inner()).await
+    }
 }
 
 #[cfg(test)]
@@ -456,22 +501,82 @@ mod tests {
     async fn unsupported_rpc_defaults_to_unimplemented() {
         let (root, engine) = engine_fixture("unimplemented");
         let svc = test_impl(&root, engine);
-        // Directly drive the generated default method: every RPC except the
-        // eight implemented ones must be UNIMPLEMENTED via the default stub.
+        // Directly drive a generated default method: every RPC except the
+        // implemented ones (twelve at M2.3c) must be UNIMPLEMENTED via the
+        // default stub. EXEC_SYNC is still out of scope (M2.4).
         let err = svc
-            .list_containers(Request::new(ListContainersRequest { filter: None }))
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
-        let err = svc
-            .create_container(Request::new(CreateContainerRequest {
-                pod_sandbox_id: String::new(),
-                config: None,
-                sandbox_config: None,
+            .exec_sync(Request::new(ExecSyncRequest {
+                container_id: String::new(),
+                cmd: Vec::new(),
+                timeout: 0,
             }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn m2_3c_container_rpcs_are_routed() {
+        // M2.3c (this slice): all six workload-container lifecycle RPCs are
+        // routed through the generated tonic methods — they no longer
+        // return Unimplemented. A missing-field request must be
+        // InvalidArgument (the validation boundary), never a silent
+        // fall-through.
+        let (root, engine) = engine_fixture("m2-3c-routing");
+        let svc = test_impl(&root, engine);
+        // Invoke the inherent methods directly (the generated RuntimeService
+        // overlay delegates to them).
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: String::new(),
+                config: None,
+                sandbox_config: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = svc
+            .start_container(StartContainerRequest {
+                container_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = svc
+            .stop_container(StopContainerRequest {
+                container_id: String::new(),
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = svc
+            .remove_container(RemoveContainerRequest {
+                container_id: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = svc
+            .container_status(ContainerStatusRequest {
+                container_id: String::new(),
+                verbose: false,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        // LIST_CONTAINERS has no required field, but an unknown state value
+        // is rejected honestly rather than coerced into "no filter".
+        let err = svc
+            .list_containers(ListContainersRequest {
+                filter: Some(ContainerFilter {
+                    state: Some(ContainerStateValue { state: 99 }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[tokio::test]
