@@ -239,12 +239,49 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         return Err(Status::invalid_argument("config.log_directory is required"));
     }
 
-    // DNS config — normalized, kept for the record.
-    let dns_config = config.dns_config.as_ref().map(|d| DnsConfigRecord {
-        nameservers: d.servers.clone(),
-        searches: d.searches.clone(),
-        options: d.options.clone(),
-    });
+    // DNS config — normalized, validated, kept for the record. The record
+    // is the source of truth for the Engine Spec translation (below); the
+    // Engine renders the record into the pause's resolv.conf, and
+    // network-joined workloads inherit that file.
+    let mut dns_config = None;
+    if let Some(d) = config.dns_config.as_ref() {
+        // Nameservers must be IPs (as with Docker's `--dns`); searches and
+        // options must not carry control characters — the guest would
+        // reject malformed entries at render time; report them as CRI
+        // InvalidArgument instead. Entries are otherwise kept verbatim.
+        for v in &d.servers {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(Status::invalid_argument(format!(
+                    "dns server {v:?} contains control characters"
+                )));
+            }
+            if v.parse::<std::net::Ipv4Addr>().is_err() && v.parse::<std::net::Ipv6Addr>().is_err()
+            {
+                return Err(Status::invalid_argument(format!(
+                    "dns server {v:?} is not a valid IP address"
+                )));
+            }
+        }
+        for v in &d.searches {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(Status::invalid_argument(format!(
+                    "dns search domain {v:?} contains control characters"
+                )));
+            }
+        }
+        for v in &d.options {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(Status::invalid_argument(format!(
+                    "dns option {v:?} contains control characters"
+                )));
+            }
+        }
+        dns_config = Some(DnsConfigRecord {
+            nameservers: d.servers.clone(),
+            searches: d.searches.clone(),
+            options: d.options.clone(),
+        });
+    }
 
     // Port mappings — normalized; negative ports are invalid; an unknown
     // protocol is rejected, never silently dropped or coerced.
@@ -394,6 +431,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let sandbox_id_for_engine = sandbox_id.clone();
         let host_network = validated.host_network;
         let hostname = validated.hostname.clone();
+        // DNS config — translated into the list fields the Engine turns
+        // into `--dns` / `--dns-search` / `--dns-option` opts, which
+        // kiri-init renders into the pause's /etc/resolv.conf. The CRI
+        // proto has no per-pod domainname, so `domainname` stays empty.
+        let dns_config = validated.dns_config.clone();
 
         let outcome = tokio::task::spawn_blocking(move || {
             let image = match cri_config.resolve_sandbox_image(&engine) {
@@ -401,6 +443,18 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 Err(status) => return CreationOutcome::Failed(status),
             };
             let name = sandbox_id_for_engine.clone();
+            let dns_nameservers = dns_config
+                .as_ref()
+                .map(|d| d.nameservers.clone())
+                .unwrap_or_default();
+            let dns_search = dns_config
+                .as_ref()
+                .map(|d| d.searches.clone())
+                .unwrap_or_default();
+            let dns_options = dns_config
+                .as_ref()
+                .map(|d| d.options.clone())
+                .unwrap_or_default();
             let spec = Spec {
                 image: image.image().name.clone(),
                 image_id: image.image().config_digest.clone(),
@@ -461,9 +515,15 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 ipv6_address: String::new(),
                 mac_address: String::new(),
                 left_all_networks: false,
-                dns: Vec::new(),
-                dns_search: Vec::new(),
-                dns_options: Vec::new(),
+                // Translated from the persisted DNS record (below); empty
+                // when the config carried none — the Engine then renders
+                // only the host resolver, as before this M2.3c fix.
+                dns: dns_nameservers,
+                dns_search,
+                dns_options,
+                // CRI carries no per-pod domainname; the Engine leaves the
+                // domainname empty (Kiri's --domainname only when a
+                // network joined, which this pause never is).
                 domainname: String::new(),
                 links: Vec::new(),
                 // Shareable IPC: a workload container in IPC POD joins the
@@ -1472,6 +1532,248 @@ mod tests {
         assert_eq!(rec.port_mappings[0].host_port, 8080);
         assert_eq!(rec.port_mappings[1].protocol, "UDP");
         assert_eq!(rec.port_mappings[1].host_ip, "127.0.0.1");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_propagates_dns_into_the_pause_engine_spec() {
+        // Nameservers, search domains and options must reach the Engine
+        // Spec (the pause's `--dns` / `--dns-search` / `--dns-option`
+        // opts) — not just the durable record. The Engine renders them
+        // into the pause's /etc/resolv.conf (spec → net_opts → kiri-init,
+        // covered by engine.rs `net_opts_tests` and kiri-init's
+        // `resolv_conf_follows_the_dns_settings`), and network-joined
+        // workloads inherit that file via the NETNS-join bind.
+        let root = fixture_root("dns-transmission");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().name = "web-dns-prop".into();
+        config.metadata.as_mut().unwrap().uid = "uid-dns-prop".into();
+        config.dns_config = Some(DnsConfig {
+            servers: vec!["10.96.0.10".into()],
+            searches: vec!["default.svc.cluster.local".into()],
+            options: vec!["ndots:2".into()],
+        });
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.as_ref().unwrap();
+
+        // The pause Engine Spec carries the translated values verbatim.
+        let spec = engine.with(pause_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(
+            spec.dns,
+            vec!["10.96.0.10".to_string()],
+            "nameservers -> --dns"
+        );
+        assert_eq!(
+            spec.dns_search,
+            vec!["default.svc.cluster.local".to_string()],
+            "search domains -> --dns-search"
+        );
+        assert_eq!(
+            spec.dns_options,
+            vec!["ndots:2".to_string()],
+            "options -> --dns-option"
+        );
+        assert_eq!(
+            spec.domainname, "",
+            "CRI carries no per-pod domainname; it must stay empty"
+        );
+
+        // The record round-trips the same values (source of truth).
+        let dns = rec.dns_config.as_ref().unwrap();
+        assert_eq!(dns.nameservers, vec!["10.96.0.10".to_string()]);
+        assert_eq!(dns.searches, vec!["default.svc.cluster.local".to_string()]);
+        assert_eq!(dns.options, vec!["ndots:2".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_propagates_multiple_search_domains_and_options() {
+        let root = fixture_root("dns-multi-search");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().name = "web-multi-dns".into();
+        config.metadata.as_mut().unwrap().uid = "uid-multi-dns".into();
+        config.dns_config = Some(DnsConfig {
+            servers: vec!["10.96.0.10".into(), "10.96.0.11".into()],
+            searches: vec![
+                "default.svc.cluster.local".into(),
+                "svc.cluster.local".into(),
+                "cluster.local".into(),
+            ],
+            options: vec!["ndots:5".into(), "timeout:1".into()],
+        });
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.as_ref().unwrap();
+
+        let spec = engine.with(pause_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(
+            spec.dns,
+            vec!["10.96.0.10".to_string(), "10.96.0.11".to_string()]
+        );
+        assert_eq!(
+            spec.dns_search,
+            vec![
+                "default.svc.cluster.local".to_string(),
+                "svc.cluster.local".to_string(),
+                "cluster.local".to_string(),
+            ],
+            "every search domain reaches the --dns-search opts"
+        );
+        assert_eq!(
+            spec.dns_options,
+            vec!["ndots:5".to_string(), "timeout:1".to_string()],
+            "every option reaches the --dns-option opts"
+        );
+
+        // No IPv6 server is fabricated or invented: exactly the two IPv4
+        // servers the config carried.
+        assert_eq!(spec.dns.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_preserves_existing_behavior_when_dns_config_absent() {
+        // No dns_config → empty Engine Spec fields + empty record. The
+        // Engine renders only the host resolver (fallback), exactly as
+        // before this M2.3c fix.
+        let root = fixture_root("dns-absent");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.as_ref().unwrap();
+
+        let spec = engine.with(pause_id, |c| c.spec.clone()).unwrap();
+        assert!(spec.dns.is_empty(), "absent DNS config stays empty");
+        assert!(spec.dns_search.is_empty());
+        assert!(spec.dns_options.is_empty());
+        assert_eq!(spec.domainname, "");
+        assert!(rec.dns_config.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_rejects_dns_config_with_invalid_nameservers_or_control_characters() {
+        let root = fixture_root("dns-validation");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // Not an IP at all — rejected as CRI InvalidArgument, never
+        // forwarded to the Engine.
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().name = "web-dns-bad".into();
+        config.metadata.as_mut().unwrap().uid = "uid-dns-bad".into();
+        config.dns_config = Some(DnsConfig {
+            servers: vec!["not-an-ip".into()],
+            searches: Vec::new(),
+            options: Vec::new(),
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Control characters in nameservers — rejected at CRI validation
+        // (kiri-init would refuse them at render time).
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().name = "web-dns-ctrl".into();
+        config.metadata.as_mut().unwrap().uid = "uid-dns-ctrl".into();
+        config.dns_config = Some(DnsConfig {
+            servers: vec!["10.96.0.10\nmalicious".into()],
+            searches: Vec::new(),
+            options: Vec::new(),
+        });
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // Control characters in search domains / options — same policy.
+        for bad in ["search\nbogus", "option\rbogus"] {
+            let mut config = valid_config();
+            config.metadata.as_mut().unwrap().name = "web-dns-ctrl2".into();
+            config.metadata.as_mut().unwrap().uid = "uid-dns-ctrl2".into();
+            let is_search = bad.starts_with("search");
+            config.dns_config = Some(DnsConfig {
+                servers: vec!["10.96.0.10".into()],
+                searches: if is_search {
+                    vec![bad.into()]
+                } else {
+                    Vec::new()
+                },
+                options: if is_search {
+                    Vec::new()
+                } else {
+                    vec![bad.into()]
+                },
+            });
+            let err = svc
+                .run_pod_sandbox(RunPodSandboxRequest {
+                    config: Some(config),
+                    runtime_handler: String::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad}");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

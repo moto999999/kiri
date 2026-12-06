@@ -909,6 +909,173 @@ fn validate_namespace_options(
     Ok(NamespaceJoins { net, pid, ipc })
 }
 
+/// The `CreateContainerRequest.sandbox_config` repeated config, validated
+/// against the durable source-of-truth record.
+///
+/// Policy (documented in `docs/native-cri/rpc-coverage.md`):
+/// * **absent** — Ok (M2.3c compatibility: the repeated config carries no
+///   authority over image resolution, mounts or the durable record).
+/// * **present** — the repeated config must be the same config that was
+///   passed to `RunPodSandboxRequest`:
+///   - metadata identity (uid / name / namespace / attempt) == the record;
+///   - immutable context: hostname + log_directory == the record;
+///   - namespace configuration (network/pid/ipc mode values, never TARGET/
+///     userns) == the record's persisted modes;
+///   - DNS configuration (servers/searches/options) == the record's
+///     persisted DNS record;
+///   - nothing RunPodSandbox rejected at M2.3b (windows, sysctls,
+///     overhead/resources, security_context beyond namespace_options,
+///     namespace TARGET/userns) — such a repeated config is not the config
+///     that created this sandbox and is a material contradiction.
+///
+/// The durable record stays the source of truth: the create proceeds with
+/// the record's values, `sandbox_config` is never merged into, persisted
+/// onto or otherwise applied to the record, and no image-pulling is
+/// involved (image resolution is unchanged, Store-only).
+fn validate_sandbox_config(
+    record: &PodSandboxRecord,
+    repeated: Option<&PodSandboxConfig>,
+) -> Result<(), Status> {
+    let Some(sc) = repeated else {
+        return Ok(()); // absent — existing M2.3c compatibility
+    };
+
+    let err = |what: &str| {
+        Status::invalid_argument(format!(
+            "sandbox_config {what} contradicts the persisted sandbox record"
+        ))
+    };
+
+    // Everything the original RunPodSandbox rejected must stay rejected —
+    // a repeated config carrying any of it is not the same config.
+    if sc.windows.is_some() {
+        return Err(Status::unimplemented(
+            "sandbox_config carries windows configuration that RunPodSandbox rejected at M2.3b",
+        ));
+    }
+
+    let metadata = sc
+        .metadata
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("sandbox_config is missing required metadata"))?;
+    if metadata.uid.trim() != record.uid {
+        return Err(err("carries a different metadata.uid"));
+    }
+    if metadata.name.trim() != record.metadata_name {
+        return Err(err("carries a different metadata.name"));
+    }
+    if metadata.namespace.trim() != record.namespace {
+        return Err(err("carries a different metadata.namespace"));
+    }
+    if metadata.attempt != record.attempt {
+        return Err(err("carries a different metadata.attempt"));
+    }
+
+    // Immutable context. Hostname is trimmed at creation time; the durable
+    // record stores the trimmed value, so compare trimmed.
+    if sc.hostname.trim() != record.hostname {
+        return Err(err("carries a different hostname"));
+    }
+    if sc.log_directory != record.log_directory {
+        return Err(err("carries a different log_directory"));
+    }
+
+    let linux = sc.linux.as_ref();
+    if linux.is_some_and(|l| !l.sysctls.is_empty()) {
+        return Err(Status::unimplemented(
+            "sandbox_config carries sysctls that RunPodSandbox rejected at M2.3b",
+        ));
+    }
+    if linux.is_some_and(|l| l.overhead.is_some() || l.resources.is_some()) {
+        return Err(Status::unimplemented(
+            "sandbox_config carries overhead/resources that RunPodSandbox rejected at M2.3b",
+        ));
+    }
+
+    // security_context content other than namespace_options — rejected at
+    // M2.3b, and not persistable into the durable record.
+    if let Some(sc_content) = linux.and_then(|l| l.security_context.as_ref()) {
+        #[allow(deprecated)]
+        let seccomp_profile_path_used = !sc_content.seccomp_profile_path.trim().is_empty();
+        if sc_content.selinux_options.is_some()
+            || seccomp_profile_path_used
+            || sc_content.run_as_user.is_some()
+            || sc_content.run_as_group.is_some()
+            || sc_content.readonly_rootfs
+            || !sc_content.supplemental_groups.is_empty()
+            || sc_content.supplemental_groups_policy != 0
+            || sc_content.privileged
+            || sc_content.seccomp.is_some()
+            || sc_content.apparmor.is_some()
+        {
+            return Err(Status::unimplemented(
+                "sandbox_config carries security_context content that RunPodSandbox rejected at M2.3b",
+            ));
+        }
+    }
+
+    // Namespace configuration — the repeated config's raw mode values must
+    // match the durable record exactly (the record only ever holds
+    // POD/NODE values — anything else was rejected at M2.3b).
+    let record_ns = record.namespace_options.as_ref().cloned().unwrap_or(
+        crate::daemon::cri::pod::NamespaceOptionsRecord {
+            network: 0,
+            pid: 0,
+            ipc: 0,
+        },
+    );
+    let ns = linux
+        .and_then(|l| l.security_context.as_ref())
+        .and_then(|sc| sc.namespace_options.as_ref());
+    if let Some(ns_opt) = ns {
+        if !ns_opt.target_id.trim().is_empty() {
+            return Err(Status::invalid_argument(
+                "sandbox_config carries namespace TARGET (target_id), which RunPodSandbox rejected at M2.3b",
+            ));
+        }
+        if ns_opt.userns_options.is_some() {
+            return Err(Status::unimplemented(
+                "sandbox_config carries userns_options, which are not supported at M2.3c",
+            ));
+        }
+    }
+    let repeated_net = ns.map(|n| n.network).unwrap_or(0);
+    let repeated_pid = ns.map(|n| n.pid).unwrap_or(0);
+    let repeated_ipc = ns.map(|n| n.ipc).unwrap_or(0);
+    if repeated_net != record_ns.network {
+        return Err(err("carries different network namespace configuration"));
+    }
+    if repeated_pid != record_ns.pid {
+        return Err(err("carries different pid namespace configuration"));
+    }
+    if repeated_ipc != record_ns.ipc {
+        return Err(err("carries different ipc namespace configuration"));
+    }
+
+    // DNS configuration — must match the record exactly (absent ≡ absent).
+    let repeated_dns = sc.dns_config.as_ref().map(|d| {
+        (
+            d.servers.as_slice(),
+            d.searches.as_slice(),
+            d.options.as_slice(),
+        )
+    });
+    let record_dns = record.dns_config.as_ref().map(|d| {
+        (
+            d.nameservers.as_slice(),
+            d.searches.as_slice(),
+            d.options.as_slice(),
+        )
+    });
+    match (repeated_dns, record_dns) {
+        (None, None) => {}
+        (Some(r), Some(rec)) if r == rec => {}
+        _ => return Err(err("carries different DNS configuration")),
+    }
+
+    Ok(())
+}
+
 // ---- Engine/Store resolution (spawn_blocking side) ────────────────────────
 
 /// The local image resolution failure shape — a clear CRI error naming the
@@ -1030,6 +1197,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .cloned()
                 .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?
         };
+
+        // 1.5. sandbox_config — the repeated PodSandboxConfig, validated
+        //    against the durable source-of-truth record (never merged
+        //    into or persisted onto it; absent → existing compatibility).
+        validate_sandbox_config(&sandbox, request.sandbox_config.as_ref())?;
 
         // 2. The sandbox must be Ready AND must have a usable pause
         //    (Ready durable state + pause Running + ownership labels).
@@ -2164,8 +2336,8 @@ mod tests {
     use super::*;
     use crate::daemon::cri::config::CriConfig;
     use crate::daemon::cri::pod::{
-        ContainerRecord as CR, NamespaceOptionsRecord, OWNER_POD_SANDBOX, RecordState,
-        SANDBOX_LABEL,
+        ContainerRecord as CR, DnsConfigRecord, NamespaceOptionsRecord, OWNER_POD_SANDBOX,
+        RecordState, SANDBOX_LABEL,
     };
     use crate::daemon::cri::runtime::RuntimeServiceImpl;
     use crate::daemon::engine::{Engine, boot_without_vm};
@@ -2809,6 +2981,1079 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- CreateContainer: namespace matrix ─────────────────────────────────
+
+    /// The namespace-mode matrix, mirroring the kubelet v1.37.3 kubelet's
+    /// per-container namespace-options behavior. A workload's own
+    /// `namespace_options` wins; absent → inherit the durable sandbox
+    /// record's (POD network, CONTAINER pid for v1 pods, POD IPC — the
+    /// kubelet's ordinary default pod). shareProcessNamespace → PID POD.
+    /// hostNetwork → Network NODE; hostIPC → IPC NODE; hostPID → PID NODE.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Want {
+        JoinPause,
+        Host,
+        Own,
+    }
+
+    struct MatrixCase {
+        name: &'static str,
+        pause_network: &'static str,
+        net: i32,
+        pid: i32,
+        ipc: i32,
+        want_net: Want,
+        want_pid: Want,
+        want_ipc: Want,
+    }
+
+    fn matrix_fixture(
+        root: &Path,
+        sandbox_id: &str,
+        case: &MatrixCase,
+    ) -> (RuntimeServiceImpl, Arc<Engine>, String) {
+        let engine = boot_without_vm(root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let pause_id = running_pause(&engine, sandbox_id, case.pause_network);
+        let svc = test_impl(root, engine.clone());
+        let mut record = ready_record(sandbox_id, Some(pause_id.clone()), RecordState::Ready);
+        record.namespace_options = Some(NamespaceOptionsRecord {
+            network: case.net,
+            pid: case.pid,
+            ipc: case.ipc,
+        });
+        persist(&svc, record);
+        (svc, engine, pause_id)
+    }
+
+    #[tokio::test]
+    async fn create_namespace_matrix_resolves_the_engine_spec_from_the_production_path() {
+        // (name, pause network_mode, net, pid, ipc, want net/pid/ipc)
+        // raw record values: POD=0, CONTAINER=1, NODE=2, TARGET=3
+        let cases = vec![
+            MatrixCase {
+                name: "default-pod",
+                pause_network: "none",
+                net: 0,
+                pid: 1,
+                ipc: 0,
+                want_net: Want::JoinPause,
+                want_pid: Want::Own,
+                want_ipc: Want::JoinPause,
+            },
+            MatrixCase {
+                name: "share-process-namespace",
+                pause_network: "none",
+                net: 0,
+                pid: 0,
+                ipc: 0,
+                want_net: Want::JoinPause,
+                want_pid: Want::JoinPause,
+                want_ipc: Want::JoinPause,
+            },
+            MatrixCase {
+                name: "host-network",
+                pause_network: "host",
+                net: 2,
+                pid: 1,
+                ipc: 0,
+                want_net: Want::Host,
+                want_pid: Want::Own,
+                want_ipc: Want::JoinPause,
+            },
+            MatrixCase {
+                name: "host-ipc",
+                pause_network: "none",
+                net: 0,
+                pid: 1,
+                ipc: 2,
+                want_net: Want::JoinPause,
+                want_pid: Want::Own,
+                want_ipc: Want::Host,
+            },
+            MatrixCase {
+                name: "host-pid",
+                pause_network: "none",
+                net: 0,
+                pid: 2,
+                ipc: 0,
+                want_net: Want::JoinPause,
+                want_pid: Want::Host,
+                want_ipc: Want::JoinPause,
+            },
+            MatrixCase {
+                name: "all-host",
+                pause_network: "host",
+                net: 2,
+                pid: 2,
+                ipc: 2,
+                want_net: Want::Host,
+                want_pid: Want::Host,
+                want_ipc: Want::Host,
+            },
+        ];
+
+        for case in cases {
+            let root = fixture_root(&format!("matrix-{}", case.name));
+            let sandbox_id = format!("matrix-{}-sandbox", case.name);
+            let (svc, engine, pause_id) = matrix_fixture(&root, &sandbox_id, &case);
+
+            let resp = svc
+                .create_container(CreateContainerRequest {
+                    pod_sandbox_id: sandbox_id.clone(),
+                    config: Some(valid_config("registry.k8s.io/test:1")),
+                    sandbox_config: None,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{}: create failed: {e}", case.name));
+            assert!(!resp.get_ref().container_id.is_empty());
+
+            let record = record_of(&svc, &sandbox_id);
+            let record = record.workload_containers.first().cloned().unwrap();
+            let engine_id = record.engine_container_id.as_ref().unwrap();
+
+            // The actual Engine Spec from the production path — not the
+            // standalone mapping helper.
+            let spec = engine.with(engine_id, |c| c.spec.clone()).unwrap();
+
+            let want_network_mode = match case.want_net {
+                Want::JoinPause => format!("container:{pause_id}"),
+                Want::Host => "host".into(),
+                Want::Own => panic!("network mode cannot be Own"),
+            };
+            let want_pid_mode = match case.want_pid {
+                Want::JoinPause => format!("container:{pause_id}"),
+                Want::Host => "host".into(),
+                Want::Own => String::new(),
+            };
+            let want_ipc = match case.want_ipc {
+                Want::JoinPause => format!("container:{pause_id}"),
+                Want::Host => "host".into(),
+                Want::Own => panic!("ipc mode cannot be Own"),
+            };
+
+            assert_eq!(spec.network_mode, want_network_mode, "{} net", case.name);
+            assert_eq!(spec.pid_mode, want_pid_mode, "{} pid", case.name);
+            assert_eq!(
+                spec.host_opts.get("IpcMode").and_then(|v| v.as_str()),
+                Some(want_ipc.as_str()),
+                "{} ipc",
+                case.name
+            );
+
+            // Join requirements: the donor Engine ID is the pause's real
+            // Engine ID — the workload points at exactly it.
+            if case.want_net == Want::JoinPause {
+                assert!(
+                    spec.network_mode.ends_with(&pause_id),
+                    "{} net donor is the pause Engine ID",
+                    case.name
+                );
+            }
+            if case.want_pid == Want::JoinPause {
+                assert!(
+                    spec.pid_mode.ends_with(&pause_id),
+                    "{} pid donor is the pause Engine ID",
+                    case.name
+                );
+            }
+            if case.want_ipc == Want::JoinPause {
+                let ipc_mode = spec
+                    .host_opts
+                    .get("IpcMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap();
+                assert!(
+                    ipc_mode.ends_with(&pause_id),
+                    "{} ipc donor is the pause Engine ID",
+                    case.name
+                );
+            }
+
+            // Host modes must not accidentally join the pause: the spec
+            // names the host namespace explicitly, never the pause.
+            if case.want_net == Want::Host {
+                assert!(
+                    !spec.network_mode.contains("container:"),
+                    "host network must not join the pause"
+                );
+            }
+            if case.want_pid == Want::Host {
+                assert!(
+                    !spec.pid_mode.contains("container:"),
+                    "host pid must not join the pause"
+                );
+            }
+            if case.want_ipc == Want::Host {
+                let ipc_mode = spec
+                    .host_opts
+                    .get("IpcMode")
+                    .and_then(|v| v.as_str())
+                    .unwrap();
+                assert!(
+                    !ipc_mode.contains("container:"),
+                    "host ipc must not join the pause"
+                );
+            }
+
+            // A workload-private PID (Own) carries no pid_mode at all.
+            if case.want_pid == Want::Own {
+                assert!(
+                    spec.pid_mode.is_empty(),
+                    "{} pid must be own (empty pid_mode)",
+                    case.name
+                );
+            }
+
+            // The pause it joined is the same Engine ID bound in the
+            // durable record — never an Engine-assigned name.
+            let record = record_of(&svc, &sandbox_id);
+            assert_eq!(
+                record.pause_container_id.as_ref().unwrap(),
+                &pause_id,
+                "{} pause donor unchanged",
+                case.name
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[tokio::test]
+    async fn create_namespace_matrix_rejects_unsupported_and_contradictory_modes() {
+        let cases = vec![
+            (
+                "container-net",
+                Some(NamespaceOption {
+                    network: 1,
+                    pid: 0,
+                    ipc: 0,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "target-net",
+                Some(NamespaceOption {
+                    network: 3,
+                    pid: 0,
+                    ipc: 0,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "target-pid",
+                Some(NamespaceOption {
+                    network: 0,
+                    pid: 3,
+                    ipc: 0,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "container-ipc",
+                Some(NamespaceOption {
+                    network: 0,
+                    pid: 0,
+                    ipc: 1,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "unknown-net",
+                Some(NamespaceOption {
+                    network: 99,
+                    pid: 0,
+                    ipc: 0,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "target-id",
+                Some(NamespaceOption {
+                    network: 0,
+                    pid: 0,
+                    ipc: 0,
+                    target_id: "some-container-id".into(),
+                    userns_options: None,
+                }),
+                tonic::Code::InvalidArgument,
+            ),
+            (
+                "userns-options",
+                Some(NamespaceOption {
+                    network: 0,
+                    pid: 0,
+                    ipc: 0,
+                    target_id: String::new(),
+                    userns_options: Some(UserNamespace {
+                        mode: 0,
+                        uids: Vec::new(),
+                        gids: Vec::new(),
+                    }),
+                }),
+                tonic::Code::Unimplemented,
+            ),
+        ];
+
+        for (name, ns_opts, want_code) in cases {
+            let root = fixture_root(&format!("matrix-reject-{name}"));
+            let sandbox_id = format!("matrix-reject-{name}-sandbox");
+            let case = MatrixCase {
+                name: "reject",
+                pause_network: "none",
+                net: 0,
+                pid: 1,
+                ipc: 0,
+                want_net: Want::JoinPause,
+                want_pid: Want::Own,
+                want_ipc: Want::JoinPause,
+            };
+            let (svc, _engine, _pause_id) = matrix_fixture(&root, &sandbox_id, &case);
+
+            let mut config = valid_config("registry.k8s.io/test:1");
+            config.linux = Some(LinuxContainerConfig {
+                resources: None,
+                security_context: Some(LinuxContainerSecurityContext {
+                    namespace_options: ns_opts,
+                    ..LinuxContainerSecurityContext::default()
+                }),
+            });
+
+            let err = svc
+                .create_container(CreateContainerRequest {
+                    pod_sandbox_id: sandbox_id.clone(),
+                    config: Some(config),
+                    sandbox_config: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code(),
+                want_code,
+                "{name} should be rejected with the documented code"
+            );
+
+            // The rejection never persists a workload record or an Engine
+            // container — no half-created workloads.
+            let record = record_of(&svc, &sandbox_id);
+            assert!(
+                record.workload_containers.is_empty(),
+                "{name}: rejected create must not persist a workload"
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    // ---- CreateContainer: sandbox_config validation ──────────────────────
+
+    /// Access-helper: build the repeated-config shape that matches the
+    /// durable record exactly (metadata + hostname + log_directory + modes
+    /// + DNS). The durable record is the source of truth — this config is
+    /// what is repeated, never applied.
+    fn repeated_config_for(record: &PodSandboxRecord) -> PodSandboxConfig {
+        PodSandboxConfig {
+            metadata: Some(PodSandboxMetadata {
+                name: record.metadata_name.clone(),
+                uid: record.uid.clone(),
+                namespace: record.namespace.clone(),
+                attempt: record.attempt,
+            }),
+            hostname: record.hostname.clone(),
+            log_directory: record.log_directory.clone(),
+            dns_config: record.dns_config.as_ref().map(|d| DnsConfig {
+                servers: d.nameservers.clone(),
+                searches: d.searches.clone(),
+                options: d.options.clone(),
+            }),
+            port_mappings: Vec::new(),
+            labels: record
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            annotations: record
+                .annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            linux: Some(LinuxPodSandboxConfig {
+                cgroup_parent: record.cgroup_parent.clone(),
+                security_context: Some(LinuxSandboxSecurityContext {
+                    namespace_options: Some(NamespaceOption {
+                        network: record
+                            .namespace_options
+                            .as_ref()
+                            .map(|ns| ns.network)
+                            .unwrap_or(0),
+                        pid: record
+                            .namespace_options
+                            .as_ref()
+                            .map(|ns| ns.pid)
+                            .unwrap_or(0),
+                        ipc: record
+                            .namespace_options
+                            .as_ref()
+                            .map(|ns| ns.ipc)
+                            .unwrap_or(0),
+                        target_id: String::new(),
+                        userns_options: None,
+                    }),
+                    ..LinuxSandboxSecurityContext::default()
+                }),
+                sysctls: HashMap::new(),
+                overhead: None,
+                resources: None,
+            }),
+            windows: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_matching_repeated_config_is_accepted() {
+        let root = fixture_root("sc-valid");
+        let (svc, _engine) = ready_fixture(&root, "sc-valid-sandbox");
+        let record_before = record_of(&svc, "sc-valid-sandbox");
+
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-valid-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record_before)),
+            })
+            .await
+            .unwrap();
+        assert!(!resp.get_ref().container_id.is_empty());
+
+        // The durable record is never mutated by the repeated config —
+        // only the workload list legitimately gains the create's own new
+        // workload (the durable record is the source of truth).
+        let record_after = record_of(&svc, "sc-valid-sandbox");
+        assert_eq!(record_after.metadata_name, record_before.metadata_name);
+        assert_eq!(record_after.uid, record_before.uid);
+        assert_eq!(record_after.namespace, record_before.namespace);
+        assert_eq!(record_after.attempt, record_before.attempt);
+        assert_eq!(record_after.hostname, record_before.hostname);
+        assert_eq!(record_after.log_directory, record_before.log_directory);
+        assert_eq!(record_after.dns_config, record_before.dns_config);
+        assert_eq!(
+            record_after.namespace_options,
+            record_before.namespace_options
+        );
+        assert_eq!(record_after.workload_containers.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_matching_repeated_config_with_dns_is_accepted() {
+        // The same acceptance, but with a DNS-carrying durable record:
+        // the repeated config must carry the same nameservers/searches/options.
+        let root = fixture_root("sc-valid-dns");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let pause_id = running_pause(&engine, "sc-valid-dns-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record("sc-valid-dns-sandbox", Some(pause_id), RecordState::Ready);
+        record.dns_config = Some(DnsConfigRecord {
+            nameservers: vec!["10.96.0.10".into()],
+            searches: vec!["default.svc.cluster.local".into()],
+            options: vec!["ndots:2".into()],
+        });
+        persist(&svc, record.clone());
+
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-valid-dns-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap();
+        assert!(!resp.get_ref().container_id.is_empty());
+
+        let record_after = record_of(&svc, "sc-valid-dns-sandbox");
+        assert_eq!(record_after.dns_config, record.dns_config);
+        assert_eq!(record_after.workload_containers.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_absent_is_existing_compatibility() {
+        let root = fixture_root("sc-absent");
+        let (svc, _engine) = ready_fixture(&root, "sc-absent-sandbox");
+        let record_before = record_of(&svc, "sc-absent-sandbox");
+
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-absent-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        assert!(!resp.get_ref().container_id.is_empty());
+
+        let record_after = record_of(&svc, "sc-absent-sandbox");
+        assert_eq!(record_after.dns_config, record_before.dns_config);
+        assert_eq!(
+            record_after.namespace_options,
+            record_before.namespace_options
+        );
+        assert_eq!(record_after.workload_containers.len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_mismatched_metadata_rejected() {
+        let root = fixture_root("sc-metadata");
+        let (svc, _engine) = ready_fixture(&root, "sc-metadata-sandbox");
+        let record_before = record_of(&svc, "sc-metadata-sandbox");
+
+        // wrong uid
+        let mut record = record_before.clone();
+        record.uid = "a-different-uid".into();
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-metadata-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // wrong attempt
+        let mut record = record_before.clone();
+        record.attempt = 1;
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-metadata-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // wrong namespace
+        let mut record = record_before.clone();
+        record.namespace = "other-namespace".into();
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-metadata-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // wrong metadata name
+        let mut record = record_before.clone();
+        record.metadata_name = "a-different-name".into();
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-metadata-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // metadata absent entirely
+        let mut cfg = repeated_config_for(&record_before);
+        cfg.metadata = None;
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-metadata-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // no record mutation by the rejected repeated configs
+        let record_after = record_of(&svc, "sc-metadata-sandbox");
+        assert_eq!(record_after.metadata_name, record_before.metadata_name);
+        assert_eq!(record_after.uid, record_before.uid);
+        assert_eq!(record_after.namespace, record_before.namespace);
+        assert_eq!(record_after.attempt, record_before.attempt);
+        assert!(record_after.workload_containers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_mismatched_namespace_and_dns_rejected() {
+        let root = fixture_root("sc-ns-dns");
+        let (svc, _engine) = ready_fixture(&root, "sc-ns-dns-sandbox");
+        let record_before = record_of(&svc, "sc-ns-dns-sandbox");
+
+        // namespace configuration mismatch (network mode differs)
+        let mut record = record_before.clone();
+        record.namespace_options = Some(NamespaceOptionsRecord {
+            network: 2,
+            pid: 0,
+            ipc: 0,
+        });
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-ns-dns-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // namespace configuration mismatch (pid mode differs)
+        let mut record = record_before.clone();
+        record.namespace_options = Some(NamespaceOptionsRecord {
+            network: 0,
+            pid: 2,
+            ipc: 0,
+        });
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-ns-dns-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // DNS configuration mismatch: repeated config carries DNS the
+        // record does not have (absent ≡ absent required)
+        let mut record = record_before.clone();
+        record.dns_config = Some(DnsConfigRecord {
+            nameservers: vec!["10.96.0.99".into()],
+            searches: Vec::new(),
+            options: Vec::new(),
+        });
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-ns-dns-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // DNS configuration mismatch: same nameservers, different searches
+        let mut record = record_before.clone();
+        record.dns_config = Some(DnsConfigRecord {
+            nameservers: vec!["10.96.0.10".into()],
+            searches: vec!["wrong.svc.cluster.local".into()],
+            options: Vec::new(),
+        });
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-ns-dns-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // record never mutated by the rejected repeated configs
+        let record_after = record_of(&svc, "sc-ns-dns-sandbox");
+        assert_eq!(record_after.dns_config, record_before.dns_config);
+        assert_eq!(
+            record_after.namespace_options,
+            record_before.namespace_options
+        );
+        assert!(record_after.workload_containers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_dns_present_in_record_absent_in_repeated_rejected() {
+        // The store record carries DNS; the repeated config omits it —
+        // must be rejected (not silently reconciled).
+        let root = fixture_root("sc-dns-absent-repeated");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let pause_id = running_pause(&engine, "sc-dns-absent-sandbox", "none");
+        let svc = test_impl(&root, engine.clone());
+        let mut record = ready_record("sc-dns-absent-sandbox", Some(pause_id), RecordState::Ready);
+        record.dns_config = Some(DnsConfigRecord {
+            nameservers: vec!["10.96.0.10".into()],
+            searches: vec!["default.svc.cluster.local".into()],
+            options: vec!["ndots:2".into()],
+        });
+        persist(&svc, record.clone());
+
+        let mut cfg = repeated_config_for(&record);
+        cfg.dns_config = None;
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-dns-absent-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let record_after = record_of(&svc, "sc-dns-absent-sandbox");
+        assert_eq!(record_after.dns_config, record.dns_config);
+        assert!(record_after.workload_containers.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_config_immutable_context_mismatch_rejected() {
+        let root = fixture_root("sc-context");
+        let (svc, _engine) = ready_fixture(&root, "sc-context-sandbox");
+        let record_before = record_of(&svc, "sc-context-sandbox");
+
+        // different hostname
+        let mut record = record_before.clone();
+        record.hostname = "a-different-hostname".into();
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // different log_directory
+        let mut record = record_before.clone();
+        record.log_directory = "/var/log/pods/different".into();
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(repeated_config_for(&record)),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // windows config riding along (RunPodSandbox rejected it)
+        let mut cfg = repeated_config_for(&record_before);
+        cfg.windows = Some(WindowsPodSandboxConfig {
+            security_context: Some(WindowsSandboxSecurityContext::default()),
+        });
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        // sysctls riding along (RunPodSandbox rejected them)
+        let mut cfg = repeated_config_for(&record_before);
+        if let Some(l) = cfg.linux.as_mut() {
+            l.sysctls = HashMap::from([("net.some".into(), "1".into())]);
+        }
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        // overhead riding along (RunPodSandbox rejected it)
+        let mut cfg = repeated_config_for(&record_before);
+        if let Some(l) = cfg.linux.as_mut() {
+            l.overhead = Some(LinuxContainerResources::default());
+        }
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        // security_context content other than namespace_options riding
+        // along (rejected by RunPodSandbox at M2.3b)
+        let mut cfg = repeated_config_for(&record_before);
+        if let Some(l) = cfg.linux.as_mut() {
+            if let Some(sc) = l.security_context.as_mut() {
+                sc.privileged = true;
+            }
+        }
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "sc-context-sandbox".into(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: Some(cfg),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- CreateContainer: workload inherits the pause resolver ─────────────
+
+    /// Build a fully-valid pod sandbox config for the production
+    /// `run_pod_sandbox` path, with the given DNS config. Drives the
+    /// actual production create/start/persist flow so the pause Engine
+    /// Spec carries the translated cluster DNS (not a test-only shape).
+    fn valid_sandbox_config(
+        name: &str,
+        dns: Option<DnsConfig>,
+        namespace_options: Option<NamespaceOption>,
+    ) -> PodSandboxConfig {
+        PodSandboxConfig {
+            metadata: Some(PodSandboxMetadata {
+                name: name.into(),
+                uid: format!("uid-{name}"),
+                namespace: "default".into(),
+                attempt: 0,
+            }),
+            hostname: name.into(),
+            log_directory: format!("/var/log/pods/{name}"),
+            dns_config: dns,
+            port_mappings: Vec::new(),
+            labels: HashMap::from([("app".into(), "web".into())]),
+            annotations: HashMap::from([("a".into(), "b".into())]),
+            linux: Some(LinuxPodSandboxConfig {
+                cgroup_parent: String::new(),
+                security_context: Some(LinuxSandboxSecurityContext {
+                    namespace_options,
+                    ..LinuxSandboxSecurityContext::default()
+                }),
+                sysctls: HashMap::new(),
+                overhead: None,
+                resources: None,
+            }),
+            windows: None,
+        }
+    }
+
+    /// The workload Engine Spec must NOT carry its own DNS nameservers —
+    /// it inherits the pause's /etc/resolv.conf through the NETNS join
+    /// (kiri-init binds the donor container's resolv.conf; see
+    /// `write_etc_files`). A redundant per-workload DNS config would
+    /// silently diverge from the pause and break cluster DNS for
+    /// network-joined workloads.
+    #[tokio::test]
+    async fn create_network_joined_workload_carries_no_dns_of_its_own() {
+        let root = fixture_root("workload-no-dns");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // Drive the actual production sandbox flow: pause created,
+        // spec → --dns/--dns-search/--dns-option/domainname semantics
+        // translated and persisted.
+        engine.arm_fake_start_success_for_test();
+        let config = valid_sandbox_config(
+            "workload-no-dns",
+            Some(DnsConfig {
+                servers: vec!["10.96.0.10".into()],
+                searches: vec!["default.svc.cluster.local".into()],
+                options: vec!["ndots:2".into()],
+            }),
+            None,
+        );
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.clone().unwrap();
+
+        // The pause spec carries the cluster DNS verbatim (the render
+        // chain — spec → net_opts → kiri-init's resolv.conf — is
+        // covered by engine.rs net_opts_tests and kiri-init's
+        // resolv_conf_follows_the_dns_settings).
+        let pause_spec = engine.with(&pause_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(pause_spec.dns, vec!["10.96.0.10".to_string()]);
+        assert_eq!(
+            pause_spec.dns_search,
+            vec!["default.svc.cluster.local".to_string()]
+        );
+        assert_eq!(pause_spec.dns_options, vec!["ndots:2".to_string()]);
+
+        // The workload create path in production.
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        let container_id = resp.get_ref().container_id.clone();
+        assert!(!container_id.is_empty());
+
+        let record_after = record_of(&svc, &sandbox_id);
+        let workload = record_after.workload_containers.first().cloned().unwrap();
+        let engine_id = workload.engine_container_id.as_ref().unwrap();
+
+        let spec = engine.with(engine_id, |c| c.spec.clone()).unwrap();
+        assert!(
+            spec.dns.is_empty(),
+            "workload must not duplicate the pause nameservers"
+        );
+        assert!(
+            spec.dns_search.is_empty(),
+            "workload must not duplicate the pause search domains"
+        );
+        assert!(
+            spec.dns_options.is_empty(),
+            "workload must not duplicate the pause options"
+        );
+        assert_eq!(spec.domainname, "");
+        // The join is real: the workload points at the pause's Engine ID.
+        // No per-container namespace_options were set — the workload
+        // honestly inherits the sandbox record's CRI-default POD modes.
+        assert_eq!(spec.network_mode, format!("container:{pause_id}"));
+        assert_eq!(spec.pid_mode, format!("container:{pause_id}"));
+        assert_eq!(
+            spec.host_opts.get("IpcMode").and_then(|v| v.as_str()),
+            Some(format!("container:{pause_id}").as_str()),
+            "network-joined workload joins the pause IPC"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The same invariant for a host-networked workload: no cluster DNS
+    /// is fabricated on it (it renders the host upstream resolver through
+    /// the host netns — the kubelet's hostNetwork behavior).
+    #[tokio::test]
+    async fn create_host_network_workload_carries_no_cluster_dns_of_its_own() {
+        let root = fixture_root("workload-hostnet");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let svc = test_impl(&root, engine.clone());
+
+        // hostNetwork: NODE network mode — the pause is created with
+        // network_mode="host" and the workload must NOT carry cluster DNS.
+        engine.arm_fake_start_success_for_test();
+        let config = valid_sandbox_config(
+            "workload-hostnet",
+            Some(DnsConfig {
+                servers: vec!["10.96.0.10".into()],
+                searches: vec!["default.svc.cluster.local".into()],
+                options: vec!["ndots:2".into()],
+            }),
+            Some(NamespaceOption {
+                network: 2, // NODE
+                pid: 0,     // POD (shareProcessNamespace semantics)
+                ipc: 0,     // POD
+                target_id: String::new(),
+                userns_options: None,
+            }),
+        );
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        let pause_id = rec.pause_container_id.clone().unwrap();
+        let pause_spec = engine.with(&pause_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(
+            pause_spec.network_mode, "host",
+            "hostNetwork pause uses the host netns"
+        );
+
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+                config: Some(valid_config("registry.k8s.io/test:1")),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        assert!(!resp.get_ref().container_id.is_empty());
+
+        let record_after = record_of(&svc, &sandbox_id);
+        let workload = record_after.workload_containers.first().cloned().unwrap();
+        let engine_id = workload.engine_container_id.as_ref().unwrap();
+
+        let spec = engine.with(engine_id, |c| c.spec.clone()).unwrap();
+        assert!(
+            spec.dns.is_empty(),
+            "hostNetwork workload carries no cluster resolver"
+        );
+        assert!(spec.dns_search.is_empty());
+        assert!(spec.dns_options.is_empty());
+        assert_eq!(
+            spec.network_mode, "host",
+            "hostNetwork workload joins the host netns"
+        );
+        // PID is POD here (shareProcessNamespace) → the workload joins the
+        // pause's PID namespace — netns/host is unaffected.
+        assert_eq!(spec.pid_mode, format!("container:{pause_id}"));
         let _ = fs::remove_dir_all(&root);
     }
 

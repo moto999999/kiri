@@ -179,13 +179,20 @@ pub(crate) fn new_cri_id() -> String {
 /// fields the Engine keeps at creation time — the generated protobuf
 /// `DnsConfig` does not implement serde, so the record stores an
 /// equivalent lossless summary rather than the generated message.
+///
+/// The record is the source of truth: `lifecycle.rs` translates it into
+/// the pause Engine Spec's `dns` / `dns_search` / `dns_options` fields,
+/// which the Engine turns into the guest's `--dns` / `--dns-search` /
+/// `--dns-option` opts and kiri-init renders into the pause's
+/// `/etc/resolv.conf`. Network-joined workloads inherit that file rather
+/// than carrying their own DNS config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct DnsConfigRecord {
     pub(crate) nameservers: Vec<String>,
     pub(crate) searches: Vec<String>,
-    /// Resolved DNS options (`dns_config.options` in the CRI proto), kept
-    /// for honest record round-trips — the Engine at M2.3 does not apply
-    /// them (no CNI).
+    /// DNS options (`dns_config.options` in the CRI proto). The Engine
+    /// applies them exactly as the CRI proto defines: kiri-init writes one
+    /// `options` line per entry into the pause's resolv.conf.
     #[serde(default)]
     pub(crate) options: Vec<String>,
 }
