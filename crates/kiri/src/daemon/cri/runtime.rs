@@ -18,12 +18,13 @@
 //!   started). Never hardcoded true. `info` is empty unless Verbose.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tonic::{Request, Response, Status};
 
 use crate::daemon::cri::config::CriConfig;
 use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::cri::pod::PodSandboxStore;
 use crate::daemon::engine::Engine;
 
 /// The `RuntimeReady` condition, derived from the engine's actual state —
@@ -80,11 +81,28 @@ pub(crate) struct RuntimeServiceImpl {
     // `daemon::run`, never re-read per RPC.
     #[allow(dead_code)]
     config: CriConfig,
+    // Durable CRI sandbox records (M2.3a). The Status handler reports the
+    // load-time damage as part of RuntimeReady; the lifecycle RPCs in M2.3b
+    // and M2.3c mutate it through the same lock.
+    pod_store: Arc<Mutex<PodSandboxStore>>,
+    // One-time diagnostics from the startup recovery pass, reported in
+    // verbose status info so a crash recovery is visible without logs.
+    recovery_diagnostics: Vec<String>,
 }
 
 impl RuntimeServiceImpl {
-    pub(crate) fn new(engine: Arc<Engine>, config: CriConfig) -> Self {
-        Self { engine, config }
+    pub(crate) fn new(
+        engine: Arc<Engine>,
+        config: CriConfig,
+        pod_store: Arc<Mutex<PodSandboxStore>>,
+        recovery_diagnostics: Vec<String>,
+    ) -> Self {
+        Self {
+            engine,
+            config,
+            pod_store,
+            recovery_diagnostics,
+        }
     }
 }
 
@@ -128,13 +146,23 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         .await
         .map_err(|e| Status::internal(format!("engine status probe failed: {e}")))?;
 
+        // The durable CRI sandbox records join the same RuntimeReady
+        // condition as containers.json damage: anything that makes the
+        // data directory untrustworthy must not be reported as ready.
+        let pod_damage = self
+            .pod_store
+            .lock()
+            .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?
+            .records_damage();
+        let damage: Vec<String> = damage.into_iter().chain(pod_damage).collect();
+
         let runtime_ready = runtime_ready_condition(storage, &damage);
         let network_ready = network_ready_condition();
 
         let info: HashMap<String, String> = if verbose {
             // Verbose is the only case where info is populated (approved
             // semantics, `architecture.md` §4.6). Actual values only.
-            [
+            let mut info = [
                 ("runtime_name".to_string(), "Kiri".to_string()),
                 (
                     "runtime_version".to_string(),
@@ -145,7 +173,14 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
                 ("cni".to_string(), "not-configured".to_string()),
             ]
             .into_iter()
-            .collect()
+            .collect::<HashMap<String, String>>();
+            if !self.recovery_diagnostics.is_empty() {
+                info.insert(
+                    "sandbox_recovery".to_string(),
+                    self.recovery_diagnostics.join("; "),
+                );
+            }
+            info
         } else {
             HashMap::new()
         };
@@ -196,11 +231,17 @@ mod tests {
         (root, engine)
     }
 
+    /// The M2.3a wiring: an impl over a freshly-loaded (empty) durable pod
+    /// store and no recovery diagnostics.
+    fn test_impl(root: &std::path::Path, engine: Arc<Engine>) -> RuntimeServiceImpl {
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
+        RuntimeServiceImpl::new(engine, default_config(), pod_store, Vec::new())
+    }
+
     #[tokio::test]
     async fn version_reports_exact_approved_fields() {
         let (root, engine) = engine_fixture("version");
-        let _ = root;
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let svc = test_impl(&root, engine);
         let resp = svc
             .version(Request::new(VersionRequest {
                 version: "0.1.0".into(),
@@ -216,8 +257,8 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_config_reports_cgroupfs() {
-        let (_root, engine) = engine_fixture("config");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("config");
+        let svc = test_impl(&root, engine);
         let resp = svc
             .runtime_config(Request::new(RuntimeConfigRequest {}))
             .await
@@ -258,8 +299,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_returns_actual_conditions_and_empty_info() {
-        let (_root, engine) = engine_fixture("status");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("status");
+        let svc = test_impl(&root, engine);
         let resp = svc
             .status(Request::new(StatusRequest { verbose: false }))
             .await
@@ -293,8 +334,8 @@ mod tests {
         // the CRI CreateContainer path actually applies the requested OCI
         // words (noexec/nodev/nosuid) to container mounts. M2.3 implements
         // that translation and only then may the capability be advertised.
-        let (_root, engine) = engine_fixture("mount-options-capability");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("mount-options-capability");
+        let svc = test_impl(&root, engine);
         let resp = svc
             .status(Request::new(StatusRequest { verbose: false }))
             .await
@@ -306,8 +347,8 @@ mod tests {
 
     #[tokio::test]
     async fn status_populates_info_only_when_verbose() {
-        let (_root, engine) = engine_fixture("verbose");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("verbose");
+        let svc = test_impl(&root, engine);
         let resp = svc
             .status(Request::new(StatusRequest { verbose: true }))
             .await
@@ -337,8 +378,8 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_rpc_defaults_to_unimplemented() {
-        let (_root, engine) = engine_fixture("unimplemented");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("unimplemented");
+        let svc = test_impl(&root, engine);
         // Directly drive the generated default method: every RPC except the
         // three implemented ones must be UNIMPLEMENTED via the default stub.
         let err = svc
@@ -360,8 +401,8 @@ mod tests {
     async fn version_ignores_kubelet_version_input() {
         // The RPC answers with the Kiri-pinned version regardless of the
         // kubelet's requested version; the implemented RPC never errors.
-        let (_root, engine) = engine_fixture("ignore_input");
-        let svc = RuntimeServiceImpl::new(engine, default_config());
+        let (root, engine) = engine_fixture("ignore_input");
+        let svc = test_impl(&root, engine);
         let resp = svc
             .version(Request::new(VersionRequest { version: "".into() }))
             .await

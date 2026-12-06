@@ -23,7 +23,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::oneshot;
 
@@ -31,6 +31,7 @@ use crate::daemon;
 use crate::daemon::cri::config::CriConfig;
 use crate::daemon::cri::generated::runtime_v1::{image_service_server, runtime_service_server};
 use crate::daemon::cri::image::ImageServiceImpl;
+use crate::daemon::cri::pod::PodSandboxStore;
 use crate::daemon::cri::runtime::RuntimeServiceImpl;
 use crate::daemon::engine::Engine;
 use crate::diag;
@@ -153,8 +154,22 @@ async fn serve_until_shutdown(
         .set_nonblocking(true)
         .map_err(|e| e.to_string())?;
     let listener = tokio::net::UnixListener::from_std(std_listener).map_err(|e| e.to_string())?;
+
+    // M2.3a — reconcile the durable CRI sandbox records with actual Engine
+    // state once, before the listener accepts requests. Never per-RPC.
+    // `load` never fails hard: a missing or corrupt file yields a fresh,
+    // diagnostically-labelled store.
+    let (mut pod_store, load_damage) = PodSandboxStore::load(engine.store.root());
+    let recovery_diagnostics = pod_store.recover(&engine);
+    let mut all_diagnostics = load_damage;
+    all_diagnostics.extend(recovery_diagnostics.iter().cloned());
+    for d in all_diagnostics {
+        diag::warn!("CRI sandbox recovery", diagnostic = &d);
+    }
+    let pod_store = Arc::new(Mutex::new(pod_store));
+
     let runtime_service = runtime_service_server::RuntimeServiceServer::new(
-        RuntimeServiceImpl::new(engine.clone(), config),
+        RuntimeServiceImpl::new(engine.clone(), config, pod_store, recovery_diagnostics),
     );
     let image_service =
         image_service_server::ImageServiceServer::new(ImageServiceImpl::new(engine.clone()));

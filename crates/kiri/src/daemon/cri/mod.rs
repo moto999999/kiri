@@ -1,12 +1,12 @@
 //! Native Kubernetes CRI v1 gRPC server (`daemon/cri/`).
 //!
-//! M2.2 scope, with the M2.3 pause-image runtime configuration:
-//! **gRPC foundation only**. The two CRI services are registered
-//! on a dedicated Tokio thread (`server.rs`) and exactly the three lightweight
+//! M2.2 + M2.3a scope — **gRPC foundation plus the durable sandbox
+//! persistence/recovery foundation**. The two CRI services are registered on
+//! a dedicated Tokio thread (`server.rs`) and exactly the three lightweight
 //! RPCs (`RuntimeService/Version`, `RuntimeService/RuntimeConfig`,
-//! `RuntimeService/Status`) are implemented. Everything else returns
-//! `tonic::Status::unimplemented`. No pod lifecycle, no CNI, no image
-//! operations.
+//! `RuntimeService/Status`) are implemented. Everything else — including all
+//! pod/container lifecycle RPCs — returns `tonic::Status::unimplemented`,
+//! and `mount_options` remains unadvertised. No CNI, no image operations.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
@@ -15,9 +15,19 @@
 //! through Kiri's local image Store — no pull, no annotation parsing — and
 //! is reserved for the lifecycle RPCs.
 //!
-//! Design: `docs/native-cri/architecture.md` §4 (server/lifecycle/socket) and
-//! §4.8 (startup sequence), `docs/native-cri/rpc-coverage.md` (RPC matrix),
-//! `docs/native-cri/implementation-roadmap.md` §M2.2 (acceptance criteria).
+//! `pod.rs` (M2.3a) is the durable persistence/recovery foundation:
+//! `sandboxes.json` (atomic tmp+rename save, corruption salvage, exactly
+//! like containers.json and volumes.json), `PodSandboxRecord` +
+//! `ContainerRecord` with stable opaque CRI ids, the durable lifecycle
+//! state machine (`CREATING → READY → STOPPING → STOPPED → REMOVING →
+//! REMOVED`, terminal tombstones preserved), and a one-time recovery pass in
+//! `server.rs::serve_until_shutdown` (before the listener accepts
+//! requests). The lifecycle RPCs land at M2.3b/c/d.
+//!
+//! Design: `docs/native-cri/architecture.md` §3.2 (sandbox model), §4 (server/
+//! lifecycle/socket) and §4.8 (startup sequence), §4.6 (readiness reporting),
+//! `docs/native-cri/rpc-coverage.md` (RPC matrix),
+//! `docs/native-cri/implementation-roadmap.md` §M2.2/M2.3 (acceptance criteria).
 //!
 //! # Proto source and generated definitions
 //!
@@ -43,5 +53,6 @@
 pub(crate) mod config;
 pub(crate) mod generated;
 pub(crate) mod image;
+pub(crate) mod pod;
 pub(crate) mod runtime;
 pub(crate) mod server;

@@ -1,0 +1,1169 @@
+//! Durable CRI PodSandbox and workload-container records.
+//!
+//! Design (M2.3, `docs/native-cri/implementation-roadmap.md` §M2.3):
+//!
+//! - One durable `sandboxes.json` file, written atomically (tmp file +
+//!   rename) on every mutation, in the same discipline as `volumes.json`
+//!   and `containers.json`. Corrupted copies are salvaged to
+//!   `sandboxes.json.corrupt-<ns>-<n>` with an explicit diagnostic — the
+//!   same discipline as `containers.json`'s salvage — never silently
+//!   replaced.
+//! - Stable, opaque CRI IDs (`sandbox_id`, `container_id`), separate from
+//!   Engine IDs. Engine IDs are assigned only after the Engine creates the
+//!   container, so records carry `Option<String>` engine ids while in
+//!   `Creating` state.
+//! - Lifecycle state machine (sandbox and container alike):
+//!   `CREATING → READY → STOPPING → STOPPED → REMOVING → REMOVED`.
+//!   `Removed` is a tombstone: the record stays durably with its metadata
+//!   preserved, so repeated removals are idempotent.
+//! - The workload association is persisted with the sandbox record, so a
+//!   crash between CreateContainer and Engine create is recoverable and a
+//!   retry never creates a duplicate pause container.
+//! - Recovery reconciles the durable records with actual Engine state once,
+//!   before the CRI server accepts requests (`serve_until_shutdown`), never
+//!   per-RPC. It never deletes a container it cannot confidently associate:
+//!   missing Engine containers and missing labels are reported as explicit
+//!   diagnostics and the records are left untouched — with one exception,
+//!   the never-created tombstone, which is safe to complete because it was
+//!   never real.
+//!
+//! The store keeps the load-time corruption damage sticky for the
+//! lifetime of the process; the one-time recovery pass returns its
+//! diagnostics to the caller (`server.rs`), where they are logged and
+//! reported in verbose status info — never stored, never replayed.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::daemon::engine::{Engine, Status, random_hex};
+
+/// Current on-disk format version of `sandboxes.json`.
+const STORE_VERSION: u32 = 1;
+
+/// Label a pause (sandbox) container carries, tying it to one durable
+/// PodSandboxRecord. Set at pause-container creation (M2.3b); recovery
+/// checks it for consistency.
+pub(crate) const SANDBOX_LABEL: &str = "dev.kiri.sandbox.id";
+
+/// The durable lifecycle states of a sandbox record (and, in the same
+/// shape, a workload-container record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecordState {
+    Creating,
+    Ready,
+    Stopping,
+    Stopped,
+    Removing,
+    Removed,
+}
+
+impl RecordState {
+    /// True once the durable record represents a real, running sandbox or
+    /// container.
+    pub(crate) fn is_ready(self) -> bool {
+        matches!(self, RecordState::Ready)
+    }
+
+    /// True for terminal records.
+    pub(crate) fn is_terminal(self) -> bool {
+        matches!(self, RecordState::Removed)
+    }
+}
+
+/// Unix nanoseconds, same discipline as the other record types.
+pub(crate) fn unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Generates a stable, opaque CRI ID. Deliberately not an Engine ID: the
+/// Engine assigns its own ids at create time, and the durable record never
+/// borrows one.
+pub(crate) fn new_cri_id() -> String {
+    random_hex(16)
+}
+
+/// The DNS configuration the pause container carries. Normalized to the
+/// fields the Engine keeps at creation time — the generated protobuf
+/// `DnsConfig` does not implement serde, so the record stores an
+/// equivalent lossless summary rather than the generated message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DnsConfigRecord {
+    pub(crate) nameservers: Vec<String>,
+    pub(crate) searches: Vec<String>,
+}
+
+/// A host port mapping, stored for reference — not applied at M2.3 (no CNI;
+/// M2.4). Preserved so `pod.rs` records round-trip losslessly and M2.4 can
+/// apply them without a format change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PortMappingRecord {
+    /// Normalized protocol, e.g. `"TCP"`.
+    pub(crate) protocol: String,
+    pub(crate) container_port: u32,
+    pub(crate) host_port: u32,
+    pub(crate) host_ip: String,
+}
+
+/// A normalized mount, persisted so `ContainerStatus.mounts` reflects the
+/// configured mounts rather than the Engine's guest mount lines. Unsupported
+/// mount kinds are rejected at translation time (M2.3d) and never reach
+/// this record type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountRecord {
+    pub(crate) container_path: String,
+    pub(crate) host_path: String,
+    pub(crate) readonly: bool,
+    pub(crate) mount_options: Vec<String>,
+}
+
+/// The image identity following Kiri's existing Store convention (see
+/// `api.rs`: `spec.image_id == image.config_digest`). The same value is
+/// reported as `Container.image_id` and `ContainerStatus.image_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImageRecord {
+    /// The reference exactly as configured.
+    pub(crate) image: String,
+    /// The digested reference of the image in use (e.g. `image@sha256:…`).
+    pub(crate) image_ref: String,
+    /// The image identity — the Store convention — reported as `image_id`.
+    pub(crate) image_id: String,
+    pub(crate) annotations: BTreeMap<String, String>,
+}
+
+/// What `sandboxes.json` holds for one workload container.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContainerRecord {
+    /// Stable CRI ID — opaque, separate from the Engine ID.
+    pub(crate) container_id: String,
+    /// Engine ID once the Engine creates the workload container — None
+    /// while in `Creating` state (the crash window between the reservation
+    /// and the Engine create).
+    #[serde(default)]
+    pub(crate) engine_container_id: Option<String>,
+    pub(crate) metadata_name: String,
+    pub(crate) metadata_attempt: u32,
+    pub(crate) image: ImageRecord,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) annotations: BTreeMap<String, String>,
+    /// Path relative to the sandbox's `log_directory`.
+    pub(crate) log_path: String,
+    pub(crate) mounts: Vec<MountRecord>,
+    pub(crate) state: RecordState,
+    /// Unix nanoseconds.
+    pub(crate) created_ns: u64,
+    pub(crate) started_ns: Option<u64>,
+    pub(crate) finished_ns: Option<u64>,
+    pub(crate) exit_code: i32,
+}
+
+/// What `sandboxes.json` holds for one pod sandbox — including its workload
+/// association — with lifecycle state preserved for crash recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PodSandboxRecord {
+    /// Stable CRI ID — opaque, separate from the Engine ID.
+    pub(crate) sandbox_id: String,
+    /// Engine ID of the pause (sandbox) container — None while `Creating`.
+    #[serde(default)]
+    pub(crate) pause_container_id: Option<String>,
+    pub(crate) metadata_name: String,
+    pub(crate) namespace: String,
+    pub(crate) uid: String,
+    pub(crate) attempt: u32,
+    pub(crate) hostname: String,
+    pub(crate) log_directory: String,
+    pub(crate) dns_config: Option<DnsConfigRecord>,
+    pub(crate) port_mappings: Vec<PortMappingRecord>,
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) annotations: BTreeMap<String, String>,
+    pub(crate) state: RecordState,
+    /// Unix nanoseconds.
+    pub(crate) created_ns: u64,
+    /// The workload association — persisted with the sandbox so a crash
+    /// between CreateContainer and Engine create is recoverable, and a
+    /// retry never creates a duplicate pause container.
+    #[serde(default)]
+    pub(crate) workload_containers: Vec<ContainerRecord>,
+}
+
+/// On-disk format wrapper — versioned for forward compatibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SandboxFile {
+    version: u32,
+    sandboxes: Vec<PodSandboxRecord>,
+}
+
+/// Failure modes of the durable store. The caller maps these onto
+/// `tonic::Status`; nothing here prints or logs.
+#[derive(Debug)]
+pub(crate) enum StoreError {
+    NoSuchSandbox,
+    NoSuchContainer,
+    DuplicateSandboxId,
+    DuplicateSandboxMetadata,
+    DuplicateContainerId,
+    DuplicateContainerName,
+    Save(io::Error),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreError::NoSuchSandbox => write!(f, "no such pod sandbox"),
+            StoreError::NoSuchContainer => write!(f, "no such container"),
+            StoreError::DuplicateSandboxId => write!(f, "sandbox id already exists"),
+            StoreError::DuplicateSandboxMetadata => write!(
+                f,
+                "a live pod sandbox already exists under this namespace and name"
+            ),
+            StoreError::DuplicateContainerId => {
+                write!(f, "container id already exists in this sandbox")
+            }
+            StoreError::DuplicateContainerName => write!(
+                f,
+                "a live container already exists under this name in the sandbox"
+            ),
+            StoreError::Save(e) => write!(f, "saving sandboxes.json failed: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<io::Error> for StoreError {
+    fn from(e: io::Error) -> Self {
+        StoreError::Save(e)
+    }
+}
+
+/// Unique timestamp-suffixed path for a salvaged corrupt copy, mirroring
+/// `containers.json`'s salvage discipline.
+fn unique_corrupt_path(path: &Path) -> PathBuf {
+    let ns = unix_ns();
+    for n in 0.. {
+        let candidate = path.with_file_name(format!("sandboxes.json.corrupt-{ns}-{n}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("a unique corrupt path always exists")
+}
+
+/// The durable CRI records, loaded once at server start and kept in memory
+/// for the lifetime of the process. Every mutation atomically saves the
+/// file — the sandbox/workload records are small, so synchronous writes
+/// are cheap and keep the durable state crash-honest.
+#[derive(Debug, Clone)]
+pub(crate) struct PodSandboxStore {
+    path: PathBuf,
+    sandboxes: Vec<PodSandboxRecord>,
+    /// Diagnostics accumulated at load time (corruption salvage) and kept
+    /// sticky: they describe what recovery *should* warn about, so they are
+    /// not repeated on every call.
+    damage: Vec<String>,
+}
+
+impl PodSandboxStore {
+    /// The durable file path (`<root>/sandboxes.json`).
+    pub(crate) fn path(&self) -> PathBuf {
+        self.path.clone()
+    }
+
+    /// Loads `<root>/sandboxes.json`. Never fails hard: a missing file is
+    /// a fresh store; a corrupt or wrong-version file is salvaged to
+    /// `sandboxes.json.corrupt-<ns>-<n>` with an explicit diagnostic and the
+    /// store starts fresh.
+    pub(crate) fn load(root: &Path) -> (Self, Vec<String>) {
+        let path = root.join("sandboxes.json");
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<SandboxFile>(&bytes) {
+                Ok(file) if file.version == STORE_VERSION => (
+                    Self {
+                        path,
+                        sandboxes: file.sandboxes,
+                        damage: Vec::new(),
+                    },
+                    Vec::new(),
+                ),
+                Ok(file) => {
+                    let corrupt = unique_corrupt_path(&path);
+                    let _ = fs::rename(&path, &corrupt);
+                    let message = format!(
+                        "sandboxes.json has unsupported version {} (current is {STORE_VERSION}); salvaged to {}",
+                        file.version,
+                        corrupt.display()
+                    );
+                    let mut store = Self::empty(path);
+                    store.damage = vec![message.clone()];
+                    (store, vec![message])
+                }
+                Err(e) => {
+                    let corrupt = unique_corrupt_path(&path);
+                    let _ = fs::rename(&path, &corrupt);
+                    let message = format!(
+                        "sandboxes.json is damaged ({e}); salvaged to {}",
+                        corrupt.display()
+                    );
+                    let mut store = Self::empty(path);
+                    store.damage = vec![message.clone()];
+                    (store, vec![message])
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Self::empty(path), Vec::new()),
+            Err(e) => {
+                let message = format!("could not read sandboxes.json: {e}");
+                let mut store = Self::empty(path);
+                store.damage = vec![message.clone()];
+                (store, vec![message])
+            }
+        }
+    }
+
+    fn empty(path: PathBuf) -> Self {
+        Self {
+            path,
+            sandboxes: Vec::new(),
+            damage: Vec::new(),
+        }
+    }
+
+    /// Atomically saves the file: write to a tmp file, then rename. The
+    /// tmp file is not left behind on failure.
+    pub(crate) fn save(&self) -> io::Result<()> {
+        let file = SandboxFile {
+            version: STORE_VERSION,
+            sandboxes: self.sandboxes.clone(),
+        };
+        let bytes = serde_json::to_vec(&file)?;
+        let tmp = self.path.with_extension("json.tmp");
+        let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &self.path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Diagnostics accumulated at load time (corruption salvage), kept
+    /// sticky for the lifetime of the process. Recovery diagnostics are
+    /// returned by `recover()` and never stored here.
+    pub(crate) fn records_damage(&self) -> Vec<String> {
+        self.damage.clone()
+    }
+
+    pub(crate) fn list(&self) -> &[PodSandboxRecord] {
+        &self.sandboxes
+    }
+
+    pub(crate) fn get(&self, sandbox_id: &str) -> Option<&PodSandboxRecord> {
+        self.sandboxes.iter().find(|s| s.sandbox_id == sandbox_id)
+    }
+
+    /// Finds a live (not tombstone) sandbox by metadata identity.
+    pub(crate) fn find_live_by_metadata(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<&PodSandboxRecord> {
+        self.sandboxes
+            .iter()
+            .find(|s| s.namespace == namespace && s.metadata_name == name && !s.state.is_terminal())
+    }
+
+    /// Adds a sandbox record. Uniqueness is enforced: sandbox id, and
+    /// metadata identity while the previous record is not terminal — a
+    /// removed tombstone does not block re-creation of the same pod.
+    pub(crate) fn add_sandbox(&mut self, record: PodSandboxRecord) -> Result<(), StoreError> {
+        if self
+            .sandboxes
+            .iter()
+            .any(|s| s.sandbox_id == record.sandbox_id)
+        {
+            return Err(StoreError::DuplicateSandboxId);
+        }
+        if self.sandboxes.iter().any(|s| {
+            s.namespace == record.namespace
+                && s.metadata_name == record.metadata_name
+                && !s.state.is_terminal()
+        }) {
+            return Err(StoreError::DuplicateSandboxMetadata);
+        }
+        self.sandboxes.push(record);
+        self.save()?;
+        Ok(())
+    }
+
+    /// Adds a workload container record to an existing sandbox. Duplicate
+    /// container ids are rejected outright; duplicate names are rejected
+    /// while the previous record is not terminal.
+    pub(crate) fn add_container(
+        &mut self,
+        sandbox_id: &str,
+        record: ContainerRecord,
+    ) -> Result<(), StoreError> {
+        let sandbox = self
+            .sandboxes
+            .iter_mut()
+            .find(|s| s.sandbox_id == sandbox_id)
+            .ok_or(StoreError::NoSuchSandbox)?;
+        if sandbox
+            .workload_containers
+            .iter()
+            .any(|c| c.container_id == record.container_id)
+        {
+            return Err(StoreError::DuplicateContainerId);
+        }
+        if sandbox
+            .workload_containers
+            .iter()
+            .any(|c| c.metadata_name == record.metadata_name && !c.state.is_terminal())
+        {
+            return Err(StoreError::DuplicateContainerName);
+        }
+        sandbox.workload_containers.push(record);
+        self.save()?;
+        Ok(())
+    }
+
+    /// Mutates a sandbox record and atomically saves the file.
+    pub(crate) fn with_sandbox<T>(
+        &mut self,
+        sandbox_id: &str,
+        f: impl FnOnce(&mut PodSandboxRecord) -> T,
+    ) -> Result<T, StoreError> {
+        let sandbox = self
+            .sandboxes
+            .iter_mut()
+            .find(|s| s.sandbox_id == sandbox_id)
+            .ok_or(StoreError::NoSuchSandbox)?;
+        let out = f(sandbox);
+        self.save()?;
+        Ok(out)
+    }
+
+    /// Mutates a workload-container record and atomically saves the file.
+    pub(crate) fn with_container<T>(
+        &mut self,
+        sandbox_id: &str,
+        container_id: &str,
+        f: impl FnOnce(&mut ContainerRecord) -> T,
+    ) -> Result<T, StoreError> {
+        let sandbox = self
+            .sandboxes
+            .iter_mut()
+            .find(|s| s.sandbox_id == sandbox_id)
+            .ok_or(StoreError::NoSuchSandbox)?;
+        let container = sandbox
+            .workload_containers
+            .iter_mut()
+            .find(|c| c.container_id == container_id)
+            .ok_or(StoreError::NoSuchContainer)?;
+        let out = f(container);
+        self.save()?;
+        Ok(out)
+    }
+
+    /// Reconciles the durable records with actual Engine state. Called once,
+    /// before the CRI server accepts requests — never per-RPC. Returns the
+    /// diagnostics (for logging by the serving path and for tests); the
+    /// records are left untouched except for the two safe completion paths,
+    /// and every completion is reported.
+    ///
+    /// Guarantees:
+    /// - never fabricates READY for a sandbox whose pause was never real;
+    /// - never deletes a container it cannot confidently associate;
+    /// - never creates a duplicate pause container — the reservation record
+    ///   exists before Engine create, so a retry sees it.
+    pub(crate) fn recover(&mut self, engine: &Engine) -> Vec<String> {
+        let mut diagnostics = Vec::new();
+        for i in 0..self.sandboxes.len() {
+            let sandbox_id = self.sandboxes[i].sandbox_id.clone();
+            let record_state = self.sandboxes[i].state;
+            let pause_container_id = self.sandboxes[i].pause_container_id.clone();
+
+            // Has any workload record been made real (engine container exists)?
+            let has_real_workload = self.sandboxes[i].workload_containers.iter().any(|c| {
+                c.engine_container_id
+                    .as_ref()
+                    .is_some_and(|id| engine.with(id, |_| ()).is_ok())
+            });
+
+            // 1. Pause container.
+            match pause_container_id {
+                Some(pause_id) => match engine.with(&pause_id, |c| {
+                    (
+                        c.status,
+                        c.spec
+                            .labels
+                            .get(SANDBOX_LABEL)
+                            .and_then(|v| v.as_str())
+                            .map(|text| text.to_string()),
+                    )
+                }) {
+                    Ok((status, label)) => {
+                        let label_matches = label.as_deref() == Some(sandbox_id.as_str());
+                        if !label_matches {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: pause container {pause_id} has mismatched {SANDBOX_LABEL:?} label (expected {sandbox_id:?}, found {actual:?}); record left untouched",
+                                actual = label.as_deref().unwrap_or("<none>")
+                            ));
+                        } else if record_state == RecordState::Creating && status == Status::Running
+                        {
+                            // Died between the Engine start and the
+                            // READY transition: the pause is running, so
+                            // READY is the accurate state.
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: pause container is running; advanced CREATING to READY"
+                            ));
+                            self.sandboxes[i].state = RecordState::Ready;
+                        } else if record_state == RecordState::Creating {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: pause container {pause_id} exists but is not running (status {status:?}); record left in CREATING"
+                            ));
+                        }
+                    }
+                    Err(_) => match record_state {
+                        RecordState::Creating => {
+                            if has_real_workload {
+                                // A live workload association exists: the
+                                // pause went missing mid-association. Never
+                                // fabricate a completion; leave everything.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container {pause_id} is missing but live workload container(s) exist; record left untouched in CREATING"
+                                ));
+                            } else {
+                                // Never-created/complete-never-created: the
+                                // pause was never real, so the tombstone is
+                                // safe.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container {pause_id} not found; never became real; tombstoned as REMOVED"
+                                ));
+                                self.sandboxes[i].state = RecordState::Removed;
+                            }
+                        }
+                        _ => {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: pause container {pause_id} not found; record left untouched in state {record_state:?}"
+                            ));
+                        }
+                    },
+                },
+                None => match record_state {
+                    RecordState::Creating => {
+                        if has_real_workload {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: pause container never reached Engine create but live workload container(s) exist; record left untouched in CREATING"
+                            ));
+                        } else {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: never reached Engine create (no pause container); tombstoned as REMOVED"
+                            ));
+                            self.sandboxes[i].state = RecordState::Removed;
+                        }
+                    }
+                    _ => {
+                        diagnostics.push(format!(
+                            "sandbox {sandbox_id}: pause container id never recorded; record left untouched in state {record_state:?}"
+                        ));
+                    }
+                },
+            }
+
+            // 2. Workload association: never-created records are tombstoned
+            // (safe — they were never real); records with missing Engine
+            // containers are diagnosed and left untouched. Terminal records
+            // are left alone — their tombstone is the final state.
+            for workload in &mut self.sandboxes[i].workload_containers {
+                if workload.state.is_terminal() {
+                    continue;
+                }
+                match workload.engine_container_id.as_ref() {
+                    Some(engine_id) => {
+                        if engine.with(engine_id, |_| ()).is_err() {
+                            diagnostics.push(format!(
+                                "sandbox {sandbox_id}: workload container {container_id:?}'s Engine container {engine_id} not found; record left untouched in state {cstate:?}",
+                                container_id = workload.container_id,
+                                cstate = workload.state
+                            ));
+                        }
+                    }
+                    None => {
+                        diagnostics.push(format!(
+                            "sandbox {sandbox_id}: workload container {container_id:?} never reached Engine create; tombstoned as REMOVED",
+                            container_id = workload.container_id
+                        ));
+                        workload.state = RecordState::Removed;
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = self.save() {
+            diagnostics.push(format!("could not persist recovered sandbox records: {e}"));
+        }
+        diagnostics
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::engine::boot_without_vm;
+    use std::sync::Arc;
+
+    fn fixture_root(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-pod-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::create_dir_all(&root);
+        root
+    }
+
+    fn container_record(id: &str) -> ContainerRecord {
+        ContainerRecord {
+            container_id: id.to_string(),
+            engine_container_id: None,
+            metadata_name: "app".to_string(),
+            metadata_attempt: 0,
+            image: ImageRecord {
+                image: "registry.k8s.io/test:1".to_string(),
+                image_ref: "registry.k8s.io/test:1@sha256:0123".to_string(),
+                image_id: "sha256:0123".to_string(),
+                annotations: BTreeMap::new(),
+            },
+            labels: BTreeMap::from([("app".to_string(), "web".to_string())]),
+            annotations: BTreeMap::from([("a".to_string(), "b".to_string())]),
+            log_path: "app/0.log".to_string(),
+            mounts: vec![MountRecord {
+                container_path: "/data".to_string(),
+                host_path: "/host/data".to_string(),
+                readonly: true,
+                mount_options: vec!["noexec".to_string()],
+            }],
+            state: RecordState::Ready,
+            created_ns: unix_ns(),
+            started_ns: Some(unix_ns()),
+            finished_ns: None,
+            exit_code: 0,
+        }
+    }
+
+    fn sandbox_record(id: &str) -> PodSandboxRecord {
+        PodSandboxRecord {
+            sandbox_id: id.to_string(),
+            pause_container_id: None,
+            metadata_name: "web-abc123".to_string(),
+            namespace: "default".to_string(),
+            uid: "uid-1234".to_string(),
+            attempt: 0,
+            hostname: "web-abc123".to_string(),
+            log_directory: "/var/log/pods/default_web-abc123_uid-1234".to_string(),
+            dns_config: Some(DnsConfigRecord {
+                nameservers: vec!["10.96.0.10".to_string()],
+                searches: vec!["default.svc.cluster.local".to_string()],
+            }),
+            port_mappings: vec![PortMappingRecord {
+                protocol: "TCP".to_string(),
+                container_port: 80,
+                host_port: 8080,
+                host_ip: "".to_string(),
+            }],
+            labels: BTreeMap::from([("app".to_string(), "web".to_string())]),
+            annotations: BTreeMap::from([("a".to_string(), "b".to_string())]),
+            state: RecordState::Ready,
+            created_ns: unix_ns(),
+            workload_containers: vec![container_record("container-1")],
+        }
+    }
+
+    #[test]
+    fn round_trip_preserves_every_field() {
+        let root = fixture_root("round-trip");
+        let mut store = PodSandboxStore::load(&root).0;
+        store.add_sandbox(sandbox_record("sandbox-1")).unwrap();
+        let (loaded, _) = PodSandboxStore::load(&root);
+        let rec = loaded.get("sandbox-1").unwrap();
+        assert_eq!(rec.namespace, "default");
+        assert_eq!(rec.uid, "uid-1234");
+        assert_eq!(rec.hostname, "web-abc123");
+        assert_eq!(
+            rec.log_directory,
+            "/var/log/pods/default_web-abc123_uid-1234"
+        );
+        assert_eq!(
+            rec.dns_config.as_ref().map(|d| d.nameservers.as_slice()),
+            Some(["10.96.0.10".to_string()].as_slice())
+        );
+        assert_eq!(rec.port_mappings.len(), 1);
+        assert_eq!(rec.port_mappings[0].protocol, "TCP");
+        assert_eq!(rec.port_mappings[0].container_port, 80);
+        assert_eq!(rec.port_mappings[0].host_port, 8080);
+        assert_eq!(rec.labels.get("app").map(String::as_str), Some("web"));
+        assert_eq!(rec.annotations.get("a").map(String::as_str), Some("b"));
+        assert_eq!(rec.workload_containers.len(), 1);
+        let container = &rec.workload_containers[0];
+        assert_eq!(container.container_id, "container-1");
+        assert_eq!(container.state, RecordState::Ready);
+        assert_eq!(container.mounts.len(), 1);
+        assert_eq!(container.mounts[0].mount_options, vec!["noexec"]);
+        assert_eq!(container.image.image_id, "sha256:0123");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_tmp_file() {
+        let root = fixture_root("atomic");
+        let mut store = PodSandboxStore::load(&root).0;
+        store.add_sandbox(sandbox_record("sandbox-atomic")).unwrap();
+        let tmp = root.join("sandboxes.json.tmp");
+        assert!(!tmp.exists(), "tmp file must not linger after save");
+        assert!(root.join("sandboxes.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_file_is_salvaged_and_reported() {
+        let root = fixture_root("corrupt");
+        fs::write(root.join("sandboxes.json"), b"{ not json").unwrap();
+        let (store, damage) = PodSandboxStore::load(&root);
+        assert!(store.list().is_empty());
+        assert_eq!(damage.len(), 1);
+        assert!(damage[0].contains("salvaged"), "{damage:?}");
+        let corrupt = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok())
+            .find(|n| n.starts_with("sandboxes.json.corrupt-"));
+        assert!(corrupt.is_some(), "a salvaged copy must exist");
+        // The corrupt file itself must not be re-read as valid state.
+        assert!(!root.join("sandboxes.json").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wrong_version_is_salvaged_and_reported() {
+        let root = fixture_root("version");
+        let file = serde_json::json!({
+            "version": 99,
+            "sandboxes": []
+        });
+        fs::write(
+            root.join("sandboxes.json"),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+        let (store, damage) = PodSandboxStore::load(&root);
+        assert!(store.list().is_empty());
+        assert_eq!(damage.len(), 1);
+        assert!(damage[0].contains("version"), "{damage:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_sandbox_id_is_rejected() {
+        let root = fixture_root("dup-id");
+        let mut store = PodSandboxStore::load(&root).0;
+        store.add_sandbox(sandbox_record("dup-sandbox")).unwrap();
+        let err = store
+            .add_sandbox(sandbox_record("dup-sandbox"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateSandboxId));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_metadata_is_rejected_while_alive() {
+        let root = fixture_root("dup-meta");
+        let mut store = PodSandboxStore::load(&root).0;
+        store.add_sandbox(sandbox_record("meta-sandbox")).unwrap();
+        let duplicate = PodSandboxRecord {
+            sandbox_id: "different-id".to_string(),
+            ..sandbox_record("different-id")
+        };
+        let err = store.add_sandbox(duplicate).unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateSandboxMetadata));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recreation_is_allowed_after_removal() {
+        let root = fixture_root("recreate");
+        let mut store = PodSandboxStore::load(&root).0;
+        store
+            .add_sandbox(sandbox_record("removed-sandbox"))
+            .unwrap();
+        store
+            .with_sandbox("removed-sandbox", |s| s.state = RecordState::Removed)
+            .unwrap();
+        let mut new = sandbox_record("new-sandbox");
+        new.sandbox_id = "new-sandbox".to_string();
+        store.add_sandbox(new).unwrap();
+        assert_eq!(store.list().len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_container_id_is_rejected() {
+        let root = fixture_root("dup-container");
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("sandbox-dup-container");
+        record.workload_containers = Vec::new();
+        store.add_sandbox(record).unwrap();
+        store
+            .add_container("sandbox-dup-container", container_record("container-1"))
+            .unwrap();
+        let err = store
+            .add_container("sandbox-dup-container", container_record("container-1"))
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateContainerId));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_container_name_is_rejected_while_alive() {
+        let root = fixture_root("dup-container-name");
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("sandbox-dup-name");
+        record.workload_containers = Vec::new();
+        store.add_sandbox(record).unwrap();
+        store
+            .add_container("sandbox-dup-name", container_record("container-1"))
+            .unwrap();
+        let mut duplicate = container_record("container-2");
+        duplicate.metadata_name = "app".to_string(); // same name, different id
+        let err = store
+            .add_container("sandbox-dup-name", duplicate)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::DuplicateContainerName));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tombstone_keeps_metadata() {
+        let root = fixture_root("tombstone");
+        let mut store = PodSandboxStore::load(&root).0;
+        store
+            .add_sandbox(sandbox_record("tombstone-sandbox"))
+            .unwrap();
+        store
+            .with_sandbox("tombstone-sandbox", |s| s.state = RecordState::Removed)
+            .unwrap();
+        let (loaded, _) = PodSandboxStore::load(&root);
+        let rec = loaded.get("tombstone-sandbox").unwrap();
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.metadata_name, "web-abc123");
+        assert_eq!(rec.namespace, "default");
+        assert_eq!(rec.uid, "uid-1234");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_never_created_sandbox_is_tombstoned() {
+        let root = fixture_root("never-created");
+        let root_path = root.clone();
+        let _engine = boot_without_vm(&root); // Engine with no containers
+        let mut store = PodSandboxStore::load(&root_path).0;
+        let mut record = sandbox_record("never-created-sandbox");
+        record.state = RecordState::Creating;
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&_engine);
+        let rec = store.get("never-created-sandbox").unwrap();
+        assert_eq!(rec.state, RecordState::Removed);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("never reached Engine create"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_missing_pause_in_creating_state_is_tombstoned() {
+        let root = fixture_root("missing-pause-creating");
+        let _engine = boot_without_vm(&root);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("missing-creating-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id =
+            Some("deadbeef-deadbeef-deadbeef-deadbeef-deadbeef".to_string());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&_engine);
+        let rec = store.get("missing-creating-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Removed,
+            "a never-real sandbox must be tombstoned"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains("tombstoned")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_missing_pause_in_ready_state_is_diagnosed_and_untouched() {
+        let root = fixture_root("missing-pause-ready");
+        let _engine = boot_without_vm(&root);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("missing-ready-sandbox");
+        record.state = RecordState::Ready;
+        record.pause_container_id =
+            Some("deadbeef-deadbeef-deadbeef-deadbeef-deadbeef".to_string());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&_engine);
+        let rec = store.get("missing-ready-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Ready,
+            "a real sandbox must not be tombstoned"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains("left untouched")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_tombstone_with_surviving_pause_is_diagnosed() {
+        let root = fixture_root("tombstone-with-pause");
+        let _engine = boot_without_vm(&root);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("surviving-sandbox");
+        record.state = RecordState::Removed;
+        record.pause_container_id =
+            Some("deadbeef-deadbeef-deadbeef-deadbeef-deadbeef".to_string());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&_engine);
+        let rec = store.get("surviving-sandbox").unwrap();
+        assert_eq!(rec.state, RecordState::Removed);
+        assert!(!diagnostics.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_workload_never_created_is_tombstoned_and_reported() {
+        let root = fixture_root("workload-never-created");
+        let _engine = boot_without_vm(&root);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("workload-sandbox");
+        record.workload_containers[0].engine_container_id = None;
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&_engine);
+        let rec = store.get("workload-sandbox").unwrap();
+        assert_eq!(rec.workload_containers[0].state, RecordState::Removed);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("never reached Engine create"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_is_idempotent() {
+        let root = fixture_root("idempotent");
+        let _engine = boot_without_vm(&root);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("idempotent-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id =
+            Some("deadbeef-deadbeef-deadbeef-deadbeef-deadbeef".to_string());
+        store.add_sandbox(record).unwrap();
+        let first = store.recover(&_engine);
+        let state = store.get("idempotent-sandbox").unwrap().state;
+        let second = store.recover(&_engine);
+        let rec = store.get("idempotent-sandbox").unwrap();
+        assert_eq!(rec.state, state, "recovery must not oscillate");
+        assert_eq!(
+            rec.state,
+            RecordState::Removed,
+            "a never-created sandbox stays tombstoned"
+        );
+        // Second run reports the same diagnostic shape without re-mutating.
+        assert!(
+            second.is_empty()
+                || second
+                    .iter()
+                    .all(|d| d.contains("left untouched") || d.contains("never"))
+        );
+        assert!(!first.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_time_damage_is_sticky_across_calls() {
+        let root = fixture_root("sticky-damage");
+        fs::write(root.join("sandboxes.json"), b"{ not json").unwrap();
+        let (store, damage) = PodSandboxStore::load(&root);
+        assert_eq!(damage.len(), 1);
+        assert_eq!(store.records_damage().len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_image() -> kiri_image::Image {
+        kiri_image::Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        }
+    }
+
+    fn live_container(engine: &Engine, name: &str, label: Option<&str>) -> String {
+        let labels = match label {
+            Some(id) => serde_json::json!({ SANDBOX_LABEL: id }),
+            None => serde_json::json!({}),
+        };
+        let spec: crate::daemon::engine::Spec =
+            serde_json::from_value(serde_json::json!({
+                "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none",
+                "labels": labels,
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+        engine
+            .create(Some(name.into()), spec, &test_image())
+            .unwrap()
+    }
+
+    fn engine_pause(root: &Path, label: Option<&str>) -> (Arc<Engine>, String) {
+        let engine = boot_without_vm(root);
+        let id = live_container(&engine, "pause", label);
+        (engine, id)
+    }
+
+    #[test]
+    fn recovery_advances_creating_record_when_pause_runs() {
+        let root = fixture_root("advance-ready");
+        let (engine, pause_id) = engine_pause(&root, Some("advance-sandbox"));
+        engine.set_status(&pause_id, crate::daemon::engine::Status::Running);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("advance-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id = Some(pause_id.clone());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("advance-sandbox").unwrap();
+        assert_eq!(rec.state, RecordState::Ready);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("advanced CREATING to READY"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_diagnoses_mismatched_pause_label() {
+        let root = fixture_root("mismatch-label");
+        let (engine, pause_id) = engine_pause(&root, Some("someone-else"));
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("mismatch-sandbox");
+        record.pause_container_id = Some(pause_id.clone());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("mismatch-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Ready,
+            "a healthy record must not be moved"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains(SANDBOX_LABEL)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_left_creating_when_pause_is_created_not_running() {
+        let root = fixture_root("created-not-running");
+        let (engine, pause_id) = engine_pause(&root, Some("created-sandbox"));
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("created-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id = Some(pause_id.clone());
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("created-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Creating,
+            "a not-running pause must not become READY"
+        );
+        assert!(!diagnostics.iter().any(|d| d.contains("advanced CREATING")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_leaves_creating_sandbox_with_live_workload_untouched() {
+        let root = fixture_root("live-workload-not-running");
+        let engine = boot_without_vm(&root);
+        let pause_id = live_container(&engine, "pause", Some("live-workload-not-running-sandbox"));
+        let workload_id = live_container(&engine, "app", None);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("live-workload-not-running-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id = Some(pause_id.clone());
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: Some(workload_id.clone()),
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("live-workload-not-running-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Creating,
+            "a half-created pause must not be completed"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains("not running")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_never_tombstones_creating_sandbox_with_live_workload() {
+        let root = fixture_root("missing-pause-live-workload");
+        let engine = boot_without_vm(&root);
+        // The workload container is real — its Engine record exists.
+        let workload_id = live_container(&engine, "app", None);
+        // Pause id references a container that is gone.
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("missing-pause-live-workload-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id =
+            Some("deadbeef-deadbeef-deadbeef-deadbeef-deadbeef".to_string());
+        record.workload_containers = vec![ContainerRecord {
+            container_id: "container-1".to_string(),
+            engine_container_id: Some(workload_id.clone()),
+            ..container_record("container-1")
+        }];
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("missing-pause-live-workload-sandbox").unwrap();
+        assert_eq!(
+            rec.state,
+            RecordState::Creating,
+            "a sandbox with live workload associations must not be tombstoned"
+        );
+        assert!(diagnostics.iter().any(|d| d.contains("left untouched")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generated_ids_are_distinct_and_look_opaque() {
+        for _ in 0..100 {
+            let id = new_cri_id();
+            assert_eq!(id.len(), 32, "opaque 16-byte hex ids");
+            assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        }
+    }
+}
