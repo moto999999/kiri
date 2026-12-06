@@ -47,14 +47,25 @@ impl Staged {
         if is_dir {
             std::fs::create_dir(&path)?;
         } else {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
         }
         let staged = Staged { path, is_dir };
         mount_handle(handle, &staged.path)?;
         // nothing done under it reaches other namespaces, or back
         let c = cstr(&staged.path)?;
         // SAFETY: a NUL-terminated path; no source, type or data.
-        unsafe { libc::mount(std::ptr::null(), c.as_ptr(), std::ptr::null(), libc::MS_PRIVATE | libc::MS_REC, std::ptr::null()) };
+        unsafe {
+            libc::mount(
+                std::ptr::null(),
+                c.as_ptr(),
+                std::ptr::null(),
+                libc::MS_PRIVATE | libc::MS_REC,
+                std::ptr::null(),
+            )
+        };
         Ok(staged)
     }
 }
@@ -65,13 +76,18 @@ impl Drop for Staged {
             // SAFETY: a NUL-terminated path.
             unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) };
         }
-        let _ = if self.is_dir { std::fs::remove_dir(&self.path) } else { std::fs::remove_file(&self.path) };
+        let _ = if self.is_dir {
+            std::fs::remove_dir(&self.path)
+        } else {
+            std::fs::remove_file(&self.path)
+        };
     }
 }
 
 fn cstr(p: &Path) -> io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
+    std::ffi::CString::new(p.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 const OPEN_TREE_CLONE: libc::c_uint = 1;
@@ -90,13 +106,30 @@ fn mount_handle(handle: BorrowedFd<'_>, at: &Path) -> io::Result<()> {
     if !skip {
         // SAFETY: a valid descriptor, an empty NUL-terminated path; the result is checked.
         let t = unsafe {
-            libc::syscall(libc::SYS_open_tree, handle.as_raw_fd(), c"".as_ptr(), OPEN_TREE_CLONE | libc::AT_RECURSIVE as libc::c_uint | libc::AT_EMPTY_PATH as libc::c_uint | libc::O_CLOEXEC as libc::c_uint)
+            libc::syscall(
+                libc::SYS_open_tree,
+                handle.as_raw_fd(),
+                c"".as_ptr(),
+                OPEN_TREE_CLONE
+                    | libc::AT_RECURSIVE as libc::c_uint
+                    | libc::AT_EMPTY_PATH as libc::c_uint
+                    | libc::O_CLOEXEC as libc::c_uint,
+            )
         };
         if t >= 0 {
             // SAFETY: a descriptor just returned, owned by nobody else.
             let tree = unsafe { OwnedFd::from_raw_fd(t as libc::c_int) };
             // SAFETY: valid descriptors and NUL-terminated paths.
-            let r = unsafe { libc::syscall(libc::SYS_move_mount, tree.as_raw_fd(), c"".as_ptr(), libc::AT_FDCWD, to.as_ptr(), MOVE_MOUNT_F_EMPTY_PATH) };
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_move_mount,
+                    tree.as_raw_fd(),
+                    c"".as_ptr(),
+                    libc::AT_FDCWD,
+                    to.as_ptr(),
+                    MOVE_MOUNT_F_EMPTY_PATH,
+                )
+            };
             if r == 0 {
                 return Ok(());
             }
@@ -114,7 +147,16 @@ fn mount_handle(handle: BorrowedFd<'_>, at: &Path) -> io::Result<()> {
     // the handle's own object, through its magic link: no name looked up
     let from = std::ffi::CString::new(format!("/proc/self/fd/{}", handle.as_raw_fd()))?;
     // SAFETY: NUL-terminated paths; no type or data.
-    if unsafe { libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND | libc::MS_REC, std::ptr::null()) } != 0 {
+    if unsafe {
+        libc::mount(
+            from.as_ptr(),
+            to.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND | libc::MS_REC,
+            std::ptr::null(),
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -134,10 +176,17 @@ mod tests {
         let root = cstr(dir).unwrap();
         // SAFETY: valid NUL-terminated paths; descriptors checked before wrapping.
         unsafe {
-            let dfd = libc::open(root.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            let dfd = libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
             assert!(dfd >= 0, "open ctx: {}", io::Error::last_os_error());
             let dfd = OwnedFd::from_raw_fd(dfd);
-            let fd = libc::openat(dfd.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            let fd = libc::openat(
+                dfd.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            );
             assert!(fd >= 0, "openat {name:?}: {}", io::Error::last_os_error());
             OwnedFd::from_raw_fd(fd)
         }
@@ -153,7 +202,8 @@ mod tests {
         }
         for fallback in [false, true] {
             NO_OPEN_TREE.store(fallback, std::sync::atomic::Ordering::Relaxed);
-            let t = std::env::temp_dir().join(format!("kiri-bindstage-{}-{fallback}", std::process::id()));
+            let t = std::env::temp_dir()
+                .join(format!("kiri-bindstage-{}-{fallback}", std::process::id()));
             let _ = std::fs::remove_dir_all(&t);
             let ctx = t.join("ctx");
             std::fs::create_dir_all(ctx.join("d")).unwrap();
@@ -172,8 +222,16 @@ mod tests {
             let stage = t.join("stage");
             let sd = Staged::new(dir.as_fd(), &stage).unwrap();
             let sf = Staged::new(file.as_fd(), &stage).unwrap();
-            assert_eq!(std::fs::read(sd.path().join("f")).unwrap(), b"inside", "fallback={fallback}");
-            assert_eq!(std::fs::read(sf.path()).unwrap(), b"file inside", "fallback={fallback}");
+            assert_eq!(
+                std::fs::read(sd.path().join("f")).unwrap(),
+                b"inside",
+                "fallback={fallback}"
+            );
+            assert_eq!(
+                std::fs::read(sf.path()).unwrap(),
+                b"file inside",
+                "fallback={fallback}"
+            );
             let (pd, pf) = (sd.path().to_path_buf(), sf.path().to_path_buf());
             drop((sd, sf));
             assert!(!pd.exists() && !pf.exists(), "unmounted and removed");

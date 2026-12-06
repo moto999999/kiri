@@ -8,8 +8,8 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -52,7 +52,10 @@ pub fn reset_for_test() {
 }
 
 pub fn settings() -> Value {
-    let saved = path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    let saved = path()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or(Value::Null);
     json!({
         "mode": saved["mode"].as_str().filter(|m| ["system", "custom", "none"].contains(m)).unwrap_or("system"),
         "http": saved["http"].as_str().unwrap_or(""),
@@ -79,7 +82,9 @@ pub fn effective() -> Effective {
     let s = settings();
     let mode = s["mode"].as_str().unwrap_or("system");
     let use_cache = matches!(mode, "custom" | "none")
-        || (cfg!(all(target_os = "macos", not(test))) && HOST.lock().unwrap_or_else(|e| e.into_inner()).is_none() && !has_env_proxy());
+        || (cfg!(all(target_os = "macos", not(test)))
+            && HOST.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+            && !has_env_proxy());
     if use_cache {
         let c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, from, e)) = c.as_ref()
@@ -89,7 +94,13 @@ pub fn effective() -> Effective {
             return e.clone();
         }
     }
-    let list = |v: &str| v.split([',', ' ']).map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    let list = |v: &str| {
+        v.split([',', ' '])
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
     let e = match mode {
         "custom" => Effective {
             http: normalize_proxy_url(s["http"].as_str().unwrap_or("")),
@@ -130,9 +141,16 @@ pub fn set_host(e: Effective) {
 }
 
 fn has_env_proxy() -> bool {
-    ["ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
-        .into_iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+    [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ]
+    .into_iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
 pub(super) fn normalize_proxy_url(raw: &str) -> Option<String> {
@@ -159,11 +177,21 @@ fn env_effective() -> Effective {
     };
     let all = var("ALL_PROXY").and_then(|v| normalize_proxy_url(&v));
     let no_proxy = var("NO_PROXY")
-        .map(|v| v.split(',').map(str::trim).filter(|x| !x.is_empty()).map(str::to_owned).collect())
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
         .unwrap_or_default();
     Effective {
-        http: var("HTTP_PROXY").and_then(|v| normalize_proxy_url(&v)).or_else(|| all.clone()),
-        https: var("HTTPS_PROXY").and_then(|v| normalize_proxy_url(&v)).or(all),
+        http: var("HTTP_PROXY")
+            .and_then(|v| normalize_proxy_url(&v))
+            .or_else(|| all.clone()),
+        https: var("HTTPS_PROXY")
+            .and_then(|v| normalize_proxy_url(&v))
+            .or(all),
         no_proxy,
         pac: false,
     }
@@ -206,12 +234,18 @@ fn parse_scutil(text: &str) -> Effective {
         })
     };
     let host_for_uri = |h: &str| {
-        if h.contains(':') && !h.starts_with('[') { format!("[{h}]") } else { h.to_owned() }
+        if h.contains(':') && !h.starts_with('[') {
+            format!("[{h}]")
+        } else {
+            h.to_owned()
+        }
     };
     let proxy = |kind: &str, scheme: &str, default_port: &str| {
         (field(&format!("{kind}Enable")).as_deref() == Some("1")).then_some(())?;
         let host = field(&format!("{kind}Proxy")).filter(|h| !h.is_empty())?;
-        let port = field(&format!("{kind}Port")).filter(|p| !p.is_empty()).unwrap_or_else(|| default_port.into());
+        let port = field(&format!("{kind}Port"))
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| default_port.into());
         Some(format!("{scheme}://{}:{port}", host_for_uri(&host)))
     };
     let socks = proxy("SOCKS", "socks5h", "1080");
@@ -251,7 +285,10 @@ pub fn set_relay(map: HashMap<u16, u16>) {
 /// on Windows' loopback, else as set.
 fn dialled(url: String) -> String {
     let relay = RELAY.lock().unwrap_or_else(|e| e.into_inner());
-    relay.as_ref().and_then(|m| crate::hostrelay::relayed(&url, m)).unwrap_or(url)
+    relay
+        .as_ref()
+        .and_then(|m| crate::hostrelay::relayed(&url, m))
+        .unwrap_or(url)
 }
 
 /// For kiri-image: the proxy registry requests use. Registries are https.
@@ -263,7 +300,11 @@ pub fn for_registry() -> kiri_image::ProxyChoice {
     let e = effective();
     match e.https.or(e.http) {
         Some(url) => Some(Some((dialled(url), e.no_proxy))),
-        None if s["mode"].as_str() == Some("custom") || HOST.lock().unwrap_or_else(|e| e.into_inner()).is_some() => Some(None),
+        None if s["mode"].as_str() == Some("custom")
+            || HOST.lock().unwrap_or_else(|e| e.into_inner()).is_some() =>
+        {
+            Some(None)
+        }
         None => None,
     }
 }
@@ -290,7 +331,10 @@ pub fn for_client() -> kiri_image::ProxyChoice {
             return None;
         }
         let e = env_effective();
-        return e.https.or(e.http).map(|url| Some((dialled(url), e.no_proxy)));
+        return e
+            .https
+            .or(e.http)
+            .map(|url| Some((dialled(url), e.no_proxy)));
     }
     for_registry()
 }
@@ -333,11 +377,20 @@ pub fn container_env() -> Vec<String> {
 
 pub(super) fn container_env_for(e: &Effective) -> Vec<String> {
     let inside = |u: &str| match crate::hostrelay::loopback(u) {
-        Some((port, span)) => format!("{}host.docker.internal:{port}{}", &u[..span.start], &u[span.end..]),
-        None => u.replace("://127.0.0.1", "://host.docker.internal").replace("://localhost", "://host.docker.internal"),
+        Some((port, span)) => format!(
+            "{}host.docker.internal:{port}{}",
+            &u[..span.start],
+            &u[span.end..]
+        ),
+        None => u
+            .replace("://127.0.0.1", "://host.docker.internal")
+            .replace("://localhost", "://host.docker.internal"),
     };
     let mut env = Vec::new();
-    for (k, v) in [("HTTP_PROXY", e.http.as_deref()), ("HTTPS_PROXY", e.https.as_deref().or(e.http.as_deref()))] {
+    for (k, v) in [
+        ("HTTP_PROXY", e.http.as_deref()),
+        ("HTTPS_PROXY", e.https.as_deref().or(e.http.as_deref())),
+    ] {
         if let Some(v) = v {
             env.push(format!("{k}={}", inside(v)));
             env.push(format!("{}={}", k.to_ascii_lowercase(), inside(v)));
@@ -345,7 +398,16 @@ pub(super) fn container_env_for(e: &Effective) -> Vec<String> {
     }
     if !env.is_empty() {
         let mut skip = e.no_proxy.clone();
-        skip.extend(["localhost", "127.0.0.1", ".kiri.local", ".kiri.localhost", "host.docker.internal"].map(str::to_owned));
+        skip.extend(
+            [
+                "localhost",
+                "127.0.0.1",
+                ".kiri.local",
+                ".kiri.localhost",
+                "host.docker.internal",
+            ]
+            .map(str::to_owned),
+        );
         let skip = skip.join(",");
         env.push(format!("NO_PROXY={skip}"));
         env.push(format!("no_proxy={skip}"));
@@ -384,7 +446,6 @@ fn redact_report(mut v: Value, strip_credentials: bool) -> Value {
     v
 }
 
-
 /// Writes a file only this user can read: proxy settings may carry a
 /// `http://user:pass@host` credential.
 fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -392,7 +453,12 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
         f.write_all(bytes)
     }
     #[cfg(not(unix))]
@@ -406,9 +472,15 @@ mod tests {
     #[test]
     fn a_proxy_is_shown_without_its_password() {
         let shown = |u: &str| super::without_password(u.into());
-        assert_eq!(shown("http://me:se@cret@127.0.0.1:7892"), "http://127.0.0.1:7892");
+        assert_eq!(
+            shown("http://me:se@cret@127.0.0.1:7892"),
+            "http://127.0.0.1:7892"
+        );
         assert_eq!(shown("me:pw@proxy.corp:3128"), "proxy.corp:3128");
-        assert_eq!(shown("http://proxy.corp:3128/a@b"), "http://proxy.corp:3128/a@b");
+        assert_eq!(
+            shown("http://proxy.corp:3128/a@b"),
+            "http://proxy.corp:3128/a@b"
+        );
 
         let raw = serde_json::json!({
             "settings": {"mode": "custom", "http": "http://alice:s3cr3t@127.0.0.1:8080", "https": "user:pw@proxy.corp:8443", "no_proxy": "localhost", "containers": false},
@@ -430,7 +502,9 @@ mod tests {
         assert_eq!(e.https.as_deref(), Some("http://proxy.corp:3129"));
         assert_eq!(e.no_proxy, ["*.local", "169.254/16"]);
         assert!(!e.pac);
-        let none = super::parse_scutil("<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  FTPPassive : 1\n}\n");
+        let none = super::parse_scutil(
+            "<dictionary> {\n  ExceptionsList : <array> {\n    0 : *.local\n  }\n  FTPPassive : 1\n}\n",
+        );
         assert_eq!((none.http, none.https), (None, None));
     }
 
@@ -467,10 +541,22 @@ mod tests {
         assert_eq!((e_pac.http, e_pac.https, e_pac.pac), (None, None, true));
 
         // Normalization preserves socks5:// and socks5h://, maps socks:// -> socks5h://, and adds http:// when bare.
-        assert_eq!(super::normalize_proxy_url(" socks5://127.0.0.1:1080 "), Some("socks5://127.0.0.1:1080".into()));
-        assert_eq!(super::normalize_proxy_url("SOCKS5H://alice:pw@127.0.0.1:1080"), Some("socks5h://alice:pw@127.0.0.1:1080".into()));
-        assert_eq!(super::normalize_proxy_url("socks://127.0.0.1:1080"), Some("socks5h://127.0.0.1:1080".into()));
-        assert_eq!(super::normalize_proxy_url("127.0.0.1:7890"), Some("http://127.0.0.1:7890".into()));
+        assert_eq!(
+            super::normalize_proxy_url(" socks5://127.0.0.1:1080 "),
+            Some("socks5://127.0.0.1:1080".into())
+        );
+        assert_eq!(
+            super::normalize_proxy_url("SOCKS5H://alice:pw@127.0.0.1:1080"),
+            Some("socks5h://alice:pw@127.0.0.1:1080".into())
+        );
+        assert_eq!(
+            super::normalize_proxy_url("socks://127.0.0.1:1080"),
+            Some("socks5h://127.0.0.1:1080".into())
+        );
+        assert_eq!(
+            super::normalize_proxy_url("127.0.0.1:7890"),
+            Some("http://127.0.0.1:7890".into())
+        );
         assert_eq!(super::normalize_proxy_url("   "), None);
 
         // Container env rewrites loopback SOCKS5 URLs (including user:pass@ and [::1]) to host.docker.internal.
@@ -480,7 +566,13 @@ mod tests {
             no_proxy: vec!["*.local".into()],
             pac: false,
         });
-        assert!(env.contains(&"HTTP_PROXY=socks5h://alice:pw@host.docker.internal:1080".to_owned()), "{env:?}");
-        assert!(env.contains(&"HTTPS_PROXY=socks5h://host.docker.internal:10808".to_owned()), "{env:?}");
+        assert!(
+            env.contains(&"HTTP_PROXY=socks5h://alice:pw@host.docker.internal:1080".to_owned()),
+            "{env:?}"
+        );
+        assert!(
+            env.contains(&"HTTPS_PROXY=socks5h://host.docker.internal:10808".to_owned()),
+            "{env:?}"
+        );
     }
 }

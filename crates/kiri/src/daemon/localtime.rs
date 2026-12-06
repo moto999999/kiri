@@ -20,30 +20,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const UTC_TZIF2: [u8; 114] = [
     // V1 header (44 bytes): magic "TZif", version '2', 15 reserved zero bytes,
     // isutcnt=0, isstdcnt=0, leapcnt=0, timecnt=0, typecnt=1, charcnt=4.
-    b'T', b'Z', b'i', b'f', b'2',
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, // isutcnt = 0
+    b'T', b'Z', b'i', b'f', b'2', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, // isutcnt = 0
     0, 0, 0, 0, // isstdcnt = 0
     0, 0, 0, 0, // leapcnt = 0
     0, 0, 0, 0, // timecnt = 0
     0, 0, 0, 1, // typecnt = 1
     0, 0, 0, 4, // charcnt = 4
     // V1 data (10 bytes): ttinfo(utoff=0, isdst=0, idx=0) + "UTC\0"
-    0, 0, 0, 0, 0, 0,
-    b'U', b'T', b'C', 0,
-    // V2 header (44 bytes): identical counts
-    b'T', b'Z', b'i', b'f', b'2',
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    0, 0, 0, 0, // isutcnt = 0
+    0, 0, 0, 0, 0, 0, b'U', b'T', b'C', 0, // V2 header (44 bytes): identical counts
+    b'T', b'Z', b'i', b'f', b'2', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, // isutcnt = 0
     0, 0, 0, 0, // isstdcnt = 0
     0, 0, 0, 0, // leapcnt = 0
     0, 0, 0, 0, // timecnt = 0
     0, 0, 0, 1, // typecnt = 1
     0, 0, 0, 4, // charcnt = 4
     // V2 data (10 bytes): ttinfo(utoff=0, isdst=0, idx=0) + "UTC\0"
-    0, 0, 0, 0, 0, 0,
-    b'U', b'T', b'C', 0,
-    // POSIX TZ footer (6 bytes): "\nUTC0\n"
+    0, 0, 0, 0, 0, 0, b'U', b'T', b'C', 0, // POSIX TZ footer (6 bytes): "\nUTC0\n"
     b'\n', b'U', b'T', b'C', b'0', b'\n',
 ];
 
@@ -57,10 +51,14 @@ pub fn valid_tz_name(tz: &str) -> bool {
     if tz.is_empty() || tz.len() > 255 || tz.starts_with('/') || tz.ends_with('/') {
         return false;
     }
-    if !tz.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.' | b'/')) {
+    if !tz
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-' | b'.' | b'/'))
+    {
         return false;
     }
-    tz.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+    tz.split('/')
+        .all(|c| !c.is_empty() && c != "." && c != "..")
 }
 
 /// Checks whether `path` (interpreted within `root`) is a non-empty regular
@@ -127,9 +125,9 @@ fn resolve_confined_file(root: &Path, allowed_bases: &[&Path], path: &Path) -> b
             if !canon_target.starts_with(canon_root_ref) {
                 return false;
             }
-            return allowed_bases.iter().any(|base| {
-                fs::canonicalize(base).is_ok_and(|cb| canon_target.starts_with(&cb))
-            });
+            return allowed_bases
+                .iter()
+                .any(|base| fs::canonicalize(base).is_ok_and(|cb| canon_target.starts_with(&cb)));
         }
         let Ok(target) = fs::read_link(&cur) else {
             return false;
@@ -177,11 +175,20 @@ fn temp_path_in(dir: &Path, prefix: &str) -> PathBuf {
 }
 
 fn atomic_write_file(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    let dir = dest.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     fs::create_dir_all(dir)?;
-    let tmp = temp_path_in(dir, dest.file_name().and_then(|n| n.to_str()).unwrap_or("tz"));
+    let tmp = temp_path_in(
+        dir,
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("tz"),
+    );
     let write_res = (|| -> io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)?;
         f.write_all(bytes)?;
         f.set_permissions(fs::Permissions::from_mode(0o644))?;
         f.sync_all()?;
@@ -199,9 +206,14 @@ fn atomic_write_file(dest: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn atomic_symlink(target: &str, dest: &Path) -> io::Result<()> {
-    let dir = dest.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let dir = dest
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
     fs::create_dir_all(dir)?;
-    let tmp = temp_path_in(dir, dest.file_name().and_then(|n| n.to_str()).unwrap_or("tz"));
+    let tmp = temp_path_in(
+        dir,
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("tz"),
+    );
     symlink(target, &tmp)?;
     if let Err(e) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
@@ -222,7 +234,9 @@ fn write_timezone_if_missing(root: &Path, zone: &str) {
             }
         }
         Ok(meta) if meta.file_type().is_file() && meta.len() > 0 => return,
-        Ok(meta) if meta.file_type().is_symlink() && resolve_symlink_is_file(root, &tz_path) => return,
+        Ok(meta) if meta.file_type().is_symlink() && resolve_symlink_is_file(root, &tz_path) => {
+            return;
+        }
         Ok(meta) if !meta.file_type().is_file() && !meta.file_type().is_symlink() => return,
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -360,7 +374,8 @@ mod tests {
     fn test_root(name: &str) -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("kiri-localtime-{name}-{}-{n}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kiri-localtime-{name}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("etc")).unwrap();
         dir
@@ -371,7 +386,10 @@ mod tests {
     fn assert_valid_utc_tzif2(bytes: &[u8]) {
         assert_eq!(bytes.len(), 114, "canonical UTC TZif2 is 114 bytes");
         assert!(bytes.starts_with(b"TZif2"), "must start with TZif2 magic");
-        assert!(bytes.ends_with(b"\nUTC0\n"), "must end with POSIX UTC0 footer");
+        assert!(
+            bytes.ends_with(b"\nUTC0\n"),
+            "must end with POSIX UTC0 footer"
+        );
         let be_u32 = |off: usize| u32::from_be_bytes(bytes[off..off + 4].try_into().unwrap());
         // Verify both v1 (offset 0) and v2 (offset 54) sections.
         for base in [0usize, 54usize] {
@@ -401,11 +419,17 @@ mod tests {
         ensure_localtime_at(&root, None).unwrap();
 
         let meta = fs::symlink_metadata(&lt).unwrap();
-        assert!(meta.file_type().is_file(), "repaired /etc/localtime must be a regular file");
+        assert!(
+            meta.file_type().is_file(),
+            "repaired /etc/localtime must be a regular file"
+        );
         assert_eq!(meta.permissions().mode() & 0o777, 0o644);
         let bytes = fs::read(&lt).unwrap();
         assert_valid_utc_tzif2(&bytes);
-        assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "UTC\n");
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).unwrap(),
+            "UTC\n"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -417,8 +441,12 @@ mod tests {
         let keep = lt.join("sentinel.txt");
         fs::write(&keep, b"do-not-delete").unwrap();
 
-        let err = ensure_localtime_at(&root, None).expect_err("non-empty directory must not be removed");
-        assert!(lt.is_dir(), "directory must remain intact after error ({err})");
+        let err =
+            ensure_localtime_at(&root, None).expect_err("non-empty directory must not be removed");
+        assert!(
+            lt.is_dir(),
+            "directory must remain intact after error ({err})"
+        );
         assert_eq!(fs::read(&keep).unwrap(), b"do-not-delete");
 
         // Same safety invariant for /etc/timezone.
@@ -445,7 +473,10 @@ mod tests {
         ensure_localtime_at(&root, Some("Asia/Shanghai")).unwrap();
         assert!(fs::symlink_metadata(&lt).unwrap().file_type().is_file());
         assert_eq!(fs::read(&lt).unwrap(), custom);
-        assert!(!root.join("etc/timezone").exists(), "should not touch /etc/timezone when /etc/localtime is already valid");
+        assert!(
+            !root.join("etc/timezone").exists(),
+            "should not touch /etc/timezone when /etc/localtime is already valid"
+        );
 
         // Valid symlink resolving inside root is also preserved untouched.
         fs::remove_file(&lt).unwrap();
@@ -454,7 +485,10 @@ mod tests {
         fs::write(&ny, &UTC_TZIF2).unwrap();
         symlink("/usr/share/zoneinfo/America/New_York", &lt).unwrap();
         ensure_localtime_at(&root, Some("Asia/Shanghai")).unwrap();
-        assert_eq!(fs::read_link(&lt).unwrap(), Path::new("/usr/share/zoneinfo/America/New_York"));
+        assert_eq!(
+            fs::read_link(&lt).unwrap(),
+            Path::new("/usr/share/zoneinfo/America/New_York")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -470,8 +504,14 @@ mod tests {
 
         // Valid TZ links to /usr/share/zoneinfo/<TZ> and populates /etc/timezone.
         ensure_localtime_at(&root, Some("Asia/Shanghai")).unwrap();
-        assert_eq!(fs::read_link(root.join("etc/localtime")).unwrap(), Path::new("/usr/share/zoneinfo/Asia/Shanghai"));
-        assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "Asia/Shanghai\n");
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).unwrap(),
+            Path::new("/usr/share/zoneinfo/Asia/Shanghai")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).unwrap(),
+            "Asia/Shanghai\n"
+        );
 
         // Reject path-traversal and invalid TZ strings; fall back to Etc/UTC.
         for bad in [
@@ -497,7 +537,10 @@ mod tests {
                 Path::new("/usr/share/zoneinfo/Etc/UTC"),
                 "bad TZ {bad:?} must fall back to Etc/UTC"
             );
-            assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "Etc/UTC\n");
+            assert_eq!(
+                fs::read_to_string(root.join("etc/timezone")).unwrap(),
+                "Etc/UTC\n"
+            );
         }
         let _ = fs::remove_dir_all(&root);
     }
@@ -534,12 +577,24 @@ mod tests {
         let berlin = root.join("usr/share/zoneinfo/Europe/Berlin");
         fs::create_dir_all(berlin.parent().unwrap()).unwrap();
         fs::write(&berlin, &UTC_TZIF2).unwrap();
-        symlink("/usr/share/zoneinfo/Europe/Berlin", root.join("etc/localtime")).unwrap();
+        symlink(
+            "/usr/share/zoneinfo/Europe/Berlin",
+            root.join("etc/localtime"),
+        )
+        .unwrap();
         fs::create_dir(root.join("etc/timezone")).unwrap();
 
         ensure_timezone_at(&root, None).unwrap();
-        assert!(fs::symlink_metadata(root.join("etc/timezone")).unwrap().file_type().is_file());
-        assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "Europe/Berlin\n");
+        assert!(
+            fs::symlink_metadata(root.join("etc/timezone"))
+                .unwrap()
+                .file_type()
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).unwrap(),
+            "Europe/Berlin\n"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -576,15 +631,29 @@ mod tests {
     fn kiri_linux_script_populates_zoneinfo_and_valid_utc_tzif2() {
         let script_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/kiri-linux.sh");
         let script = fs::read_to_string(&script_path).expect("read scripts/kiri-linux.sh");
-        let func_start = script.find("write_utc_tzif() {").expect("write_utc_tzif in kiri-linux.sh");
-        let func_end = script[func_start..].find("\n}\n").expect("end of write_utc_tzif") + func_start + 3;
-        let tz_start = script.find("if [ -d /usr/share/zoneinfo ]; then").expect("zoneinfo block in kiri-linux.sh");
-        let tz_end = script[tz_start..].find("\ntar -C ").expect("tar line in kiri-linux.sh") + tz_start;
+        let func_start = script
+            .find("write_utc_tzif() {")
+            .expect("write_utc_tzif in kiri-linux.sh");
+        let func_end = script[func_start..]
+            .find("\n}\n")
+            .expect("end of write_utc_tzif")
+            + func_start
+            + 3;
+        let tz_start = script
+            .find("if [ -d /usr/share/zoneinfo ]; then")
+            .expect("zoneinfo block in kiri-linux.sh");
+        let tz_end = script[tz_start..]
+            .find("\ntar -C ")
+            .expect("tar line in kiri-linux.sh")
+            + tz_start;
         let snippet = format!(
             "set -eu\n{}\n{}\n",
             &script[func_start..func_end],
             script[tz_start..tz_end]
-                .replace("if [ -d /usr/share/zoneinfo ]; then", "if [ -d \"$host_zinfo\" ]; then")
+                .replace(
+                    "if [ -d /usr/share/zoneinfo ]; then",
+                    "if [ -d \"$host_zinfo\" ]; then"
+                )
                 .replace("cp -a /usr/share/zoneinfo/.", "cp -a \"$host_zinfo\"/."),
         );
 
@@ -599,8 +668,14 @@ mod tests {
         assert!(status.success());
         assert_valid_utc_tzif2(&fs::read(root.join("usr/share/zoneinfo/Etc/UTC")).unwrap());
         assert_valid_utc_tzif2(&fs::read(root.join("usr/share/zoneinfo/UTC")).unwrap());
-        assert_eq!(fs::read_link(root.join("etc/localtime")).unwrap(), Path::new("/usr/share/zoneinfo/Etc/UTC"));
-        assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "Etc/UTC\n");
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).unwrap(),
+            Path::new("/usr/share/zoneinfo/Etc/UTC")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).unwrap(),
+            "Etc/UTC\n"
+        );
         let _ = fs::remove_dir_all(&root);
 
         // 2. Host with /usr/share/zoneinfo: copies zoneinfo tree and links /etc/localtime.
@@ -615,10 +690,19 @@ mod tests {
             .status()
             .expect("run kiri-linux.sh timezone snippet with host zoneinfo");
         assert!(status.success());
-        assert_eq!(fs::read(root.join("usr/share/zoneinfo/Europe/London")).unwrap(), UTC_TZIF2);
+        assert_eq!(
+            fs::read(root.join("usr/share/zoneinfo/Europe/London")).unwrap(),
+            UTC_TZIF2
+        );
         assert_valid_utc_tzif2(&fs::read(root.join("usr/share/zoneinfo/Etc/UTC")).unwrap());
-        assert_eq!(fs::read_link(root.join("etc/localtime")).unwrap(), Path::new("/usr/share/zoneinfo/Etc/UTC"));
-        assert_eq!(fs::read_to_string(root.join("etc/timezone")).unwrap(), "Etc/UTC\n");
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).unwrap(),
+            Path::new("/usr/share/zoneinfo/Etc/UTC")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/timezone")).unwrap(),
+            "Etc/UTC\n"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

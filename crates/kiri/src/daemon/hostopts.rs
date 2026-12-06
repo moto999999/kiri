@@ -35,7 +35,13 @@ const MASKED: [&str; 12] = [
     "/sys/devices/virtual/powercap",
     "/sys/firmware",
 ];
-const READONLY: [&str; 5] = ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"];
+const READONLY: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
 
 /// `nofile` when the run sets none: what containers get on Docker Desktop
 /// and on Docker Engine under containerd's `LimitNOFILE=infinity`. Without
@@ -83,11 +89,15 @@ pub fn from_host(host: &Value) -> Value {
     }
     let mut unconfined = host["Privileged"].as_bool().unwrap_or(false);
     for opt in strings(&host["SecurityOpt"]) {
-        if let Some(v) = opt.strip_prefix("systempaths=").or_else(|| opt.strip_prefix("systempaths:")) {
+        if let Some(v) = opt
+            .strip_prefix("systempaths=")
+            .or_else(|| opt.strip_prefix("systempaths:"))
+        {
             if v == "unconfined" {
                 unconfined = true;
             } else {
-                m.entry("SecurityOpt".to_owned()).or_insert_with(|| Value::String(opt));
+                m.entry("SecurityOpt".to_owned())
+                    .or_insert_with(|| Value::String(opt));
             }
         }
     }
@@ -118,7 +128,11 @@ pub fn system_paths(opts: &Value, key: &str, privileged: bool) -> Value {
         return json!([]);
     }
     match &opts[key] {
-        Value::Null => json!(if key == "MaskedPaths" { &MASKED[..] } else { &READONLY[..] }),
+        Value::Null => json!(if key == "MaskedPaths" {
+            &MASKED[..]
+        } else {
+            &READONLY[..]
+        }),
         v => v.clone(),
     }
 }
@@ -127,8 +141,18 @@ pub fn system_paths(opts: &Value, key: &str, privileged: bool) -> Value {
 /// DeviceRequests. Kiri has no GPU to give, and saying so beats a container
 /// that silently runs on the CPU.
 pub fn check_device_requests(host: &Value) -> Result<(), String> {
-    let Some(r) = host["DeviceRequests"].as_array().and_then(|a| a.first()) else { return Ok(()) };
-    let caps = r["Capabilities"].as_array().map(|c| c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let Some(r) = host["DeviceRequests"].as_array().and_then(|a| a.first()) else {
+        return Ok(());
+    };
+    let caps = r["Capabilities"]
+        .as_array()
+        .map(|c| {
+            c.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
     Err(format!(
         "could not select device driver {:?} with capabilities: [{caps}]: Kiri does not support GPUs or other device requests",
         r["Driver"].as_str().unwrap_or("")
@@ -143,7 +167,11 @@ enum RlimitError {
 /// The guest's `rlimit` line for one ulimit (RLIM_INFINITY as u64::MAX),
 /// with its RLIMIT_* number.
 fn rlimit_line(name: &str, soft: u64, hard: u64) -> Result<(u32, String), RlimitError> {
-    let res = RLIMITS.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or(RlimitError::Name)?;
+    let res = RLIMITS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, r)| *r)
+        .ok_or(RlimitError::Name)?;
     if soft > hard {
         return Err(RlimitError::Order);
     }
@@ -160,13 +188,18 @@ pub fn step_rlimit_lines(ulimits: &[crate::forge_rpc::Ulimit]) -> Result<Vec<Str
     for u in ulimits {
         let (res, line) = rlimit_line(&u.name, n(u.soft), n(u.hard)).map_err(|e| match e {
             RlimitError::Name => format!("invalid ulimit type: {}", u.name),
-            RlimitError::Order => format!("ulimit soft limit must be less than or equal to hard limit: {} > {}", u.soft, u.hard),
+            RlimitError::Order => format!(
+                "ulimit soft limit must be less than or equal to hard limit: {} > {}",
+                u.soft, u.hard
+            ),
         })?;
         nofile |= res == 7;
         out.push(line);
     }
     if !nofile {
-        out.push(format!("rlimit\t7\t{STEP_DEFAULT_NOFILE_SOFT}\t{DEFAULT_NOFILE}"));
+        out.push(format!(
+            "rlimit\t7\t{STEP_DEFAULT_NOFILE_SOFT}\t{DEFAULT_NOFILE}"
+        ));
     }
     Ok(out)
 }
@@ -179,18 +212,27 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     let mut nofile = false;
     for u in opts["Ulimits"].as_array().into_iter().flatten() {
         let name = u["Name"].as_str().unwrap_or("");
-        let res = RLIMITS.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).ok_or_else(|| format!("invalid ulimit type: {name}"))?;
+        let res = RLIMITS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, r)| *r)
+            .ok_or_else(|| format!("invalid ulimit type: {name}"))?;
         // Docker decodes Soft and Hard as int64: a missing one is 0, and a
         // string or fraction is refused rather than read as 0.
         let value = |k: &str| match (&u[k], u[k].as_i64()) {
             (_, Some(v)) if v < 0 => Ok(UNLIMITED),
             (_, Some(v)) => Ok(v as u64),
             (Value::Null, None) => Ok(0),
-            (v, None) => v.as_u64().ok_or_else(|| format!("invalid ulimit {name} {k}: {v} is not an integer")),
+            (v, None) => v
+                .as_u64()
+                .ok_or_else(|| format!("invalid ulimit {name} {k}: {v} is not an integer")),
         };
         let (soft, hard) = (value("Soft")?, value("Hard")?);
         if soft > hard {
-            return Err(format!("ulimit soft limit must be less than or equal to hard limit: {} > {}", u["Soft"], u["Hard"]));
+            return Err(format!(
+                "ulimit soft limit must be less than or equal to hard limit: {} > {}",
+                u["Soft"], u["Hard"]
+            ));
         }
         nofile |= res == 7;
         out.push(format!("rlimit\t{res}\t{soft}\t{hard}"));
@@ -209,7 +251,10 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
             ipc_host = true;
             ipc_line = Some("ipc\thost".to_owned());
         }
-        Value::String(m) if m.strip_prefix("container:").is_some_and(|t| !t.is_empty() && !t.contains(['\t', '\n', '\r', '\0'])) => {
+        Value::String(m)
+            if m.strip_prefix("container:")
+                .is_some_and(|t| !t.is_empty() && !t.contains(['\t', '\n', '\r', '\0'])) =>
+        {
             ipc_line = Some(format!("ipc\tcontainer\t{}", &m["container:".len()..]));
         }
         Value::String(m) => return Err(format!("invalid IPC mode: {m}")),
@@ -225,7 +270,10 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     }
     if let Some(map) = opts["Sysctls"].as_object() {
         for (key, value) in map {
-            let value = value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string());
+            let value = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
             let (ns, path) = sysctl_for(key, net_host, ipc_host, uts_host)?;
             if value.contains(['\t', '\n']) {
                 return Err(format!("invalid value for sysctl {key:?}"));
@@ -235,8 +283,14 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
     }
     for d in opts["Devices"].as_array().into_iter().flatten() {
         let host = d["PathOnHost"].as_str().unwrap_or("");
-        let container = d["PathInContainer"].as_str().filter(|p| !p.is_empty()).unwrap_or(host);
-        let perms = d["CgroupPermissions"].as_str().filter(|p| !p.is_empty()).unwrap_or("rwm");
+        let container = d["PathInContainer"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .unwrap_or(host);
+        let perms = d["CgroupPermissions"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .unwrap_or("rwm");
         for p in [host, container] {
             if !p.starts_with('/') {
                 return Err(format!("{p} is not an absolute path"));
@@ -251,7 +305,8 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         out.push(format!("device\t{host}\t{container}\t{perms}"));
     }
     for rule in strings(&opts["DeviceCgroupRules"]) {
-        let (t, major, minor, perms) = device_rule(&rule).ok_or_else(|| format!("invalid device cgroup format '{rule}'"))?;
+        let (t, major, minor, perms) =
+            device_rule(&rule).ok_or_else(|| format!("invalid device cgroup format '{rule}'"))?;
         out.push(format!("devrule\t{t}\t{major}\t{minor}\t{perms}"));
     }
     for g in strings(&opts["GroupAdd"]) {
@@ -271,14 +326,22 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
                 .iter()
                 .map(|p| {
                     p.as_str().filter(|p| {
-                        p.starts_with('/') && !p.contains(['\t', '\n', '\r', '\0']) && !p.split('/').any(|c| c == "..")
+                        p.starts_with('/')
+                            && !p.contains(['\t', '\n', '\r', '\0'])
+                            && !p.split('/').any(|c| c == "..")
                     })
                 })
                 .collect::<Option<Vec<_>>>(),
             _ => None,
         };
-        let paths = paths.ok_or_else(|| format!("invalid {key}: each entry must be an absolute path"))?;
-        out.push(std::iter::once(kind).chain(paths).collect::<Vec<_>>().join("\t"));
+        let paths =
+            paths.ok_or_else(|| format!("invalid {key}: each entry must be an absolute path"))?;
+        out.push(
+            std::iter::once(kind)
+                .chain(paths)
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
     }
     match &opts["CgroupnsMode"] {
         Value::Null => {}
@@ -299,7 +362,10 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
 /// A list of strings, or one string, as the API sends either.
 fn strings(v: &Value) -> Vec<String> {
     match v {
-        Value::Array(a) => a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect(),
         Value::String(s) => vec![s.clone()],
         _ => Vec::new(),
     }
@@ -318,7 +384,13 @@ fn device_rule(rule: &str) -> Option<(&str, &str, &str, &str)> {
         return None;
     }
     let (major, minor) = numbers.split_once(':')?;
-    let number = |n: &str| n == "*" || (!n.is_empty() && n.len() <= 10 && n.bytes().all(|b| b.is_ascii_digit()) && n.parse::<u32>().is_ok());
+    let number = |n: &str| {
+        n == "*"
+            || (!n.is_empty()
+                && n.len() <= 10
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u32>().is_ok())
+    };
     (number(major) && number(minor)).then_some((t, major, minor, perms))
 }
 
@@ -326,24 +398,53 @@ fn device_rule(rule: &str) -> Option<(&str, &str, &str, &str)> {
 /// `net.ipv6.conf.all`, `.default` or `.<ifname>` `.disable_ipv6` set to 1
 /// (dots or slashes, as Docker takes both).
 pub fn ipv6_disabled(opts: &Value, ifname: &str) -> bool {
-    let Some(map) = opts["Sysctls"].as_object() else { return false };
+    let Some(map) = opts["Sysctls"].as_object() else {
+        return false;
+    };
     map.iter().any(|(key, value)| {
         let key = key.replace('/', ".");
         let on = value.as_str().map(str::trim) == Some("1") || value.as_i64() == Some(1);
-        on && ["all", "default", ifname].iter().any(|i| key == format!("net.ipv6.conf.{i}.disable_ipv6"))
+        on && ["all", "default", ifname]
+            .iter()
+            .any(|i| key == format!("net.ipv6.conf.{i}.disable_ipv6"))
     })
 }
 
 /// Which namespace a sysctl belongs to (`net`, `ipc` or `uts`) and its path
 /// under /proc/sys, or runc's error for one that is not namespaced: those
 /// would change the whole VM (or, on Linux, the host).
-fn sysctl_for(key: &str, net_host: bool, ipc_host: bool, uts_host: bool) -> Result<(&'static str, String), String> {
+fn sysctl_for(
+    key: &str,
+    net_host: bool,
+    ipc_host: bool,
+    uts_host: bool,
+) -> Result<(&'static str, String), String> {
     let name = key.replace('/', ".");
-    let path = if key.contains('/') { key.to_owned() } else { key.replace('.', "/") };
-    if name.is_empty() || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b)) {
+    let path = if key.contains('/') {
+        key.to_owned()
+    } else {
+        key.replace('.', "/")
+    };
+    if name.is_empty()
+        || path
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:@+".contains(&b))
+    {
         return Err(format!("invalid sysctl {key:?}"));
     }
-    const IPC: [&str; 8] = ["kernel.msgmax", "kernel.msgmnb", "kernel.msgmni", "kernel.sem", "kernel.shmall", "kernel.shmmax", "kernel.shmmni", "kernel.shm_rmid_forced"];
+    const IPC: [&str; 8] = [
+        "kernel.msgmax",
+        "kernel.msgmnb",
+        "kernel.msgmni",
+        "kernel.sem",
+        "kernel.shmall",
+        "kernel.shmmax",
+        "kernel.shmmni",
+        "kernel.shm_rmid_forced",
+    ];
     if IPC.contains(&name.as_str()) || name.starts_with("fs.mqueue.") {
         if ipc_host {
             return Err(format!("sysctl {name:?} not allowed in host ipc namespace"));
@@ -357,15 +458,21 @@ fn sysctl_for(key: &str, net_host: bool, ipc_host: bool, uts_host: bool) -> Resu
         return Ok(("uts", path));
     }
     if name == "kernel.hostname" {
-        return Err(format!("sysctl {name:?} is not allowed as it conflicts with the OCI \"hostname\" field"));
+        return Err(format!(
+            "sysctl {name:?} is not allowed as it conflicts with the OCI \"hostname\" field"
+        ));
     }
     if name.starts_with("net.") {
         if net_host {
-            return Err(format!("sysctl {name:?} not allowed in host network namespace"));
+            return Err(format!(
+                "sysctl {name:?} not allowed in host network namespace"
+            ));
         }
         return Ok(("net", path));
     }
-    Err(format!("sysctl {name:?} is not in a separate kernel namespace"))
+    Err(format!(
+        "sysctl {name:?} is not in a separate kernel namespace"
+    ))
 }
 
 #[cfg(test)]
@@ -374,11 +481,30 @@ mod tests {
 
     #[test]
     fn a_build_steps_ulimits_and_the_nofile_default() {
-        let u = |name: &str, soft, hard| crate::forge_rpc::Ulimit { name: name.into(), soft, hard };
-        assert_eq!(step_rlimit_lines(&[]).unwrap(), ["rlimit\t7\t1024\t1048576"]);
-        assert_eq!(step_rlimit_lines(&[u("nproc", 10, 20)]).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1024\t1048576"]);
-        assert_eq!(step_rlimit_lines(&[u("nofile", 1062, 1062), u("memlock", -1, -1)]).unwrap(), ["rlimit\t7\t1062\t1062", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
-        assert_eq!(step_rlimit_lines(&[u("bogus", 1, 1)]).unwrap_err(), "invalid ulimit type: bogus");
+        let u = |name: &str, soft, hard| crate::forge_rpc::Ulimit {
+            name: name.into(),
+            soft,
+            hard,
+        };
+        assert_eq!(
+            step_rlimit_lines(&[]).unwrap(),
+            ["rlimit\t7\t1024\t1048576"]
+        );
+        assert_eq!(
+            step_rlimit_lines(&[u("nproc", 10, 20)]).unwrap(),
+            ["rlimit\t6\t10\t20", "rlimit\t7\t1024\t1048576"]
+        );
+        assert_eq!(
+            step_rlimit_lines(&[u("nofile", 1062, 1062), u("memlock", -1, -1)]).unwrap(),
+            [
+                "rlimit\t7\t1062\t1062",
+                &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")
+            ]
+        );
+        assert_eq!(
+            step_rlimit_lines(&[u("bogus", 1, 1)]).unwrap_err(),
+            "invalid ulimit type: bogus"
+        );
         assert!(step_rlimit_lines(&[u("nproc", 5, 4)]).is_err());
     }
 
@@ -387,21 +513,49 @@ mod tests {
         let lines = guest_lines(&json!({}), false).unwrap();
         assert_eq!(lines, ["rlimit\t7\t1048576\t1048576"]);
         let opts = json!({"Ulimits": [{"Name": "nofile", "Soft": 65536, "Hard": 65536}, {"Name": "memlock", "Soft": -1, "Hard": -1}]});
-        assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t7\t65536\t65536", &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")]);
-        let opts = json!({"Ulimits": [{"Name": "nproc", "Soft": 10, "Hard": 20}]});
-        assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t6\t10\t20", "rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&json!({"Ulimits": [{"Name": "files", "Soft": 1, "Hard": 1}]}), false).unwrap_err(), "invalid ulimit type: files");
         assert_eq!(
-            guest_lines(&json!({"Ulimits": [{"Name": "nofile", "Soft": 10, "Hard": 5}]}), false).unwrap_err(),
+            guest_lines(&opts, false).unwrap(),
+            [
+                "rlimit\t7\t65536\t65536",
+                &format!("rlimit\t8\t{UNLIMITED}\t{UNLIMITED}")
+            ]
+        );
+        let opts = json!({"Ulimits": [{"Name": "nproc", "Soft": 10, "Hard": 20}]});
+        assert_eq!(
+            guest_lines(&opts, false).unwrap(),
+            ["rlimit\t6\t10\t20", "rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(
+                &json!({"Ulimits": [{"Name": "files", "Soft": 1, "Hard": 1}]}),
+                false
+            )
+            .unwrap_err(),
+            "invalid ulimit type: files"
+        );
+        assert_eq!(
+            guest_lines(
+                &json!({"Ulimits": [{"Name": "nofile", "Soft": 10, "Hard": 5}]}),
+                false
+            )
+            .unwrap_err(),
             "ulimit soft limit must be less than or equal to hard limit: 10 > 5"
         );
         // -1 soft under a finite hard is above it.
-        assert!(guest_lines(&json!({"Ulimits": [{"Name": "core", "Soft": -1, "Hard": 5}]}), false).is_err());
+        assert!(
+            guest_lines(
+                &json!({"Ulimits": [{"Name": "core", "Soft": -1, "Hard": 5}]}),
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn ipv6_off_by_sysctl() {
-        let on = |k: &str, v: serde_json::Value, i: &str| super::ipv6_disabled(&json!({"Sysctls": {k: v}}), i);
+        let on = |k: &str, v: serde_json::Value, i: &str| {
+            super::ipv6_disabled(&json!({"Sysctls": {k: v}}), i)
+        };
         assert!(on("net.ipv6.conf.all.disable_ipv6", json!("1"), "eth0"));
         assert!(on("net.ipv6.conf.default.disable_ipv6", json!("1"), "eth0"));
         assert!(on("net/ipv6/conf/eth1/disable_ipv6", json!("1"), "eth1"));
@@ -413,16 +567,40 @@ mod tests {
     #[test]
     fn only_namespaced_sysctls() {
         let ok = |k: &str| guest_lines(&json!({"Sysctls": {k: "1"}}), false).map(|l| l[1].clone());
-        assert_eq!(ok("net.core.somaxconn").unwrap(), "sysctl\tnet\tnet/core/somaxconn\t1");
-        assert_eq!(ok("net.ipv4.ip_unprivileged_port_start").unwrap(), "sysctl\tnet\tnet/ipv4/ip_unprivileged_port_start\t1");
-        assert_eq!(ok("kernel.shmmax").unwrap(), "sysctl\tipc\tkernel/shmmax\t1");
+        assert_eq!(
+            ok("net.core.somaxconn").unwrap(),
+            "sysctl\tnet\tnet/core/somaxconn\t1"
+        );
+        assert_eq!(
+            ok("net.ipv4.ip_unprivileged_port_start").unwrap(),
+            "sysctl\tnet\tnet/ipv4/ip_unprivileged_port_start\t1"
+        );
+        assert_eq!(
+            ok("kernel.shmmax").unwrap(),
+            "sysctl\tipc\tkernel/shmmax\t1"
+        );
         assert_eq!(ok("kernel.sem").unwrap(), "sysctl\tipc\tkernel/sem\t1");
-        assert_eq!(ok("fs.mqueue.msg_max").unwrap(), "sysctl\tipc\tfs/mqueue/msg_max\t1");
-        assert_eq!(ok("kernel.domainname").unwrap(), "sysctl\tuts\tkernel/domainname\t1");
+        assert_eq!(
+            ok("fs.mqueue.msg_max").unwrap(),
+            "sysctl\tipc\tfs/mqueue/msg_max\t1"
+        );
+        assert_eq!(
+            ok("kernel.domainname").unwrap(),
+            "sysctl\tuts\tkernel/domainname\t1"
+        );
         // An interface name with a dot, given with slashes as runc allows.
-        assert_eq!(ok("net/ipv4/conf/eth0.100/forwarding").unwrap(), "sysctl\tnet\tnet/ipv4/conf/eth0.100/forwarding\t1");
-        assert_eq!(ok("kernel.core_pattern").unwrap_err(), "sysctl \"kernel.core_pattern\" is not in a separate kernel namespace");
-        assert_eq!(ok("vm.overcommit_memory").unwrap_err(), "sysctl \"vm.overcommit_memory\" is not in a separate kernel namespace");
+        assert_eq!(
+            ok("net/ipv4/conf/eth0.100/forwarding").unwrap(),
+            "sysctl\tnet\tnet/ipv4/conf/eth0.100/forwarding\t1"
+        );
+        assert_eq!(
+            ok("kernel.core_pattern").unwrap_err(),
+            "sysctl \"kernel.core_pattern\" is not in a separate kernel namespace"
+        );
+        assert_eq!(
+            ok("vm.overcommit_memory").unwrap_err(),
+            "sysctl \"vm.overcommit_memory\" is not in a separate kernel namespace"
+        );
         assert!(ok("kernel.hostname").is_err());
         assert!(ok("net/../kernel/core_pattern").is_err());
         assert!(ok("net..core").is_err());
@@ -431,8 +609,18 @@ mod tests {
             "sysctl \"net.core.somaxconn\" not allowed in host network namespace"
         );
         // kernel.sem's value has spaces; numbers given as numbers still work.
-        assert_eq!(guest_lines(&json!({"Sysctls": {"kernel.sem": "250 32000 100 128"}}), false).unwrap()[1], "sysctl\tipc\tkernel/sem\t250 32000 100 128");
-        assert_eq!(guest_lines(&json!({"Sysctls": {"net.core.somaxconn": 1024}}), false).unwrap()[1], "sysctl\tnet\tnet/core/somaxconn\t1024");
+        assert_eq!(
+            guest_lines(
+                &json!({"Sysctls": {"kernel.sem": "250 32000 100 128"}}),
+                false
+            )
+            .unwrap()[1],
+            "sysctl\tipc\tkernel/sem\t250 32000 100 128"
+        );
+        assert_eq!(
+            guest_lines(&json!({"Sysctls": {"net.core.somaxconn": 1024}}), false).unwrap()[1],
+            "sysctl\tnet\tnet/core/somaxconn\t1024"
+        );
     }
 
     #[test]
@@ -460,11 +648,33 @@ mod tests {
             ]
         );
         let bad = |o: Value| guest_lines(&o, false).unwrap_err();
-        assert_eq!(bad(json!({"Devices": [{"PathOnHost": "/dev/fuse", "CgroupPermissions": "rwx"}]})), "invalid device mode: rwx");
-        assert_eq!(bad(json!({"Devices": [{"PathOnHost": "dev/fuse"}]})), "dev/fuse is not an absolute path");
-        assert_eq!(bad(json!({"Devices": [{"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/../etc/x"}]})), "invalid device path \"/dev/../etc/x\"");
-        for rule in ["c 10:229", "x 1:2 r", "c 1:2 rwmr", "c a:2 r", "c 1:2 q", "c  1:2 r", "c 1:2 r extra"] {
-            assert_eq!(bad(json!({"DeviceCgroupRules": [rule]})), format!("invalid device cgroup format '{rule}'"));
+        assert_eq!(
+            bad(json!({"Devices": [{"PathOnHost": "/dev/fuse", "CgroupPermissions": "rwx"}]})),
+            "invalid device mode: rwx"
+        );
+        assert_eq!(
+            bad(json!({"Devices": [{"PathOnHost": "dev/fuse"}]})),
+            "dev/fuse is not an absolute path"
+        );
+        assert_eq!(
+            bad(
+                json!({"Devices": [{"PathOnHost": "/dev/fuse", "PathInContainer": "/dev/../etc/x"}]})
+            ),
+            "invalid device path \"/dev/../etc/x\""
+        );
+        for rule in [
+            "c 10:229",
+            "x 1:2 r",
+            "c 1:2 rwmr",
+            "c a:2 r",
+            "c 1:2 q",
+            "c  1:2 r",
+            "c 1:2 r extra",
+        ] {
+            assert_eq!(
+                bad(json!({"DeviceCgroupRules": [rule]})),
+                format!("invalid device cgroup format '{rule}'")
+            );
         }
     }
 
@@ -472,15 +682,24 @@ mod tests {
     fn device_requests_are_refused() {
         assert!(check_device_requests(&json!({})).is_ok());
         assert!(check_device_requests(&json!({"DeviceRequests": []})).is_ok());
-        let e = check_device_requests(&json!({"DeviceRequests": [{"Driver": "", "Count": -1, "Capabilities": [["gpu"]]}]})).unwrap_err();
-        assert!(e.starts_with("could not select device driver \"\" with capabilities: [[\"gpu\"]]"), "{e}");
+        let e = check_device_requests(
+            &json!({"DeviceRequests": [{"Driver": "", "Count": -1, "Capabilities": [["gpu"]]}]}),
+        )
+        .unwrap_err();
+        assert!(
+            e.starts_with("could not select device driver \"\" with capabilities: [[\"gpu\"]]"),
+            "{e}"
+        );
     }
 
     #[test]
     fn kept_for_inspect() {
         let host = json!({"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}], "Memory": 5});
         let kept = from_host(&host);
-        assert_eq!(kept, json!({"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}]}));
+        assert_eq!(
+            kept,
+            json!({"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}]})
+        );
         assert_eq!(inspect(&kept, "Devices"), json!([]));
         assert_eq!(inspect(&kept, "GroupAdd"), Value::Null);
         assert_eq!(inspect(&Value::Null, "Ulimits"), json!([]));
@@ -491,25 +710,59 @@ mod tests {
         // Not set: no line, so the guest keeps its defaults.
         assert_eq!(guest_lines(&json!({}), false).unwrap().len(), 1);
         let kept = from_host(&json!({"MaskedPaths": [], "ReadonlyPaths": []}));
-        assert_eq!(guest_lines(&kept, false).unwrap()[1..], ["masked", "readonly"]);
+        assert_eq!(
+            guest_lines(&kept, false).unwrap()[1..],
+            ["masked", "readonly"]
+        );
         for opt in ["systempaths=unconfined", "systempaths:unconfined"] {
-            let kept = from_host(&json!({"SecurityOpt": [opt], "MaskedPaths": ["/proc/kcore"], "ReadonlyPaths": ["/proc/sys"]}));
+            let kept = from_host(
+                &json!({"SecurityOpt": [opt], "MaskedPaths": ["/proc/kcore"], "ReadonlyPaths": ["/proc/sys"]}),
+            );
             assert_eq!(kept, json!({"MaskedPaths": [], "ReadonlyPaths": []}));
-            assert_eq!(guest_lines(&kept, false).unwrap()[1..], ["masked", "readonly"]);
+            assert_eq!(
+                guest_lines(&kept, false).unwrap()[1..],
+                ["masked", "readonly"]
+            );
         }
-        let priv_kept = from_host(&json!({"Privileged": true, "MaskedPaths": ["/proc/kcore"], "ReadonlyPaths": ["/proc/sys"]}));
+        let priv_kept = from_host(
+            &json!({"Privileged": true, "MaskedPaths": ["/proc/kcore"], "ReadonlyPaths": ["/proc/sys"]}),
+        );
         assert_eq!(priv_kept, json!({"MaskedPaths": [], "ReadonlyPaths": []}));
-        assert_eq!(guest_lines(&priv_kept, false).unwrap()[1..], ["masked", "readonly"]);
+        assert_eq!(
+            guest_lines(&priv_kept, false).unwrap()[1..],
+            ["masked", "readonly"]
+        );
         let kept = from_host(&json!({"MaskedPaths": ["/proc/kcore", "/etc/secret"]}));
-        assert_eq!(guest_lines(&kept, false).unwrap()[1..], ["masked\t/proc/kcore\t/etc/secret"]);
-        for bad in [json!(["proc/kcore"]), json!(["/../etc"]), json!(["/proc/../etc"]), json!(["/a\tb"]), json!(["/a\rb"]), json!([1]), json!("/proc/kcore")] {
-            assert!(guest_lines(&json!({"MaskedPaths": bad}), false).is_err(), "{bad}");
+        assert_eq!(
+            guest_lines(&kept, false).unwrap()[1..],
+            ["masked\t/proc/kcore\t/etc/secret"]
+        );
+        for bad in [
+            json!(["proc/kcore"]),
+            json!(["/../etc"]),
+            json!(["/proc/../etc"]),
+            json!(["/a\tb"]),
+            json!(["/a\rb"]),
+            json!([1]),
+            json!("/proc/kcore"),
+        ] {
+            assert!(
+                guest_lines(&json!({"MaskedPaths": bad}), false).is_err(),
+                "{bad}"
+            );
         }
         assert_eq!(
-            guest_lines(&from_host(&json!({"SecurityOpt": ["systempaths=bogus"]})), false).unwrap_err(),
+            guest_lines(
+                &from_host(&json!({"SecurityOpt": ["systempaths=bogus"]})),
+                false
+            )
+            .unwrap_err(),
             "invalid --security-opt: \"systempaths=bogus\""
         );
-        assert_eq!(system_paths(&json!({}), "ReadonlyPaths", false), json!(READONLY));
+        assert_eq!(
+            system_paths(&json!({}), "ReadonlyPaths", false),
+            json!(READONLY)
+        );
         assert_eq!(system_paths(&json!({}), "MaskedPaths", true), json!([]));
         assert_eq!(system_paths(&kept, "MaskedPaths", true), json!([]));
     }
@@ -517,14 +770,44 @@ mod tests {
     #[test]
     fn cgroupns_mode() {
         assert_eq!(inspect(&json!({}), "CgroupnsMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"CgroupnsMode": Value::Null})), "CgroupnsMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"CgroupnsMode": ""})), "CgroupnsMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"CgroupnsMode": "private"})), "CgroupnsMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"CgroupnsMode": "host"})), "CgroupnsMode"), json!("host"));
-        assert_eq!(guest_lines(&from_host(&json!({"CgroupnsMode": Value::Null})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"CgroupnsMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"CgroupnsMode": "private"})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"CgroupnsMode": "host"})), false).unwrap()[1..], ["cgroupns\thost"]);
+        assert_eq!(
+            inspect(
+                &from_host(&json!({"CgroupnsMode": Value::Null})),
+                "CgroupnsMode"
+            ),
+            json!("private")
+        );
+        assert_eq!(
+            inspect(&from_host(&json!({"CgroupnsMode": ""})), "CgroupnsMode"),
+            json!("private")
+        );
+        assert_eq!(
+            inspect(
+                &from_host(&json!({"CgroupnsMode": "private"})),
+                "CgroupnsMode"
+            ),
+            json!("private")
+        );
+        assert_eq!(
+            inspect(&from_host(&json!({"CgroupnsMode": "host"})), "CgroupnsMode"),
+            json!("host")
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"CgroupnsMode": Value::Null})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"CgroupnsMode": ""})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"CgroupnsMode": "private"})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"CgroupnsMode": "host"})), false).unwrap()[1..],
+            ["cgroupns\thost"]
+        );
         for bad in ["bogus", "container:abc", "none"] {
             assert_eq!(
                 guest_lines(&from_host(&json!({"CgroupnsMode": bad})), false).unwrap_err(),
@@ -538,38 +821,110 @@ mod tests {
     #[test]
     fn ipc_and_uts_modes() {
         assert_eq!(inspect(&json!({}), "IpcMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"IpcMode": Value::Null})), "IpcMode"), json!("private"));
-        assert_eq!(inspect(&from_host(&json!({"IpcMode": ""})), "IpcMode"), json!("private"));
-        for m in ["private", "shareable", "host", "none", "container:0123456789ab"] {
-            assert_eq!(inspect(&from_host(&json!({"IpcMode": m})), "IpcMode"), json!(m));
-        }
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": Value::Null})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "private"})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "shareable"})), false).unwrap()[1..], ["ipc\tshareable"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "none"})), false).unwrap()[1..], ["ipc\tnone"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "host"})), false).unwrap()[1..], ["ipc\thost"]);
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": "container:0123456789ab"})), false).unwrap()[1..], ["ipc\tcontainer\t0123456789ab"]);
-        for bad in ["bogus", "container", "container:", "container:a\tb"] {
-            assert_eq!(guest_lines(&from_host(&json!({"IpcMode": bad})), false).unwrap_err(), format!("invalid IPC mode: {bad}"));
-        }
-        assert_eq!(guest_lines(&from_host(&json!({"IpcMode": 123})), false).unwrap_err(), "invalid IPC mode: 123");
         assert_eq!(
-            guest_lines(&from_host(&json!({"IpcMode": "host", "Sysctls": {"kernel.shmmax": "1024"}})), false).unwrap_err(),
+            inspect(&from_host(&json!({"IpcMode": Value::Null})), "IpcMode"),
+            json!("private")
+        );
+        assert_eq!(
+            inspect(&from_host(&json!({"IpcMode": ""})), "IpcMode"),
+            json!("private")
+        );
+        for m in [
+            "private",
+            "shareable",
+            "host",
+            "none",
+            "container:0123456789ab",
+        ] {
+            assert_eq!(
+                inspect(&from_host(&json!({"IpcMode": m})), "IpcMode"),
+                json!(m)
+            );
+        }
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": Value::Null})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": ""})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "private"})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "shareable"})), false).unwrap()[1..],
+            ["ipc\tshareable"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "none"})), false).unwrap()[1..],
+            ["ipc\tnone"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": "host"})), false).unwrap()[1..],
+            ["ipc\thost"]
+        );
+        assert_eq!(
+            guest_lines(
+                &from_host(&json!({"IpcMode": "container:0123456789ab"})),
+                false
+            )
+            .unwrap()[1..],
+            ["ipc\tcontainer\t0123456789ab"]
+        );
+        for bad in ["bogus", "container", "container:", "container:a\tb"] {
+            assert_eq!(
+                guest_lines(&from_host(&json!({"IpcMode": bad})), false).unwrap_err(),
+                format!("invalid IPC mode: {bad}")
+            );
+        }
+        assert_eq!(
+            guest_lines(&from_host(&json!({"IpcMode": 123})), false).unwrap_err(),
+            "invalid IPC mode: 123"
+        );
+        assert_eq!(
+            guest_lines(
+                &from_host(&json!({"IpcMode": "host", "Sysctls": {"kernel.shmmax": "1024"}})),
+                false
+            )
+            .unwrap_err(),
             "sysctl \"kernel.shmmax\" not allowed in host ipc namespace"
         );
 
         assert_eq!(inspect(&json!({}), "UTSMode"), json!(""));
-        assert_eq!(inspect(&from_host(&json!({"UTSMode": Value::Null})), "UTSMode"), json!(""));
-        assert_eq!(inspect(&from_host(&json!({"UTSMode": ""})), "UTSMode"), json!(""));
-        assert_eq!(inspect(&from_host(&json!({"UTSMode": "host"})), "UTSMode"), json!("host"));
-        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": ""})), false).unwrap(), ["rlimit\t7\t1048576\t1048576"]);
-        assert_eq!(guest_lines(&from_host(&json!({"UTSMode": "host"})), false).unwrap()[1..], ["uts\thost"]);
+        assert_eq!(
+            inspect(&from_host(&json!({"UTSMode": Value::Null})), "UTSMode"),
+            json!("")
+        );
+        assert_eq!(
+            inspect(&from_host(&json!({"UTSMode": ""})), "UTSMode"),
+            json!("")
+        );
+        assert_eq!(
+            inspect(&from_host(&json!({"UTSMode": "host"})), "UTSMode"),
+            json!("host")
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"UTSMode": ""})), false).unwrap(),
+            ["rlimit\t7\t1048576\t1048576"]
+        );
+        assert_eq!(
+            guest_lines(&from_host(&json!({"UTSMode": "host"})), false).unwrap()[1..],
+            ["uts\thost"]
+        );
         for bad in ["private", "bogus", "container:abc"] {
-            assert_eq!(guest_lines(&from_host(&json!({"UTSMode": bad})), false).unwrap_err(), format!("invalid UTS mode: {bad}"));
+            assert_eq!(
+                guest_lines(&from_host(&json!({"UTSMode": bad})), false).unwrap_err(),
+                format!("invalid UTS mode: {bad}")
+            );
         }
         assert_eq!(
-            guest_lines(&from_host(&json!({"UTSMode": "host", "Sysctls": {"kernel.domainname": "lan"}})), false).unwrap_err(),
+            guest_lines(
+                &from_host(&json!({"UTSMode": "host", "Sysctls": {"kernel.domainname": "lan"}})),
+                false
+            )
+            .unwrap_err(),
             "sysctl \"kernel.domainname\" not allowed in host uts namespace"
         );
     }
@@ -577,11 +932,20 @@ mod tests {
     #[test]
     fn a_ulimit_that_is_not_an_integer_is_refused() {
         let opts = json!({"Ulimits": [{"Name": "nofile", "Soft": "65536", "Hard": "65536"}]});
-        assert_eq!(guest_lines(&opts, false).unwrap_err(), "invalid ulimit nofile Soft: \"65536\" is not an integer");
+        assert_eq!(
+            guest_lines(&opts, false).unwrap_err(),
+            "invalid ulimit nofile Soft: \"65536\" is not an integer"
+        );
         let opts = json!({"Ulimits": [{"Name": "nproc", "Soft": 10, "Hard": 65536.5}]});
-        assert_eq!(guest_lines(&opts, false).unwrap_err(), "invalid ulimit nproc Hard: 65536.5 is not an integer");
+        assert_eq!(
+            guest_lines(&opts, false).unwrap_err(),
+            "invalid ulimit nproc Hard: 65536.5 is not an integer"
+        );
         // A missing value is Docker's zero, as before.
         let opts = json!({"Ulimits": [{"Name": "core", "Hard": 0}]});
-        assert_eq!(guest_lines(&opts, false).unwrap(), ["rlimit\t4\t0\t0", "rlimit\t7\t1048576\t1048576"]);
+        assert_eq!(
+            guest_lines(&opts, false).unwrap(),
+            ["rlimit\t4\t0\t0", "rlimit\t7\t1048576\t1048576"]
+        );
     }
 }

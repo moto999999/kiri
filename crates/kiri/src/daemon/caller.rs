@@ -48,7 +48,10 @@ impl Caller {
 /// The socket containers that mount the engine's are given, beside the
 /// daemon's own: `docker.sock` → `docker.container.sock`.
 pub fn container_socket(own: &Path) -> PathBuf {
-    let stem = own.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "docker".into());
+    let stem = own
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "docker".into());
     own.with_file_name(format!("{stem}.container.sock"))
 }
 
@@ -58,7 +61,13 @@ mod tests {
 
     #[test]
     fn the_container_socket_sits_beside_the_daemons() {
-        assert_eq!(container_socket(Path::new("/home/me/.kiri/run/docker.sock")), Path::new("/home/me/.kiri/run/docker.container.sock"));
-        assert_eq!(container_socket(Path::new("/run/kiri/engine")), Path::new("/run/kiri/engine.container.sock"));
+        assert_eq!(
+            container_socket(Path::new("/home/me/.kiri/run/docker.sock")),
+            Path::new("/home/me/.kiri/run/docker.container.sock")
+        );
+        assert_eq!(
+            container_socket(Path::new("/run/kiri/engine")),
+            Path::new("/run/kiri/engine.container.sock")
+        );
     }
 }

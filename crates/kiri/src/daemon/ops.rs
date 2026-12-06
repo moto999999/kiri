@@ -21,7 +21,12 @@ use super::time;
 const TICK_NS: u64 = 10_000_000;
 
 /// Routes the requests this module serves; `None` if it serves none.
-pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixStream) -> Option<io::Result<Next>> {
+pub fn route(
+    req: &Request,
+    engine: &Arc<Engine>,
+    caller: &Caller,
+    w: &mut UnixStream,
+) -> Option<io::Result<Next>> {
     let p = req.path.as_str();
     let m = req.method.as_str();
     Some(match (m, p) {
@@ -39,9 +44,19 @@ pub fn route(req: &Request, engine: &Arc<Engine>, caller: &Caller, w: &mut UnixS
                 return Some(match (m, action) {
                     ("GET", "stats") => stats(req, engine, id, w),
                     ("GET", "top") => reply(w, top(req, engine, id), 200),
-                    ("POST", "pause") => reply(w, engine.pause(id, true).map(|()| Value::Null), 204),
-                    ("POST", "unpause") => reply(w, engine.pause(id, false).map(|()| Value::Null), 204),
-                    ("POST", "rename") => reply(w, engine.rename(id, req.query("name").unwrap_or_default()).map(|()| Value::Null), 204),
+                    ("POST", "pause") => {
+                        reply(w, engine.pause(id, true).map(|()| Value::Null), 204)
+                    }
+                    ("POST", "unpause") => {
+                        reply(w, engine.pause(id, false).map(|()| Value::Null), 204)
+                    }
+                    ("POST", "rename") => reply(
+                        w,
+                        engine
+                            .rename(id, req.query("name").unwrap_or_default())
+                            .map(|()| Value::Null),
+                        204,
+                    ),
                     ("POST", "update") => reply(w, update(req, engine, id), 200),
                     ("GET", "changes") => reply(w, changes(engine, id), 200),
                     ("GET", "export") => export(engine, id, caller, w),
@@ -75,7 +90,13 @@ fn body(req: &Request) -> Result<Value, Error> {
 }
 
 /// One sample as Docker's stats JSON; `pre` is the previous one.
-fn stats_json(id: &str, name: &str, s: &kiri_proto::ContainerStats, pre: Option<&kiri_proto::ContainerStats>, ceiling: u64) -> Value {
+fn stats_json(
+    id: &str,
+    name: &str,
+    s: &kiri_proto::ContainerStats,
+    pre: Option<&kiri_proto::ContainerStats>,
+    ceiling: u64,
+) -> Value {
     let cpu = |s: &kiri_proto::ContainerStats| {
         json!({
             "cpu_usage": {"total_usage": s.cpu_usage_usec * 1000, "usage_in_kernelmode": s.cpu_system_usec * 1000, "usage_in_usermode": s.cpu_user_usec * 1000},
@@ -133,12 +154,20 @@ fn stats(req: &Request, engine: &Engine, key: &str, w: &mut UnixStream) -> io::R
     }
     http::begin_stream(w, 200, "application/json")?;
     let (id, name, mut prev) = first;
-    http::chunk(w, format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes())?;
+    http::chunk(
+        w,
+        format!("{}\n", stats_json(&id, &name, &prev, None, ceiling)).as_bytes(),
+    )?;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         // A stopped container ends the stream; a gone client ends the write.
-        let Ok((_, _, now)) = engine.stats(&id) else { break };
-        http::chunk(w, format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes())?;
+        let Ok((_, _, now)) = engine.stats(&id) else {
+            break;
+        };
+        http::chunk(
+            w,
+            format!("{}\n", stats_json(&id, &name, &now, Some(&prev), ceiling)).as_bytes(),
+        )?;
         prev = now;
     }
     http::end(w)?;
@@ -166,14 +195,21 @@ fn update(req: &Request, engine: &Engine, key: &str) -> Result<Value, Error> {
 }
 
 /// Starts a copy-service job and checks it accepted: `CopyDone` first.
-fn layer_job<'a>(engine: &'a Engine, key: &str, op: u8, flags: u32) -> Result<(super::engine::CopyStream<'a>, std::fs::File), Error> {
+fn layer_job<'a>(
+    engine: &'a Engine,
+    key: &str,
+    op: u8,
+    flags: u32,
+) -> Result<(super::engine::CopyStream<'a>, std::fs::File), Error> {
     let stream = engine.copy(key, op, "/", flags)?;
     let mut f = stream.try_clone_file()?;
     let frame = guest_frame(&mut f)?;
     match kiri_proto::decode(&frame) {
         Ok(kiri_proto::Msg::CopyDone) => Ok((stream, f)),
         Ok(kiri_proto::Msg::Error(m)) => Err(copy_error(m)),
-        other => Err(Error::Io(io::Error::other(format!("unexpected copy reply: {other:?}")))),
+        other => Err(Error::Io(io::Error::other(format!(
+            "unexpected copy reply: {other:?}"
+        )))),
     }
 }
 
@@ -198,9 +234,18 @@ pub(super) fn changes(engine: &Engine, key: &str) -> Result<Value, Error> {
     Ok(Value::Array(list))
 }
 
-pub(super) fn export(engine: &Engine, key: &str, caller: &Caller, w: &mut UnixStream) -> io::Result<Next> {
+pub(super) fn export(
+    engine: &Engine,
+    key: &str,
+    caller: &Caller,
+    w: &mut UnixStream,
+) -> io::Result<Next> {
     let paced = super::api::use_paced_copy(caller);
-    let flags = if paced { kiri_proto::copy_flags::PACED } else { 0 };
+    let flags = if paced {
+        kiri_proto::copy_flags::PACED
+    } else {
+        0
+    };
     let (stream, mut f) = match layer_job(engine, key, kiri_proto::copy_op::EXPORT, flags) {
         Ok(v) => v,
         Err(e) => return reply(w, Err(e), 200),
@@ -214,7 +259,10 @@ pub(super) fn export(engine: &Engine, key: &str, caller: &Caller, w: &mut UnixSt
 
 /// Applies one `--change` line (a Dockerfile instruction) to a config.
 pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
-    let (instr, arg) = line.trim().split_once(char::is_whitespace).unwrap_or((line.trim(), ""));
+    let (instr, arg) = line
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((line.trim(), ""));
     let arg = arg.trim();
     // JSON form, or shell form run by /bin/sh -c.
     let words = |a: &str| -> Value {
@@ -230,7 +278,10 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
         "WORKDIR" => c["WorkingDir"] = arg.into(),
         "USER" => c["User"] = arg.into(),
         "ENV" => {
-            let (k, v) = arg.split_once('=').or_else(|| arg.split_once(' ')).unwrap_or((arg, ""));
+            let (k, v) = arg
+                .split_once('=')
+                .or_else(|| arg.split_once(' '))
+                .unwrap_or((arg, ""));
             let mut env: Vec<Value> = c["Env"].as_array().cloned().unwrap_or_default();
             env.retain(|e| e.as_str().and_then(|e| e.split('=').next()) != Some(k));
             env.push(format!("{k}={}", v.trim_matches('"')).into());
@@ -238,7 +289,11 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
         }
         "EXPOSE" => {
             for port in arg.split_whitespace() {
-                let key = if port.contains('/') { port.to_owned() } else { format!("{port}/tcp") };
+                let key = if port.contains('/') {
+                    port.to_owned()
+                } else {
+                    format!("{port}/tcp")
+                };
                 if !c["ExposedPorts"].is_object() {
                     c["ExposedPorts"] = json!({});
                 }
@@ -256,11 +311,17 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
             if !c["Volumes"].is_object() {
                 c["Volumes"] = json!({});
             }
-            for v in serde_json::from_str::<Vec<String>>(arg).unwrap_or_else(|_| arg.split_whitespace().map(str::to_owned).collect()) {
+            for v in serde_json::from_str::<Vec<String>>(arg)
+                .unwrap_or_else(|_| arg.split_whitespace().map(str::to_owned).collect())
+            {
                 c["Volumes"][v] = json!({});
             }
         }
-        other => return Err(Error::BadRequest(format!("{other} is not a valid change command"))),
+        other => {
+            return Err(Error::BadRequest(format!(
+                "{other} is not a valid change command"
+            )));
+        }
     }
     Ok(())
 }
@@ -268,11 +329,24 @@ pub(super) fn apply_change(cfg: &mut Value, line: &str) -> Result<(), Error> {
 /// `docker commit`: the container's writable layer on top of its image.
 pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let key = req.query("container").unwrap_or_default();
-    let (id, spec, running, own_layers) = engine.with(key, |c| (c.id.clone(), c.spec.clone(), c.status == Status::Running, c.layers.clone()))?;
+    let (id, spec, running, own_layers) = engine.with(key, |c| {
+        (
+            c.id.clone(),
+            c.spec.clone(),
+            c.status == Status::Running,
+            c.layers.clone(),
+        )
+    })?;
     let (base, cfg_pin, _base_layer_pins) = engine
         .store
         .with_images(|images| {
-            let same_layers = |i: &&kiri_image::Image| i.layers.iter().rev().map(|l| &l.digest).eq(own_layers.iter());
+            let same_layers = |i: &&kiri_image::Image| {
+                i.layers
+                    .iter()
+                    .rev()
+                    .map(|l| &l.digest)
+                    .eq(own_layers.iter())
+            };
             let base = images
                 .iter()
                 .filter(|i| i.config_digest == spec.image_id)
@@ -280,17 +354,26 @@ pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
                 .or_else(|| images.iter().find(|i| i.config_digest == spec.image_id))?
                 .clone();
             let cfg_pin = engine.store.pin(&base.config_digest);
-            let layer_pins: Vec<_> = base.layers.iter().map(|l| engine.store.pin(&l.digest)).collect();
+            let layer_pins: Vec<_> = base
+                .layers
+                .iter()
+                .map(|l| engine.store.pin(&l.digest))
+                .collect();
             Some((base, cfg_pin, layer_pins))
         })?
         .ok_or_else(|| Error::NotFound(format!("the image of container {} is gone", &id[..12])))?;
-    let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
+    let mut cfg: Value = serde_json::from_slice(&engine.store.read_config(&base.config_digest)?)
+        .map_err(|e| Error::Io(io::Error::other(e)))?;
     // Release the old config blob before `put_image` so committing back onto
     // the base tag frees its unreferenced config blob.
     drop(cfg_pin);
     // What the container ran with becomes the image's config.
     cfg["config"]["Cmd"] = json!(spec.cmd);
-    cfg["config"]["Entrypoint"] = if spec.entrypoint.is_empty() { Value::Null } else { json!(spec.entrypoint) };
+    cfg["config"]["Entrypoint"] = if spec.entrypoint.is_empty() {
+        Value::Null
+    } else {
+        json!(spec.entrypoint)
+    };
     cfg["config"]["Env"] = json!(spec.env);
     cfg["config"]["WorkingDir"] = spec.cwd.clone().into();
     cfg["config"]["User"] = spec.user.clone().into();
@@ -313,7 +396,9 @@ pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
         }
     }
     // Docker pauses a running container so the layer is consistent.
-    let pause = running && req.query("pause").is_none_or(|v| v != "0" && v != "false") && !engine.is_paused(&id);
+    let pause = running
+        && req.query("pause").is_none_or(|v| v != "0" && v != "false")
+        && !engine.is_paused(&id);
     if pause {
         engine.pause(&id, true)?;
     }
@@ -326,7 +411,9 @@ pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     }
     let (new_layer, diff_id, layer_pin) = layer?;
     let new_layer_digest = new_layer.digest.clone();
-    let mut next_diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
+    let mut next_diff_ids = kiri_image::diffid::config_diff_ids(&cfg)
+        .cloned()
+        .unwrap_or_default();
     if let Some(obj) = cfg.as_object_mut() {
         obj.remove("RootFS");
     }
@@ -351,17 +438,28 @@ pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let name = if repo.is_empty() {
         config_digest.clone()
     } else {
-        let tag = req.query("tag").filter(|t| !t.is_empty()).unwrap_or("latest");
-        kiri_image::Reference::parse(&format!("{repo}:{tag}")).map(|r| r.short()).map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?
+        let tag = req
+            .query("tag")
+            .filter(|t| !t.is_empty())
+            .unwrap_or("latest");
+        kiri_image::Reference::parse(&format!("{repo}:{tag}"))
+            .map(|r| r.short())
+            .map_err(|e| Error::BadRequest(format!("invalid reference format: {e}")))?
     };
     let image = kiri_image::archive::from_config(name, &config_digest, &cfg, layers);
-    if let Err(e) = engine.store.check_image(&image).and_then(|()| engine.store.put_image(image)) {
+    if let Err(e) = engine
+        .store
+        .check_image(&image)
+        .and_then(|()| engine.store.put_image(image))
+    {
         drop((config_pin, layer_pin));
         for d in [&config_digest, &new_layer_digest] {
             let _ = engine.store.remove_if_unused(d);
         }
         return Err(match e.kind() {
-            io::ErrorKind::InvalidData => Error::Conflict(format!("container {} was not committed: {e}", &id[..12])),
+            io::ErrorKind::InvalidData => {
+                Error::Conflict(format!("container {} was not committed: {e}", &id[..12]))
+            }
             _ => Error::Io(e),
         });
     }
@@ -375,16 +473,23 @@ pub(super) fn commit(req: &Request, engine: &Engine) -> Result<Value, Error> {
 /// (see `time::docker_timestamp`); anything else is refused, never ignored.
 /// The cut-off in Unix seconds: only what was created at or before it goes.
 pub(super) fn prune_until(f: &super::filters::Filters, key: &str) -> Result<Option<f64>, Error> {
-    let Some(v) = f.values(key) else { return Ok(None) };
+    let Some(v) = f.values(key) else {
+        return Ok(None);
+    };
     let mut v = v.to_vec();
     v.sort();
     v.dedup();
     if v.len() > 1 {
-        return Err(Error::BadRequest(format!("more than one {key} filter specified")));
+        return Err(Error::BadRequest(format!(
+            "more than one {key} filter specified"
+        )));
     }
     match time::docker_timestamp(&v[0], std::time::SystemTime::now()) {
         Some(t) => Ok(Some(t)),
-        None => Err(Error::BadRequest(format!("failed to parse value as time or duration: {:?}", v[0]))),
+        None => Err(Error::BadRequest(format!(
+            "failed to parse value as time or duration: {:?}",
+            v[0]
+        ))),
     }
 }
 
@@ -397,12 +502,21 @@ fn container_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     let f = filters(req, &["until", "label", "label!"])?;
     let until = prune_until(&f, "until")?;
     let doomed = engine.each(|c| {
-        let labels = if c.spec.labels.is_object() { c.spec.labels.clone() } else { json!({}) };
-        let created = c.created.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let labels = if c.spec.labels.is_object() {
+            c.spec.labels.clone()
+        } else {
+            json!({})
+        };
+        let created = c
+            .created
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
         // A `kiri machine` keeps its work in its writable layer: a stopped one
         // stays, as on OrbStack; `kiri machine delete` or `docker rm` removes it.
         let machine = labels.get(crate::machine::LABEL).is_some();
-        (c.status != Status::Running && !machine && f.labels(&labels) && before(until, created)).then(|| c.id.clone())
+        (c.status != Status::Running && !machine && f.labels(&labels) && before(until, created))
+            .then(|| c.id.clone())
     });
     let mut deleted = Vec::new();
     for id in doomed {
@@ -435,18 +549,36 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
         // config's labels must match `label` and not `label!`, and with
         // `until` an image without a creation time stays.
         let cfg = super::api::image_config_json(engine, &i.config_digest);
-        let created = cfg["created"].as_str().and_then(|c| time::docker_timestamp(c, std::time::SystemTime::now()));
-        if !f.labels(&super::api::image_labels_from(&cfg)) || (until.is_some() && !created.is_some_and(|c| before(until, c))) {
+        let created = cfg["created"]
+            .as_str()
+            .and_then(|c| time::docker_timestamp(c, std::time::SystemTime::now()));
+        if !f.labels(&super::api::image_labels_from(&cfg))
+            || (until.is_some() && !created.is_some_and(|c| before(until, c)))
+        {
             continue;
         }
         // The kept uncompressed copies of its layers go with their blobs.
-        let tars: Vec<(&str, u64)> = i.layers.iter().map(|l| (l.digest.as_str(), engine.store.layer_tar_size(&l.digest))).filter(|t| t.1 > 0).collect();
+        let tars: Vec<(&str, u64)> = i
+            .layers
+            .iter()
+            .map(|l| (l.digest.as_str(), engine.store.layer_tar_size(&l.digest)))
+            .filter(|t| t.1 > 0)
+            .collect();
         if engine.store.remove_image(&i.name)?.is_some() {
             reclaimed += i.size;
-            reclaimed += tars.iter().filter(|(d, _)| engine.store.layer_tar_size(d) == 0).map(|t| t.1).sum::<u64>();
+            reclaimed += tars
+                .iter()
+                .filter(|(d, _)| engine.store.layer_tar_size(d) == 0)
+                .map(|t| t.1)
+                .sum::<u64>();
             deleted.push(json!({"Untagged": i.name}));
             engine.emit_image("untag", &i.config_digest, &i.name);
-            if !engine.store.images()?.iter().any(|o| o.config_digest == i.config_digest) {
+            if !engine
+                .store
+                .images()?
+                .iter()
+                .any(|o| o.config_digest == i.config_digest)
+            {
                 any_deleted = true;
                 deleted.push(json!({"Deleted": i.config_digest}));
                 engine.emit_image("delete", &i.config_digest, &i.name);
@@ -456,7 +588,9 @@ fn image_prune(req: &Request, engine: &Engine) -> Result<Value, Error> {
     if any_deleted {
         engine.prune_layers();
     }
-    Ok(json!({"ImagesDeleted": if deleted.is_empty() { Value::Null } else { Value::Array(deleted) }, "SpaceReclaimed": reclaimed}))
+    Ok(
+        json!({"ImagesDeleted": if deleted.is_empty() { Value::Null } else { Value::Array(deleted) }, "SpaceReclaimed": reclaimed}),
+    )
 }
 
 /// What the guest's storage takes on disk, by entry (`Msg::Usage`).
@@ -474,7 +608,14 @@ impl DiskUsage {
         let mut du = DiskUsage::default();
         for l in lines {
             let mut f = l.split(' ');
-            let (Some(kind), Some(name), Some(Ok(bytes)), None) = (f.next(), f.next(), f.next().map(str::parse::<u64>), f.next()) else { continue };
+            let (Some(kind), Some(name), Some(Ok(bytes)), None) = (
+                f.next(),
+                f.next(),
+                f.next().map(str::parse::<u64>),
+                f.next(),
+            ) else {
+                continue;
+            };
             let map = match kind {
                 "l" => &mut du.layers,
                 "c" => &mut du.containers,
@@ -492,12 +633,35 @@ impl DiskUsage {
 /// image's layers (`SizeRootFs`). unmeasured entries (the guest didn't
 /// answer) count as 0, like /system/df's fallback.
 pub(crate) fn container_rw_rootfs(engine: &Engine, id: &str, image_id: &str) -> (u64, u64) {
-    let measured = engine.vm().ok().and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
+    let measured = engine
+        .vm()
+        .ok()
+        .and_then(|vm| vm.usage(std::time::Duration::from_secs(120)));
     let du = measured.as_deref().map(DiskUsage::parse);
-    let rw = du.as_ref().and_then(|d| d.containers.get(id).copied()).unwrap_or(0);
-    let image = engine.store.images().unwrap_or_default().into_iter()
+    let rw = du
+        .as_ref()
+        .and_then(|d| d.containers.get(id).copied())
+        .unwrap_or(0);
+    let image = engine
+        .store
+        .images()
+        .unwrap_or_default()
+        .into_iter()
         .find(|i| i.config_digest == image_id)
-        .map(|i| i.layers.iter().map(|l| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size)).sum::<u64>())
+        .map(|i| {
+            i.layers
+                .iter()
+                .map(|l| {
+                    du.as_ref()
+                        .and_then(|d| {
+                            d.layers
+                                .get(l.digest.trim_start_matches("sha256:"))
+                                .copied()
+                        })
+                        .unwrap_or(l.size)
+                })
+                .sum::<u64>()
+        })
         .unwrap_or(0);
     (rw, rw + image)
 }
@@ -517,7 +681,11 @@ fn system_df(engine: &Engine) -> Result<Value, Error> {
 fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     let images = engine.store.images()?;
     let used: Vec<String> = engine.each(|c| Some(c.spec.image_id.clone()));
-    let link = if wake { engine.vm().ok() } else { engine.awake_link() };
+    let link = if wake {
+        engine.vm().ok()
+    } else {
+        engine.awake_link()
+    };
     let measured = link.and_then(|vm| {
         let _awake = engine.hold_awake();
         vm.usage(std::time::Duration::from_secs(120))
@@ -528,7 +696,16 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     }
     // With the uncompressed copy the native builder keeps of a pulled
     // layer, as Docker counts an image's unpacked snapshots in its size.
-    let layer_size = |l: &kiri_image::Layer| du.as_ref().and_then(|d| d.layers.get(l.digest.trim_start_matches("sha256:")).copied()).unwrap_or(l.size) + engine.store.layer_tar_size(&l.digest);
+    let layer_size = |l: &kiri_image::Layer| {
+        du.as_ref()
+            .and_then(|d| {
+                d.layers
+                    .get(l.digest.trim_start_matches("sha256:"))
+                    .copied()
+            })
+            .unwrap_or(l.size)
+            + engine.store.layer_tar_size(&l.digest)
+    };
     // How many images use each layer, for each image's shared size.
     let mut users: HashMap<&str, usize> = HashMap::new();
     for i in &images {
@@ -542,9 +719,19 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
     // numbers, plus the rest of the layer store: layers only stopped
     // containers still use, and any leftovers the next VM start clears.
     let mut seen = HashSet::new();
-    let mut layers_size: u64 = images.iter().flat_map(|i| &i.layers).filter(|l| seen.insert(l.digest.trim_start_matches("sha256:"))).map(layer_size).sum();
+    let mut layers_size: u64 = images
+        .iter()
+        .flat_map(|i| &i.layers)
+        .filter(|l| seen.insert(l.digest.trim_start_matches("sha256:")))
+        .map(layer_size)
+        .sum();
     if let Some(d) = &du {
-        layers_size += d.layers.iter().filter(|(hex, _)| !seen.contains(hex.as_str())).map(|(_, b)| b).sum::<u64>();
+        layers_size += d
+            .layers
+            .iter()
+            .filter(|(hex, _)| !seen.contains(hex.as_str()))
+            .map(|(_, b)| b)
+            .sum::<u64>();
     }
     let image_size = |i: &kiri_image::Image| -> u64 { i.layers.iter().map(layer_size).sum() };
     let labels = engine.image_labels(&images);
@@ -553,7 +740,12 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
         .zip(labels)
         .map(|(i, labels)| {
             let size = image_size(i);
-            let shared: u64 = i.layers.iter().filter(|l| users.get(l.digest.as_str()).is_some_and(|n| *n > 1)).map(layer_size).sum();
+            let shared: u64 = i
+                .layers
+                .iter()
+                .filter(|l| users.get(l.digest.as_str()).is_some_and(|n| *n > 1))
+                .map(layer_size)
+                .sum();
             json!({
                 "Id": i.config_digest,
                 "ParentId": "",
@@ -569,8 +761,14 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
         })
         .collect();
     let containers = engine.each(|c| {
-        let rw = du.as_ref().and_then(|d| d.containers.get(&c.id).copied()).unwrap_or(0);
-        let image = images.iter().find(|i| i.config_digest == c.spec.image_id).map_or(0, image_size);
+        let rw = du
+            .as_ref()
+            .and_then(|d| d.containers.get(&c.id).copied())
+            .unwrap_or(0);
+        let image = images
+            .iter()
+            .find(|i| i.config_digest == c.spec.image_id)
+            .map_or(0, image_size);
         Some(json!({
             "Id": c.id,
             "Names": [format!("/{}", c.name)],
@@ -589,7 +787,10 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
         .volume_list()
         .iter()
         .map(|v| {
-            let size = du.as_ref().and_then(|d| d.volumes.get(&v.name)).map_or(-1, |b| *b as i64);
+            let size = du
+                .as_ref()
+                .and_then(|d| d.volumes.get(&v.name))
+                .map_or(-1, |b| *b as i64);
             json!({
                 "Name": v.name,
                 "Driver": "local",
@@ -601,7 +802,9 @@ fn system_df_with(engine: &Engine, wake: bool) -> Result<Value, Error> {
             })
         })
         .collect();
-    Ok(json!({"LayersSize": layers_size, "Images": image_rows, "Containers": containers, "Volumes": volumes, "BuildCache": super::builder::cache(engine)}))
+    Ok(
+        json!({"LayersSize": layers_size, "Images": image_rows, "Containers": containers, "Volumes": volumes, "BuildCache": super::builder::cache(engine)}),
+    )
 }
 
 /// How long `GET /kiri/volumes/sizes` reuses guest-measured volume sizes while
@@ -658,13 +861,15 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
         return Ok(json!({"sizes": {}}));
     }
     let snap = engine.volume_sizes_snapshot(ttl);
-    let any_missing_or_dirty = volumes
-        .iter()
-        .any(|v| v.options.is_empty() && (snap.dirty.contains(&v.name) || !snap.sizes.contains_key(&v.name)));
+    let any_missing_or_dirty = volumes.iter().any(|v| {
+        v.options.is_empty() && (snap.dirty.contains(&v.name) || !snap.sizes.contains_key(&v.name))
+    });
 
     if let Some(vm) = engine.awake_link() {
         if snap.fresh_ttl && !any_missing_or_dirty {
-            return Ok(json!({"sizes": volume_sizes_map(&volumes, &snap.sizes, &snap.dirty, false)}));
+            return Ok(
+                json!({"sizes": volume_sizes_map(&volumes, &snap.sizes, &snap.dirty, false)}),
+            );
         }
         let measured = {
             let _awake = engine.hold_awake();
@@ -676,7 +881,9 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
         let du = DiskUsage::parse(&measured);
         engine.cache_volume_sizes(Some(snap.generation), du.volumes.clone());
         let current = engine.volume_list();
-        return Ok(json!({"sizes": volume_sizes_map(&current, &du.volumes, &HashSet::new(), true)}));
+        return Ok(
+            json!({"sizes": volume_sizes_map(&current, &du.volumes, &HashSet::new(), true)}),
+        );
     }
 
     if !any_missing_or_dirty {
@@ -684,7 +891,10 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
     }
     let measured = if !engine.is_stopped() {
         let _awake = engine.hold_awake();
-        engine.vm().ok().and_then(|vm| vm.usage(Duration::from_secs(120)))
+        engine
+            .vm()
+            .ok()
+            .and_then(|vm| vm.usage(Duration::from_secs(120)))
     } else {
         None
     };
@@ -692,12 +902,14 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
         let du = DiskUsage::parse(&measured);
         engine.cache_volume_sizes(Some(snap.generation), du.volumes.clone());
         let current = engine.volume_list();
-        return Ok(json!({"sizes": volume_sizes_map(&current, &du.volumes, &HashSet::new(), true)}));
+        return Ok(
+            json!({"sizes": volume_sizes_map(&current, &du.volumes, &HashSet::new(), true)}),
+        );
     }
 
-    let has_any_clean_local = volumes
-        .iter()
-        .any(|v| v.options.is_empty() && !snap.dirty.contains(&v.name) && snap.sizes.contains_key(&v.name));
+    let has_any_clean_local = volumes.iter().any(|v| {
+        v.options.is_empty() && !snap.dirty.contains(&v.name) && snap.sizes.contains_key(&v.name)
+    });
     if has_any_clean_local {
         return Ok(json!({"sizes": volume_sizes_map(&volumes, &snap.sizes, &snap.dirty, false)}));
     }
@@ -707,8 +919,11 @@ fn volume_sizes_with_ttl(engine: &Engine, ttl: Duration) -> Result<Value, Error>
 /// `docker history`: the config's history, newest first, with each
 /// layer-making step's size.
 fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
-    let (i, _blob_pins) = engine.image_pinned(name)?.ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
-    let cfg: Value = serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
+    let (i, _blob_pins) = engine
+        .image_pinned(name)?
+        .ok_or_else(|| Error::NotFound(format!("No such image: {name}")))?;
+    let cfg: Value =
+        serde_json::from_slice(&engine.store.read_config(&i.config_digest)?).unwrap_or(Value::Null);
     let mut layers = i.layers.iter();
     let mut rows: Vec<Value> = cfg["history"]
         .as_array()
@@ -716,7 +931,11 @@ fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
         .flatten()
         .map(|h| {
             let empty = h["empty_layer"].as_bool().unwrap_or(false);
-            let size = if empty { 0 } else { layers.next().map_or(0, |l| l.size) };
+            let size = if empty {
+                0
+            } else {
+                layers.next().map_or(0, |l| l.size)
+            };
             json!({
                 "Id": "<missing>",
                 "Created": time::parse_unix(h["created"].as_str().unwrap_or_default()),
@@ -737,16 +956,25 @@ fn history(engine: &Engine, name: &str) -> Result<Value, Error> {
 
 fn search(req: &Request) -> Result<Value, Error> {
     let term = req.query("term").unwrap_or_default();
-    let limit = req.query("limit").and_then(|l| l.parse().ok()).unwrap_or(25);
-    let results = kiri_image::Client::new()
-        .search(term, limit)
-        .map_err(|e| Error::BadRequest(format!("search failed: {}", super::api::format_registry_transport_error(&e, "docker.io", false))))?;
+    let limit = req
+        .query("limit")
+        .and_then(|l| l.parse().ok())
+        .unwrap_or(25);
+    let results = kiri_image::Client::new().search(term, limit).map_err(|e| {
+        Error::BadRequest(format!(
+            "search failed: {}",
+            super::api::format_registry_transport_error(&e, "docker.io", false)
+        ))
+    })?;
     let f = filters(req, &["is-official", "is-automated", "stars"])?;
     let rows: Vec<Value> = results
         .into_iter()
         .filter(|r| {
-            f.bool("is-official").is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
-                && f.any("stars", |s| r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0))
+            f.bool("is-official")
+                .is_none_or(|o| r["is_official"].as_bool().unwrap_or(false) == o)
+                && f.any("stars", |s| {
+                    r["star_count"].as_u64().unwrap_or(0) >= s.parse().unwrap_or(0)
+                })
         })
         .map(|r| {
             json!({
@@ -764,7 +992,15 @@ fn search(req: &Request) -> Result<Value, Error> {
 fn connect(req: &Request, engine: &Engine, network: &str) -> Result<Value, Error> {
     let b = body(req)?;
     let container = b["Container"].as_str().unwrap_or_default();
-    let aliases = b["EndpointConfig"]["Aliases"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+    let aliases = b["EndpointConfig"]["Aliases"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let (ip, ip6, mac) = super::api::endpoint_address(&b["EndpointConfig"])?;
     engine.connect(network, container, aliases, ip, ip6, mac)?;
     Ok(Value::Null)
@@ -789,17 +1025,29 @@ fn event_matches(f: &super::filters::Filters, ev: &Value) -> bool {
     let attrs = &ev["Actor"]["Attributes"];
     let name = attrs["name"].as_str().unwrap_or_default();
     f.any("type", |v| v == typ)
-        && f.any("event", |v| action == v || action.split(':').next() == Some(v))
-        && f.any("container", |v| typ == "container" && (actor.starts_with(v) || name == v))
-        && f.any("image", |v| attrs["image"].as_str() == Some(v) || (typ == "image" && actor == v))
-        && f.any("network", |v| typ == "network" && (actor.starts_with(v) || name == v))
+        && f.any("event", |v| {
+            action == v || action.split(':').next() == Some(v)
+        })
+        && f.any("container", |v| {
+            typ == "container" && (actor.starts_with(v) || name == v)
+        })
+        && f.any("image", |v| {
+            attrs["image"].as_str() == Some(v) || (typ == "image" && actor == v)
+        })
+        && f.any("network", |v| {
+            typ == "network" && (actor.starts_with(v) || name == v)
+        })
         && f.any("volume", |v| typ == "volume" && actor == v)
         && f.labels(attrs)
 }
 
 /// The client hung up: a readable socket that reads nothing.
 pub(super) fn gone(w: &UnixStream) -> bool {
-    let mut pfd = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut pfd = libc::pollfd {
+        fd: w.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     // SAFETY: one valid pollfd, no wait.
     let n = unsafe { libc::poll(&mut pfd, 1, 0) };
     if n <= 0 {
@@ -807,7 +1055,14 @@ pub(super) fn gone(w: &UnixStream) -> bool {
     }
     let mut b = [0u8; 1];
     // SAFETY: peeking one byte into a local buffer.
-    let r = unsafe { libc::recv(w.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+    let r = unsafe {
+        libc::recv(
+            w.as_raw_fd(),
+            b.as_mut_ptr().cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
     r == 0 || pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
@@ -837,7 +1092,21 @@ fn replayed<'a>(
 
 /// `docker events`: kept events inside the bounds, then live ones until `until`.
 fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next> {
-    let f = match filters(req, &["type", "event", "container", "image", "network", "volume", "label", "label!", "daemon", "scope"]) {
+    let f = match filters(
+        req,
+        &[
+            "type",
+            "event",
+            "container",
+            "image",
+            "network",
+            "volume",
+            "label",
+            "label!",
+            "daemon",
+            "scope",
+        ],
+    ) {
         Ok(f) => f,
         Err(e) => {
             error(w, e)?;
@@ -846,10 +1115,17 @@ fn events(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Result<Next
     };
     let since = epoch(req.query("since"));
     let until = epoch(req.query("until"));
-    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0)
+    };
     let (recent, rx) = engine.subscribe();
     http::begin_stream(w, 200, "application/json")?;
-    let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> { http::chunk(w, format!("{ev}\n").as_bytes()) };
+    let send = |w: &mut UnixStream, ev: &Value| -> io::Result<()> {
+        http::chunk(w, format!("{ev}\n").as_bytes())
+    };
     for ev in replayed(&recent, &f, since, until) {
         send(w, ev)?;
     }
@@ -921,18 +1197,35 @@ mod disk_usage_tests {
     #[test]
     fn image_prune_removes_nothing_while_the_container_list_is_damaged() {
         use super::{Error, Request};
-        let root = std::env::temp_dir().join(format!("kiri-image-prune-damaged-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("kiri-image-prune-damaged-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("containers.json.corrupt-1-0"), b"[{\"id\":").unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
-        let image = kiri_image::Image { mirror: None,
-            name: "sha256:0123".into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "sha256:0123".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
         };
         engine.store.put_image(image).unwrap();
-        match super::image_prune(&Request::internal("POST", "/images/prune", &[], Vec::new()), &engine) {
-            Err(Error::Conflict(why)) => assert!(why.starts_with("Images were not pruned") && why.contains("containers.json.corrupt-1-0"), "{why}"),
+        match super::image_prune(
+            &Request::internal("POST", "/images/prune", &[], Vec::new()),
+            &engine,
+        ) {
+            Err(Error::Conflict(why)) => assert!(
+                why.starts_with("Images were not pruned")
+                    && why.contains("containers.json.corrupt-1-0"),
+                "{why}"
+            ),
             other => panic!("image prune: {other:?}"),
         }
         assert_eq!(engine.store.images().unwrap().len(), 1, "the image is kept");
@@ -946,13 +1239,25 @@ mod disk_usage_tests {
     fn container_prune_keeps_machines() {
         use super::Request;
         use serde_json::json;
-        let root = std::env::temp_dir().join(format!("kiri-container-prune-machines-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-container-prune-machines-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
-        let image = kiri_image::Image { mirror: None,
-            name: "local:1".into(), digest: "sha256:0123".into(), index_digest: None, config_digest: "sha256:0123".into(),
-            layers: Vec::new(), size: 0, platform: "linux/arm64".into(), created: String::new(), pulled_at: 0, config: Default::default(),
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "local:1".into(),
+            digest: "sha256:0123".into(),
+            index_digest: None,
+            config_digest: "sha256:0123".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
         };
         let spec = |labels| -> super::super::engine::Spec {
             serde_json::from_value(json!({
@@ -962,9 +1267,21 @@ mod disk_usage_tests {
             }))
             .unwrap()
         };
-        let machine = engine.create(Some("machine-dev".into()), spec(json!({crate::machine::LABEL: "dev"})), &image).unwrap();
-        let plain = engine.create(Some("plain".into()), spec(json!({})), &image).unwrap();
-        let out = super::container_prune(&Request::internal("POST", "/containers/prune", &[], Vec::new()), &engine).unwrap();
+        let machine = engine
+            .create(
+                Some("machine-dev".into()),
+                spec(json!({crate::machine::LABEL: "dev"})),
+                &image,
+            )
+            .unwrap();
+        let plain = engine
+            .create(Some("plain".into()), spec(json!({})), &image)
+            .unwrap();
+        let out = super::container_prune(
+            &Request::internal("POST", "/containers/prune", &[], Vec::new()),
+            &engine,
+        )
+        .unwrap();
         assert_eq!(out["ContainersDeleted"], json!([plain]));
         let left: Vec<String> = engine.each(|c| Some(c.id.clone()));
         assert_eq!(left, [machine]);
@@ -1007,20 +1324,49 @@ mod disk_usage_tests {
         let config = serde_json::json!({"os": "linux", "architecture": kiri_image::Platform::host_linux().architecture, "config": {}, "rootfs": {"type": "layers", "diff_ids": [diff_id]}});
         let (cfg, _) = put(&serde_json::to_vec(&config).unwrap());
         let (layer, size) = put(&gz);
-        let mut image = kiri_image::archive::from_config("pulled:1".into(), &cfg, &config, vec![kiri_image::Layer { digest: layer.clone(), size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }]);
+        let mut image = kiri_image::archive::from_config(
+            "pulled:1".into(),
+            &cfg,
+            &config,
+            vec![kiri_image::Layer {
+                digest: layer.clone(),
+                size,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            }],
+        );
         image.digest = cfg.clone();
         engine.store.put_image(image).unwrap();
         let df = |e: &super::Engine| super::system_df(e).unwrap();
         let before = df(&engine);
         assert_eq!(before["LayersSize"], size);
-        let (path, pin) = engine.store.layer_tar(&layer, &diff_id, &mut |w| w.write_all(&tar)).unwrap();
+        let (path, pin) = engine
+            .store
+            .layer_tar(&layer, &diff_id, &mut |w| w.write_all(&tar))
+            .unwrap();
         drop(pin);
         let kept = std::fs::metadata(&path).unwrap().len();
         assert_eq!(engine.store.layer_tar_size(&layer), kept);
         let after = df(&engine);
-        assert_eq!(after["LayersSize"], size + kept, "system df counts the kept tar");
-        assert_eq!(after["Images"][0]["Size"], size + kept, "as part of its image");
-        let r = super::image_prune(&super::Request::internal("POST", "/images/prune", &[("filters", r#"{"dangling":["false"]}"#)], Vec::new()), &engine).unwrap();
+        assert_eq!(
+            after["LayersSize"],
+            size + kept,
+            "system df counts the kept tar"
+        );
+        assert_eq!(
+            after["Images"][0]["Size"],
+            size + kept,
+            "as part of its image"
+        );
+        let r = super::image_prune(
+            &super::Request::internal(
+                "POST",
+                "/images/prune",
+                &[("filters", r#"{"dangling":["false"]}"#)],
+                Vec::new(),
+            ),
+            &engine,
+        )
+        .unwrap();
         assert!(!path.exists(), "prune left the kept tar");
         assert_eq!(engine.store.layer_tar_size(&layer), 0);
         assert_eq!(r["SpaceReclaimed"], size + kept, "{r}");
@@ -1035,21 +1381,47 @@ mod disk_usage_tests {
     fn image_prune_follows_labels_and_until() {
         use super::{Error, Request};
         use serde_json::{Value, json};
-        let root = std::env::temp_dir().join(format!("kiri-image-prune-labels-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("kiri-image-prune-labels-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
         let mut ids = Vec::new();
-        for (tag, created, labels) in [(None, "2026-11-16T00:00:00Z", json!({"keep": "1"})), (None, "2020-01-01T00:00:00Z", Value::Null), (Some("tagged:1"), "2020-01-01T00:00:00Z", Value::Null)] {
+        for (tag, created, labels) in [
+            (None, "2026-11-16T00:00:00Z", json!({"keep": "1"})),
+            (None, "2020-01-01T00:00:00Z", Value::Null),
+            (Some("tagged:1"), "2020-01-01T00:00:00Z", Value::Null),
+        ] {
             let cfg = json!({"created": created, "architecture": "arm64", "os": "linux", "config": {"Labels": labels}});
             let mut w = engine.store.ingest().unwrap();
             std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (digest, _) = w.finish().unwrap();
-            engine.store.put_image(kiri_image::archive::from_config(tag.map_or(digest.clone(), str::to_owned), &digest, &cfg, Vec::new())).unwrap();
+            engine
+                .store
+                .put_image(kiri_image::archive::from_config(
+                    tag.map_or(digest.clone(), str::to_owned),
+                    &digest,
+                    &cfg,
+                    Vec::new(),
+                ))
+                .unwrap();
             ids.push(digest);
         }
-        let prune = |f: &str| super::image_prune(&Request::internal("POST", "/images/prune", &[("filters", f)], Vec::new()), &engine);
-        let names = || -> Vec<String> { engine.store.images().unwrap().into_iter().map(|i| i.name).collect() };
+        let prune = |f: &str| {
+            super::image_prune(
+                &Request::internal("POST", "/images/prune", &[("filters", f)], Vec::new()),
+                &engine,
+            )
+        };
+        let names = || -> Vec<String> {
+            engine
+                .store
+                .images()
+                .unwrap()
+                .into_iter()
+                .map(|i| i.name)
+                .collect()
+        };
         let left = |want: &[&str]| {
             let mut got = names();
             got.sort();
@@ -1062,8 +1434,14 @@ mod disk_usage_tests {
         left(&[keep, old, "tagged:1"]);
         prune(r#"{"dangling":["false"],"label":["nope=1"]}"#).unwrap();
         left(&[keep, old, "tagged:1"]);
-        assert!(matches!(prune(r#"{"until":["someday"]}"#), Err(Error::BadRequest(_))));
-        assert!(matches!(prune(r#"{"until":["1h","2h"]}"#), Err(Error::BadRequest(_))));
+        assert!(matches!(
+            prune(r#"{"until":["someday"]}"#),
+            Err(Error::BadRequest(_))
+        ));
+        assert!(matches!(
+            prune(r#"{"until":["1h","2h"]}"#),
+            Err(Error::BadRequest(_))
+        ));
         prune(r#"{"until":["2021-01-01T00:00:00Z"]}"#).unwrap();
         left(&[keep, "tagged:1"]);
         prune(r#"{"label!":["keep=1"]}"#).unwrap();
@@ -1083,15 +1461,34 @@ mod disk_usage_tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let engine = super::super::engine::boot_without_vm(&root);
-        for (name, labels) in [("demo:labeled", json!({"maintainer": "someone"})), ("demo:plain", Value::Null)] {
+        for (name, labels) in [
+            ("demo:labeled", json!({"maintainer": "someone"})),
+            ("demo:plain", Value::Null),
+        ] {
             let cfg = json!({"created": "2026-11-16T00:00:00Z", "architecture": "arm64", "os": "linux", "config": {"Labels": labels}});
             let mut w = engine.store.ingest().unwrap();
             std::io::Write::write_all(&mut w, &serde_json::to_vec(&cfg).unwrap()).unwrap();
             let (digest, _) = w.finish().unwrap();
-            engine.store.put_image(kiri_image::archive::from_config(name.into(), &digest, &cfg, Vec::new())).unwrap();
+            engine
+                .store
+                .put_image(kiri_image::archive::from_config(
+                    name.into(),
+                    &digest,
+                    &cfg,
+                    Vec::new(),
+                ))
+                .unwrap();
         }
         let df = super::system_df(&engine).unwrap();
-        let row = |name: &str| df["Images"].as_array().unwrap().iter().find(|r| r["RepoTags"][0] == name).unwrap()["Labels"].clone();
+        let row = |name: &str| {
+            df["Images"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["RepoTags"][0] == name)
+                .unwrap()["Labels"]
+                .clone()
+        };
         assert_eq!(row("demo:labeled"), json!({"maintainer": "someone"}));
         assert_eq!(row("demo:plain"), json!({}));
         drop(engine);
@@ -1100,12 +1497,25 @@ mod disk_usage_tests {
 
     #[test]
     fn reads_each_kind_and_skips_bad_lines() {
-        let lines: Vec<String> = ["l ab12 4096", "c c1 8192", "v data 12288", "v bad", "x odd 1", "l cd34 notanumber", "c c2 1 extra"].map(str::to_owned).to_vec();
+        let lines: Vec<String> = [
+            "l ab12 4096",
+            "c c1 8192",
+            "v data 12288",
+            "v bad",
+            "x odd 1",
+            "l cd34 notanumber",
+            "c c2 1 extra",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let du = DiskUsage::parse(&lines);
         assert_eq!(du.layers.get("ab12"), Some(&4096));
         assert_eq!(du.containers.get("c1"), Some(&8192));
         assert_eq!(du.volumes.get("data"), Some(&12288));
-        assert_eq!((du.layers.len(), du.containers.len(), du.volumes.len()), (1, 1, 1));
+        assert_eq!(
+            (du.layers.len(), du.containers.len(), du.volumes.len()),
+            (1, 1, 1)
+        );
     }
 
     #[test]
@@ -1124,26 +1534,46 @@ mod disk_usage_tests {
         let mut nfs_opts = BTreeMap::new();
         nfs_opts.insert("type".into(), "nfs".into());
         nfs_opts.insert("device".into(), ":/export".into());
-        engine.volume_ensure_with("nfs_vol", json!({}), nfs_opts).unwrap();
+        engine
+            .volume_ensure_with("nfs_vol", json!({}), nfs_opts)
+            .unwrap();
 
         let initial = super::volume_sizes(&engine).unwrap();
-        assert_eq!(initial, json!({"sizes": {"pg_data": 0, "empty_vol": 0, "nfs_vol": -1}}));
+        assert_eq!(
+            initial,
+            json!({"sizes": {"pg_data": 0, "empty_vol": 0, "nfs_vol": -1}})
+        );
         assert!(!engine.is_awake());
 
         let mut measured = HashMap::new();
         measured.insert("pg_data".into(), 807_700_000u64);
-        let gen_before = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
+        let gen_before = engine
+            .volume_sizes_snapshot(Duration::from_secs(30))
+            .generation;
         engine.cache_volume_sizes(Some(gen_before), measured.clone());
-        assert!(root.join("volume-sizes.json").is_file(), "volume-sizes.json persisted");
+        assert!(
+            root.join("volume-sizes.json").is_file(),
+            "volume-sizes.json persisted"
+        );
 
-        engine.set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
+        engine
+            .set_volume_sizes_cache_at(Instant::now() - Duration::from_secs(31), measured.clone());
         let after_ttl = super::volume_sizes_with_ttl(&engine, Duration::from_secs(30)).unwrap();
-        assert_eq!(after_ttl, json!({"sizes": {"pg_data": 807_700_000, "empty_vol": 0, "nfs_vol": -1}}));
+        assert_eq!(
+            after_ttl,
+            json!({"sizes": {"pg_data": 807_700_000, "empty_vol": 0, "nfs_vol": -1}})
+        );
 
         engine.cache_volume_sizes(None, measured.clone());
-        let old_gen = engine.volume_sizes_snapshot(Duration::from_secs(30)).generation;
+        let old_gen = engine
+            .volume_sizes_snapshot(Duration::from_secs(30))
+            .generation;
         engine.volume_ensure("new_vol", json!({}), false).unwrap();
-        assert!(!engine.volume_sizes_snapshot(Duration::from_secs(30)).fresh_ttl);
+        assert!(
+            !engine
+                .volume_sizes_snapshot(Duration::from_secs(30))
+                .fresh_ttl
+        );
         let mut stale = HashMap::new();
         stale.insert("pg_data".into(), 1u64);
         engine.cache_volume_sizes(Some(old_gen), stale);
@@ -1155,22 +1585,34 @@ mod disk_usage_tests {
 
         engine.volume_remove("new_vol", false).unwrap();
         let saved_raw: HashMap<String, u64> =
-            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(root.join("volume-sizes.json")).unwrap())
+                .unwrap();
         assert!(!saved_raw.contains_key("new_vol"));
         assert_eq!(saved_raw.get("pg_data"), Some(&807_700_000));
 
         engine.mark_volumes_dirty([&"pg_data".to_owned()]);
-        assert_eq!(super::volume_sizes(&engine).unwrap(), json!({"sizes": {"empty_vol": 0, "nfs_vol": -1}}));
+        assert_eq!(
+            super::volume_sizes(&engine).unwrap(),
+            json!({"sizes": {"empty_vol": 0, "nfs_vol": -1}})
+        );
 
         engine.cache_volume_sizes(None, measured);
         drop(engine);
 
-        let asleep_engine = super::super::engine::Engine::boot(kiri_image::store::Store::open(&root).unwrap()).unwrap();
+        let asleep_engine =
+            super::super::engine::Engine::boot(kiri_image::store::Store::open(&root).unwrap())
+                .unwrap();
         assert!(!asleep_engine.is_stopped(), "engine is asleep, not stopped");
         assert!(!asleep_engine.is_awake(), "VM starts asleep");
         let asleep_sizes = super::volume_sizes(&asleep_engine).unwrap();
-        assert_eq!(asleep_sizes, json!({"sizes": {"pg_data": 807_700_000, "empty_vol": 0, "nfs_vol": -1}}));
-        assert!(!asleep_engine.is_awake(), "persisted volume sizes returned without waking asleep VM");
+        assert_eq!(
+            asleep_sizes,
+            json!({"sizes": {"pg_data": 807_700_000, "empty_vol": 0, "nfs_vol": -1}})
+        );
+        assert!(
+            !asleep_engine.is_awake(),
+            "persisted volume sizes returned without waking asleep VM"
+        );
 
         drop(asleep_engine);
         let _ = std::fs::remove_dir_all(root);

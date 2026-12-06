@@ -52,10 +52,11 @@ pub(super) fn step_env_with_proxy(step_env: &[String], proxy_env: Vec<String>) -
     let mut env = step_env.to_vec();
     for p in proxy_env {
         let key = p.split('=').next().unwrap_or_default();
-        if !step_env
-            .iter()
-            .any(|e| e.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case(key)))
-        {
+        if !step_env.iter().any(|e| {
+            e.split('=')
+                .next()
+                .is_some_and(|k| k.eq_ignore_ascii_case(key))
+        }) {
             env.push(p);
         }
     }
@@ -81,10 +82,12 @@ pub(super) const CACHE_ROOT: &str = "/var/lib/kiri/build-cache";
 
 /// Cache folders in use now, by folder: `private` sharing gives a step
 /// that finds one in use a folder of its own.
-static CACHES_IN_USE: std::sync::LazyLock<Mutex<HashMap<String, usize>>> = std::sync::LazyLock::new(Mutex::default);
+static CACHES_IN_USE: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 /// One lock per `locked` cache id, shared by every build.
-static CACHE_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = std::sync::LazyLock::new(Mutex::default);
+static CACHE_LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+    std::sync::LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LayerId(pub String);
@@ -156,7 +159,10 @@ pub enum Stream {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removals {
     Overlay,
-    Listed { removed: Vec<String>, opaque: Vec<String> },
+    Listed {
+        removed: Vec<String>,
+        opaque: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,10 +174,20 @@ pub struct WritableFolder {
 #[derive(Debug)]
 pub enum MountKind {
     Tmpfs,
-    TmpfsSized { bytes: u64 },
-    HostBind { path: PathBuf, handle: Option<OwnedFd> },
-    Bind { layers: Vec<LayerId>, path: String },
-    Cache { id: String },
+    TmpfsSized {
+        bytes: u64,
+    },
+    HostBind {
+        path: PathBuf,
+        handle: Option<OwnedFd>,
+    },
+    Bind {
+        layers: Vec<LayerId>,
+        path: String,
+    },
+    Cache {
+        id: String,
+    },
     CacheFolder {
         id: String,
         sharing: Sharing,
@@ -181,8 +197,18 @@ pub enum MountKind {
         seed: Option<(Vec<LayerId>, String)>,
         prune_first: bool,
     },
-    Secret { data: Vec<u8>, uid: u32, gid: u32, mode: u32 },
-    SshAgent { id: String, uid: u32, gid: u32, mode: u32 },
+    Secret {
+        data: Vec<u8>,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
+    SshAgent {
+        id: String,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -269,14 +295,21 @@ impl PipelinedStep {
                 }
                 Err(_) => {
                     let msg = "background stepdiff worker panicked".to_owned();
-                    *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = Some(Err(msg.clone()));
+                    *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(Err(msg.clone()));
                     return Err(Error::Io(io::Error::other(msg)));
                 }
             };
-            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) = out.as_ref().ok().cloned().map(Ok);
+            *self.resolved.lock().unwrap_or_else(|p| p.into_inner()) =
+                out.as_ref().ok().cloned().map(Ok);
             return out;
         }
-        match self.resolved.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        match self
+            .resolved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             Some(Ok(v)) => Ok(v),
             Some(Err(m)) => Err(Error::Io(io::Error::other(m))),
             None => Err(Error::Io(io::Error::other("pipelined step missing result"))),
@@ -293,10 +326,13 @@ impl MountedView {
     fn cleanup(self) {
         #[cfg(target_os = "linux")]
         if let Some(mp) = &self.mountpoint
-            && let Ok(c) = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(mp.as_os_str()))
+            && let Ok(c) =
+                std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(mp.as_os_str()))
         {
             // SAFETY: `c` is NUL-terminated.
-            while unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) } == 0 {}
+            while unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH | libc::UMOUNT_NOFOLLOW) }
+                == 0
+            {}
         }
         #[cfg(not(target_os = "linux"))]
         let _ = &self.mountpoint;
@@ -346,10 +382,15 @@ impl Drop for Ports {
         for p in pipes {
             let _ = p.wait();
         }
-        let eph: Vec<String> = std::mem::take(&mut *self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .map(|d| format!("-{d}"))
-            .collect();
+        let eph: Vec<String> = std::mem::take(
+            &mut *self
+                .ephemeral_layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_iter()
+        .map(|d| format!("-{d}"))
+        .collect();
         if !eph.is_empty() {
             let _ = self.engine.sync_build_layers(&eph);
         }
@@ -445,7 +486,12 @@ fn bad_digest(d: &str) -> Error {
     Error::Refused(format!("not a layer of this store: {d}"))
 }
 
-fn copy_blob_out(blob_path: &Path, digest: &str, k: &Known, out: &mut dyn Write) -> Result<u64, Error> {
+fn copy_blob_out(
+    blob_path: &Path,
+    digest: &str,
+    k: &Known,
+    out: &mut dyn Write,
+) -> Result<u64, Error> {
     let file = io::BufReader::with_capacity(256 * 1024, File::open(blob_path)?);
     let mut reader: Box<dyn Read> = if k.media_type.ends_with("gzip") {
         Box::new(flate2::read::MultiGzDecoder::new(file))
@@ -454,11 +500,18 @@ fn copy_blob_out(blob_path: &Path, digest: &str, k: &Known, out: &mut dyn Write)
     } else {
         Box::new(file)
     };
-    let mut hashing = Hashing { out, hash: Sha256::new(), n: 0 };
+    let mut hashing = Hashing {
+        out,
+        hash: Sha256::new(),
+        n: 0,
+    };
     io::copy(&mut reader, &mut hashing)?;
     let got = Digest::from_hash(&hashing.hash.finalize());
     if got != k.diff_id {
-        return Err(Error::Mismatch(format!("layer {digest} unpacks to {got}, not {}", k.diff_id)));
+        return Err(Error::Mismatch(format!(
+            "layer {digest} unpacks to {got}, not {}",
+            k.diff_id
+        )));
     }
     Ok(hashing.n)
 }
@@ -484,7 +537,11 @@ impl Write for Hashing<'_> {
 /// Extra platforms supported by the guest runtime (Rosetta `linux/amd64` on Apple silicon).
 pub fn extra_platforms() -> Vec<Platform> {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) && kiri_vmm::rosetta_installed() {
-        return vec![Platform { os: "linux".into(), architecture: "amd64".into(), variant: String::new() }];
+        return vec![Platform {
+            os: "linux".into(),
+            architecture: "amd64".into(),
+            variant: String::new(),
+        }];
     }
     Vec::new()
 }
@@ -531,14 +588,29 @@ impl Ports {
     }
 
     fn cleanup_ephemeral_dir(&self) {
-        if let Some(dir) = self.ephemeral_dir.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(dir) = self
+            .ephemeral_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
 
-    fn open_step_layer(&self, id: &str, layers: &[String], mount_targets: &str) -> Result<StepLayerStream, Error> {
+    fn open_step_layer(
+        &self,
+        id: &str,
+        layers: &[String],
+        mount_targets: &str,
+    ) -> Result<StepLayerStream, Error> {
         #[cfg(test)]
-        if let Some(hook) = self.test_step_layer.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(hook) = self
+            .test_step_layer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return hook(id, layers, mount_targets).map(StepLayerStream::Test);
         }
         self.engine
@@ -565,7 +637,10 @@ impl Ports {
         let pid = std::process::id();
         for _ in 0..16 {
             let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("eph-{pid}-{token}-{}", super::engine::random_hex(6)));
+            let dir = base.join(format!(
+                "eph-{pid}-{token}-{}",
+                super::engine::random_hex(6)
+            ));
             match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
                 Ok(()) => {
                     *guard = Some(dir.clone());
@@ -611,9 +686,23 @@ impl Ports {
             let s = self.open_step_layer(&format!("layer:{}", eph.hex), &eph.lower, "")?;
             let mut sf = s.try_clone_file()?;
             guest_answer(&mut sf)?;
-            let bytes = io::copy(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut writer)?;
+            let bytes = io::copy(
+                &mut Chunks {
+                    inner: &mut sf,
+                    left: 0,
+                    done: false,
+                },
+                &mut writer,
+            )?;
             let mut ignored_times = Vec::new();
-            io::Read::read_to_end(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut ignored_times)?;
+            io::Read::read_to_end(
+                &mut Chunks {
+                    inner: &mut sf,
+                    left: 0,
+                    done: false,
+                },
+                &mut ignored_times,
+            )?;
             guest_answer(&mut sf)?;
             let mut out_file = writer.into_inner().map_err(|e| Error::Io(e.into_error()))?;
             out_file.flush()?;
@@ -634,12 +723,27 @@ impl Ports {
     }
 
     fn resolve_pipelined(&self, id: &str) -> Result<Option<String>, Error> {
-        let p = self.pipelined.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
+        let p = self
+            .pipelined
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned();
         let Some(p) = p else { return Ok(None) };
         let (actual, size) = p.wait()?;
         let d = Digest::parse(&actual).map_err(|_| bad_digest(&actual))?;
-        self.lock().insert(actual.clone(), Known { diff_id: d, media_type: TAR.into(), size });
-        self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()).push(actual.clone());
+        self.lock().insert(
+            actual.clone(),
+            Known {
+                diff_id: d,
+                media_type: TAR.into(),
+                size,
+            },
+        );
+        self.created_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(actual.clone());
         Ok(Some(actual))
     }
 
@@ -651,18 +755,35 @@ impl Ports {
         let images = self.engine.store.images()?;
         let mut found = Vec::new();
         for image in &images {
-            if image.layers.iter().all(|l| self.lock().contains_key(&l.digest)) {
+            if image
+                .layers
+                .iter()
+                .all(|l| self.lock().contains_key(&l.digest))
+            {
                 continue;
             }
-            let Ok(bytes) = self.engine.store.read_config(&image.config_digest) else { continue };
-            let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else { continue };
-            let diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
+            let Ok(bytes) = self.engine.store.read_config(&image.config_digest) else {
+                continue;
+            };
+            let Ok(cfg) = serde_json::from_slice::<Value>(&bytes) else {
+                continue;
+            };
+            let diff_ids = kiri_image::diffid::config_diff_ids(&cfg)
+                .cloned()
+                .unwrap_or_default();
             if diff_ids.len() != image.layers.len() {
                 continue;
             }
             for (l, d) in image.layers.iter().zip(diff_ids) {
                 if let Some(d) = d.as_str().and_then(|d| Digest::parse(d).ok()) {
-                    found.push((l.digest.clone(), Known { diff_id: d, media_type: l.media_type.clone(), size: l.size }));
+                    found.push((
+                        l.digest.clone(),
+                        Known {
+                            diff_id: d,
+                            media_type: l.media_type.clone(),
+                            size: l.size,
+                        },
+                    ));
                 }
             }
         }
@@ -685,7 +806,11 @@ impl Ports {
         let path = self.engine.store.blob_path(d.as_str())?;
         match std::fs::metadata(&path) {
             Ok(m) => {
-                let k = Known { diff_id: d, media_type: TAR.into(), size: m.len() };
+                let k = Known {
+                    diff_id: d,
+                    media_type: TAR.into(),
+                    size: m.len(),
+                };
                 self.lock().insert(layer.0.clone(), k.clone());
                 Ok(k)
             }
@@ -709,13 +834,23 @@ impl Ports {
             return Ok(Some(l));
         }
         let own = LayerId(diff_id.as_str().to_owned());
-        Ok(self.info(&own).ok().filter(|k| self.engine.store.has_blob(&own.0, k.size)).map(|_| own))
+        Ok(self
+            .info(&own)
+            .ok()
+            .filter(|k| self.engine.store.has_blob(&own.0, k.size))
+            .map(|_| own))
     }
 
     fn finish_nosync(&self, ingest: kiri_image::store::Ingest) -> Result<(String, u64), Error> {
         let (digest, size, pin) = ingest.finish_pinned_nosync()?;
-        self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
-        self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
+        self.pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(pin);
+        self.created_blobs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(digest.clone());
         Ok((digest, size))
     }
 
@@ -725,7 +860,8 @@ impl Ports {
     }
 
     fn sync_created_blobs(&self) -> io::Result<()> {
-        let mut blobs = std::mem::take(&mut *self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut blobs =
+            std::mem::take(&mut *self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()));
         blobs.sort_unstable();
         blobs.dedup();
         for digest in &blobs {
@@ -749,10 +885,20 @@ impl Ports {
         copy_blob_out(&blob_path, digest, k, out)
     }
 
-    fn cache_folder(&self, id: &str, sharing: Sharing, locks: &mut Vec<Arc<Mutex<()>>>) -> CacheUse {
+    fn cache_folder(
+        &self,
+        id: &str,
+        sharing: Sharing,
+        locks: &mut Vec<Arc<Mutex<()>>>,
+    ) -> CacheUse {
         let key = hexs(&Sha256::digest(id.as_bytes()));
         if sharing == Sharing::Locked {
-            let lock = CACHE_LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(key.clone()).or_default().clone();
+            let lock = CACHE_LOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key.clone())
+                .or_default()
+                .clone();
             if !locks.iter().any(|l| Arc::ptr_eq(l, &lock)) {
                 locks.push(lock);
             }
@@ -760,7 +906,13 @@ impl Ports {
         let mut in_use = CACHES_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
         let folder = match sharing {
             Sharing::Private => (0..)
-                .map(|n| if n == 0 { format!("{CACHE_ROOT}/{key}") } else { format!("{CACHE_ROOT}/{key}.{n}") })
+                .map(|n| {
+                    if n == 0 {
+                        format!("{CACHE_ROOT}/{key}")
+                    } else {
+                        format!("{CACHE_ROOT}/{key}.{n}")
+                    }
+                })
                 .find(|f| !in_use.contains_key(f))
                 .expect("an unused folder"),
             Sharing::Shared | Sharing::Locked => format!("{CACHE_ROOT}/{key}"),
@@ -772,7 +924,11 @@ impl Ports {
 
     // ---- 1. Running a step ----
 
-    pub fn run(&self, step: StepRequest, output: &mut dyn FnMut(Stream, &[u8])) -> Result<StepOutcome, Error> {
+    pub fn run(
+        &self,
+        step: StepRequest,
+        output: &mut dyn FnMut(Stream, &[u8]),
+    ) -> Result<StepOutcome, Error> {
         let mut mount_lines = Vec::with_capacity(step.mounts.len());
         let mut mount_layers = Vec::new();
         let mut targets = String::new();
@@ -782,15 +938,26 @@ impl Ports {
         #[cfg(target_os = "linux")]
         let mut staged: Vec<super::bindstage::Staged> = Vec::new();
         for m in &step.mounts {
-            if !m.target.starts_with('/') || m.target.contains(['\t', '\n']) || m.target.split('/').any(|c| c == "..") {
+            if !m.target.starts_with('/')
+                || m.target.contains(['\t', '\n'])
+                || m.target.split('/').any(|c| c == "..")
+            {
                 return Err(Error::Refused(format!("bad mount target {:?}", m.target)));
             }
             let ro = if m.read_only { ",ro" } else { "" };
             targets.push_str(&m.target);
             targets.push('\n');
             match &m.kind {
-                MountKind::Tmpfs => mount_lines.push(format!("\t{}\ttmpfs,nosuid{}", m.target, if m.read_only { ",ro" } else { "" })),
-                MountKind::TmpfsSized { bytes } => mount_lines.push(format!("\t{}\ttmpfs,nosuid,size={bytes}{}", m.target, if m.read_only { ",ro" } else { "" })),
+                MountKind::Tmpfs => mount_lines.push(format!(
+                    "\t{}\ttmpfs,nosuid{}",
+                    m.target,
+                    if m.read_only { ",ro" } else { "" }
+                )),
+                MountKind::TmpfsSized { bytes } => mount_lines.push(format!(
+                    "\t{}\ttmpfs,nosuid,size={bytes}{}",
+                    m.target,
+                    if m.read_only { ",ro" } else { "" }
+                )),
                 MountKind::HostBind { path, handle } => {
                     #[cfg(target_os = "linux")]
                     let path = &match handle {
@@ -799,7 +966,11 @@ impl Ports {
                                 Some(s) => s.join("build/binds"),
                                 None => super::state_dir().map_err(Error::Io)?.join("build/binds"),
                             };
-                            let s = super::bindstage::Staged::new(std::os::fd::AsFd::as_fd(h), &binds_dir).map_err(Error::Io)?;
+                            let s = super::bindstage::Staged::new(
+                                std::os::fd::AsFd::as_fd(h),
+                                &binds_dir,
+                            )
+                            .map_err(Error::Io)?;
                             let p = s.path().to_path_buf();
                             staged.push(s);
                             p
@@ -808,12 +979,23 @@ impl Ports {
                     };
                     #[cfg(not(target_os = "linux"))]
                     let _ = handle;
-                    let p = path.to_str().filter(|p| p.starts_with('/') && !p.contains(['\t', '\n'])).ok_or_else(|| Error::Refused(format!("bad bind source {}", path.display())))?;
+                    let p = path
+                        .to_str()
+                        .filter(|p| p.starts_with('/') && !p.contains(['\t', '\n']))
+                        .ok_or_else(|| {
+                            Error::Refused(format!("bad bind source {}", path.display()))
+                        })?;
                     let guest = super::api::guest_bind_source(p).map_err(engine_error)?;
                     if cfg!(target_os = "macos") && guest == p {
-                        return Err(Error::Unsupported(format!("a bind of {p}, which the VM cannot see (not under the shared folders)")));
+                        return Err(Error::Unsupported(format!(
+                            "a bind of {p}, which the VM cannot see (not under the shared folders)"
+                        )));
                     }
-                    mount_lines.push(format!("{guest}\t{}\t{}", m.target, if m.read_only { "ro" } else { "lower,rw" }));
+                    mount_lines.push(format!(
+                        "{guest}\t{}\t{}",
+                        m.target,
+                        if m.read_only { "ro" } else { "lower,rw" }
+                    ));
                 }
                 MountKind::Bind { layers, path } => {
                     if path.contains(['\t', '\n']) {
@@ -821,9 +1003,15 @@ impl Ports {
                     }
                     if layers.is_empty() {
                         if !path.trim_matches('/').is_empty() {
-                            return Err(Error::NotFound(format!("{path} in a stage with no files")));
+                            return Err(Error::NotFound(format!(
+                                "{path} in a stage with no files"
+                            )));
                         }
-                        mount_lines.push(format!("\t{}\ttmpfs,nosuid{}", m.target, if m.read_only { ",ro" } else { "" }));
+                        mount_lines.push(format!(
+                            "\t{}\ttmpfs,nosuid{}",
+                            m.target,
+                            if m.read_only { ",ro" } else { "" }
+                        ));
                         continue;
                     }
                     let mut hexes = Vec::with_capacity(layers.len());
@@ -841,14 +1029,27 @@ impl Ports {
                         }
                         hexes.push(l.0.trim_start_matches("sha256:").to_owned());
                     }
-                    mount_lines.push(format!("{path}\t{}\tlayers={},{}", m.target, hexes.join(":"), if m.read_only { "ro" } else { "rw" }));
+                    mount_lines.push(format!(
+                        "{path}\t{}\tlayers={},{}",
+                        m.target,
+                        hexes.join(":"),
+                        if m.read_only { "ro" } else { "rw" }
+                    ));
                 }
                 MountKind::Cache { id } => {
                     let u = self.cache_folder(id, Sharing::Shared, &mut locks);
                     mount_lines.push(format!("{}\t{}\tmkdir=0:0:755{ro}", u.folder, m.target));
                     uses.push(u);
                 }
-                MountKind::CacheFolder { id, sharing, uid, gid, mode, seed, prune_first } => {
+                MountKind::CacheFolder {
+                    id,
+                    sharing,
+                    uid,
+                    gid,
+                    mode,
+                    seed,
+                    prune_first,
+                } => {
                     let mut seeded = String::new();
                     if let Some((from, path)) = seed.as_ref().filter(|(l, _)| !l.is_empty()) {
                         let mut hexes = Vec::with_capacity(from.len());
@@ -861,34 +1062,70 @@ impl Ports {
                             .collect();
                         for l in from.iter().rev() {
                             if !eph_set.contains(&l.0) {
-                                mount_layers.push((l.0.clone(), self.info(l)?.diff_id.as_str().to_owned()));
+                                mount_layers
+                                    .push((l.0.clone(), self.info(l)?.diff_id.as_str().to_owned()));
                             }
                             hexes.push(l.0.trim_start_matches("sha256:").to_owned());
                         }
-                        seeded = format!(",seed={},seedpath={}", hexes.join(":"), hexs(path.as_bytes()));
+                        seeded = format!(
+                            ",seed={},seedpath={}",
+                            hexes.join(":"),
+                            hexs(path.as_bytes())
+                        );
                     }
                     let u = self.cache_folder(id, *sharing, &mut locks);
                     let prune = if *prune_first { ",prune" } else { "" };
-                    mount_lines.push(format!("{}\t{}\tmkdir={uid}:{gid}:{:o}{seeded}{prune}{ro}", u.folder, m.target, mode & 0o7777));
+                    mount_lines.push(format!(
+                        "{}\t{}\tmkdir={uid}:{gid}:{:o}{seeded}{prune}{ro}",
+                        u.folder,
+                        m.target,
+                        mode & 0o7777
+                    ));
                     uses.push(u);
                 }
                 MountKind::SshAgent { id, uid, gid, mode } => {
-                    let session = self.ssh_session.as_deref().ok_or_else(|| Error::NotFound(format!("no SSH key {id:?} forwarded from the client")))?;
-                    let agent = super::buildssh::step_agent(session, id).map_err(Error::NotFound)?;
-                    mount_lines.push(format!("\t{}\tssh={},uid={uid},gid={gid},mode={:o}", m.target, agent.token, mode & 0o7777));
+                    let session = self.ssh_session.as_deref().ok_or_else(|| {
+                        Error::NotFound(format!("no SSH key {id:?} forwarded from the client"))
+                    })?;
+                    let agent =
+                        super::buildssh::step_agent(session, id).map_err(Error::NotFound)?;
+                    mount_lines.push(format!(
+                        "\t{}\tssh={},uid={uid},gid={gid},mode={:o}",
+                        m.target,
+                        agent.token,
+                        mode & 0o7777
+                    ));
                     ssh_agents.push(agent);
                 }
-                MountKind::Secret { data, uid, gid, mode } => {
+                MountKind::Secret {
+                    data,
+                    uid,
+                    gid,
+                    mode,
+                } => {
                     if data.len() > MAX_SECRET {
-                        return Err(Error::Refused(format!("secret for {} is {} bytes; at most {MAX_SECRET} can be mounted", m.target, data.len())));
+                        return Err(Error::Refused(format!(
+                            "secret for {} is {} bytes; at most {MAX_SECRET} can be mounted",
+                            m.target,
+                            data.len()
+                        )));
                     }
-                    mount_lines.push(format!("\t{}\tsecret={},uid={uid},gid={gid},mode={:o}", m.target, hexs(data), mode & 0o7777));
+                    mount_lines.push(format!(
+                        "\t{}\tsecret={},uid={uid},gid={gid},mode={:o}",
+                        m.target,
+                        hexs(data),
+                        mode & 0o7777
+                    ));
                 }
             }
         }
         locks.sort_by_key(|l| Arc::as_ptr(l) as usize);
         let Some(_held) = hold_locks(&locks, &step.cancel) else {
-            return Ok(StepOutcome { exit_code: 137, changes: None, failure: None });
+            return Ok(StepOutcome {
+                exit_code: 137,
+                changes: None,
+                failure: None,
+            });
         };
         let mut layers = Vec::with_capacity(step.root_layers.len());
         let eph_set: std::collections::HashSet<String> = self
@@ -910,7 +1147,10 @@ impl Ports {
                     && let Ok(blob_path) = self.engine.store.blob_path(&l.0)
                     && self.engine.unpack_build_tar(&l.0, &blob_path).is_ok()
                 {
-                    self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(l.0.clone());
+                    self.staged_layers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(l.0.clone());
                     let _ = vm.has_layer(&l.0, &diff);
                 }
             }
@@ -921,8 +1161,16 @@ impl Ports {
             Network::None => StepNetwork::None,
             Network::Host => StepNetwork::Host,
         };
-        let id = format!("{}{}", super::engine::STEP_ID_PREFIX, super::engine::random_hex(16));
-        let hostname = if step.hostname.is_empty() { "buildkitsandbox" } else { step.hostname.as_str() };
+        let id = format!(
+            "{}{}",
+            super::engine::STEP_ID_PREFIX,
+            super::engine::random_hex(16)
+        );
+        let hostname = if step.hostname.is_empty() {
+            "buildkitsandbox"
+        } else {
+            step.hostname.as_str()
+        };
         let opts = super::hostopts::step_rlimit_lines(&step.ulimits).map_err(Error::Refused)?;
         let spec = StepSpec {
             id: &id,
@@ -941,30 +1189,49 @@ impl Ports {
         let mut start_failure: Option<String> = None;
         let mut said_anything = false;
         let cancel = step.cancel.clone();
-        let ran = self.engine.step_run(&spec, &|| cancel.is_cancelled(), &mut |s, data| {
-            if !said_anything
-                && s == kiri_proto::Stream::Stderr
-                && let Some(why) = data.strip_prefix(STEP_START_FAILED.as_bytes())
-            {
-                start_failure = Some(String::from_utf8_lossy(why).trim_end().to_owned());
+        let ran = self
+            .engine
+            .step_run(&spec, &|| cancel.is_cancelled(), &mut |s, data| {
+                if !said_anything
+                    && s == kiri_proto::Stream::Stderr
+                    && let Some(why) = data.strip_prefix(STEP_START_FAILED.as_bytes())
+                {
+                    start_failure = Some(String::from_utf8_lossy(why).trim_end().to_owned());
+                    said_anything = true;
+                    return;
+                }
                 said_anything = true;
-                return;
-            }
-            said_anything = true;
-            output(if s == kiri_proto::Stream::Stdout { Stream::Stdout } else { Stream::Stderr }, data)
-        });
+                output(
+                    if s == kiri_proto::Stream::Stdout {
+                        Stream::Stdout
+                    } else {
+                        Stream::Stderr
+                    },
+                    data,
+                )
+            });
         match ran {
             Ok((0, _)) => {
-                self.step_mounts.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), targets);
+                self.step_mounts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone(), targets);
                 Ok(StepOutcome {
                     exit_code: 0,
-                    changes: Some(WritableFolder { path: PathBuf::from(format!("{STEP_PREFIX}{id}")), removals: Removals::Overlay }),
+                    changes: Some(WritableFolder {
+                        path: PathBuf::from(format!("{STEP_PREFIX}{id}")),
+                        removals: Removals::Overlay,
+                    }),
                     failure: None,
                 })
             }
             Ok((code, _)) => {
                 self.engine.step_remove(&id);
-                Ok(StepOutcome { exit_code: code, changes: None, failure: start_failure.filter(|_| code == 127) })
+                Ok(StepOutcome {
+                    exit_code: code,
+                    changes: None,
+                    failure: start_failure.filter(|_| code == 127),
+                })
             }
             Err(e) => {
                 self.engine.step_remove(&id);
@@ -976,9 +1243,15 @@ impl Ports {
     // ---- 2. Layer store ----
 
     pub fn find_layer(&self, diff_id: &Digest) -> Result<Option<LayerId>, Error> {
-        let Some(l) = self.find_unpinned(diff_id)? else { return Ok(None) };
+        let Some(l) = self.find_unpinned(diff_id)? else {
+            return Ok(None);
+        };
         self.pin(&l.0);
-        Ok(self.info(&l).ok().filter(|k| self.engine.store.has_blob(&l.0, k.size)).map(|_| l))
+        Ok(self
+            .info(&l)
+            .ok()
+            .filter(|k| self.engine.store.has_blob(&l.0, k.size))
+            .map(|_| l))
     }
 
     pub fn diff_id(&self, layer: &LayerId) -> Result<Digest, Error> {
@@ -1015,7 +1288,11 @@ impl Ports {
             Ok(Some((path, _))) => return Some(path),
             Ok(None) => {}
             Err(e) => {
-                crate::diag::warn!("an ephemeral layer was not written out as a file", layer = layer.0, error = format!("{e}"));
+                crate::diag::warn!(
+                    "an ephemeral layer was not written out as a file",
+                    layer = layer.0,
+                    error = format!("{e}")
+                );
                 return None;
             }
         }
@@ -1033,89 +1310,188 @@ impl Ports {
                 .then(|| self.engine.store.verified_blob_path(&layer.0).ok())
                 .flatten();
         }
-        let made = self.engine.store.layer_tar(&layer.0, k.diff_id.as_str(), &mut |w| {
-            self.copy_out(&layer.0, &k, w).map(|_| ()).map_err(|e| match e {
-                Error::Io(e) => e,
-                e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
-            })
-        });
+        let made = self
+            .engine
+            .store
+            .layer_tar(&layer.0, k.diff_id.as_str(), &mut |w| {
+                self.copy_out(&layer.0, &k, w)
+                    .map(|_| ())
+                    .map_err(|e| match e {
+                        Error::Io(e) => e,
+                        e => io::Error::new(io::ErrorKind::InvalidData, e.to_string()),
+                    })
+            });
         match made {
             Ok((path, pin)) => {
-                self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+                self.pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(pin);
                 Some(path)
             }
             Err(e) => {
-                crate::diag::warn!("a pulled layer was not kept unpacked", layer = layer.0, error = format!("{e}"));
+                crate::diag::warn!(
+                    "a pulled layer was not kept unpacked",
+                    layer = layer.0,
+                    error = format!("{e}")
+                );
                 None
             }
         }
     }
 
     #[allow(dead_code)]
-    pub fn take_step_layer(&self, folder: WritableFolder, lower: &[LayerId]) -> Result<NewLayer, Error> {
+    pub fn take_step_layer(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+    ) -> Result<NewLayer, Error> {
         self.take_step_layer_mode(folder, lower, "persistent")
     }
 
-    pub fn take_step_layer_mode(&self, folder: WritableFolder, lower: &[LayerId], mode: &str) -> Result<NewLayer, Error> {
+    pub fn take_step_layer_mode(
+        &self,
+        folder: WritableFolder,
+        lower: &[LayerId],
+        mode: &str,
+    ) -> Result<NewLayer, Error> {
         let id = folder
             .path
             .to_str()
             .and_then(|p| p.strip_prefix(STEP_PREFIX))
-            .ok_or_else(|| Error::Refused(format!("{} is not a step folder of this engine", folder.path.display())))?
+            .ok_or_else(|| {
+                Error::Refused(format!(
+                    "{} is not a step folder of this engine",
+                    folder.path.display()
+                ))
+            })?
             .to_owned();
         if folder.removals != Removals::Overlay {
-            return Err(Error::Unsupported("a step folder that lists its removals".into()));
+            return Err(Error::Unsupported(
+                "a step folder that lists its removals".into(),
+            ));
         }
         let layers: Vec<String> = lower.iter().rev().map(|l| l.0.clone()).collect();
         if mode == "ephemeral" {
-            let eph_hex = format!("{}{}", super::engine::random_hex(16), super::engine::random_hex(16));
+            let eph_hex = format!(
+                "{}{}",
+                super::engine::random_hex(16),
+                super::engine::random_hex(16)
+            );
             let eph_digest = format!("sha256:{eph_hex}");
             let result = (|| {
-                let targets = self.step_mounts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
-                let stream = self.engine.step_adopt_ephemeral(&id, &eph_digest, &layers, &targets).map_err(engine_error)?;
+                let targets = self
+                    .step_mounts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                    .unwrap_or_default();
+                let stream = self
+                    .engine
+                    .step_adopt_ephemeral(&id, &eph_digest, &layers, &targets)
+                    .map_err(engine_error)?;
                 let mut f = File::from(stream.fd.try_clone()?);
                 guest_answer(&mut f)?;
                 let mut times = Vec::new();
-                io::Read::read_to_end(&mut Chunks { inner: &mut f, left: 0, done: false }, &mut times)?;
+                io::Read::read_to_end(
+                    &mut Chunks {
+                        inner: &mut f,
+                        left: 0,
+                        done: false,
+                    },
+                    &mut times,
+                )?;
                 guest_answer(&mut f)?;
                 let folder_times = parse_folder_times(&times)?;
                 let d = Digest::parse(&eph_digest).map_err(|_| bad_digest(&eph_digest))?;
-                self.lock().insert(eph_digest.clone(), Known { diff_id: d, media_type: TAR.into(), size: 0 });
-                self.ephemeral_tars.lock().unwrap_or_else(|e| e.into_inner()).insert(
+                self.lock().insert(
                     eph_digest.clone(),
-                    Arc::new(EphemeralTar {
-                        hex: eph_hex,
-                        lower: layers.clone(),
-                        materialized: Mutex::new(None),
-                    }),
+                    Known {
+                        diff_id: d,
+                        media_type: TAR.into(),
+                        size: 0,
+                    },
                 );
-                self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()).push(eph_digest.clone());
-                self.adopted_in_build.lock().unwrap_or_else(|e| e.into_inner()).insert(eph_digest.clone());
+                self.ephemeral_tars
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(
+                        eph_digest.clone(),
+                        Arc::new(EphemeralTar {
+                            hex: eph_hex,
+                            lower: layers.clone(),
+                            materialized: Mutex::new(None),
+                        }),
+                    );
+                self.ephemeral_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(eph_digest.clone());
+                self.adopted_in_build
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(eph_digest.clone());
                 if let Ok(vm) = self.engine.vm() {
                     let _ = vm.has_layer(&eph_digest, &eph_digest);
                 }
-                Ok(NewLayer { id: LayerId(eph_digest), folder_times })
+                Ok(NewLayer {
+                    id: LayerId(eph_digest),
+                    folder_times,
+                })
             })();
             self.engine.step_remove(&id);
             return result;
         }
         #[cfg(target_os = "linux")]
         if mode == "pipelined" {
-            let temp_hex = format!("{}{}", super::engine::random_hex(16), super::engine::random_hex(16));
+            let temp_hex = format!(
+                "{}{}",
+                super::engine::random_hex(16),
+                super::engine::random_hex(16)
+            );
             let temp_digest = format!("sha256:{temp_hex}");
             let result = (|| {
-                let targets = self.step_mounts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
-                let stream = self.engine.step_adopt_ephemeral(&id, &temp_digest, &layers, &targets).map_err(engine_error)?;
+                let targets = self
+                    .step_mounts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id)
+                    .unwrap_or_default();
+                let stream = self
+                    .engine
+                    .step_adopt_ephemeral(&id, &temp_digest, &layers, &targets)
+                    .map_err(engine_error)?;
                 let mut f = File::from(stream.fd.try_clone()?);
                 guest_answer(&mut f)?;
                 let mut times = Vec::new();
-                io::Read::read_to_end(&mut Chunks { inner: &mut f, left: 0, done: false }, &mut times)?;
+                io::Read::read_to_end(
+                    &mut Chunks {
+                        inner: &mut f,
+                        left: 0,
+                        done: false,
+                    },
+                    &mut times,
+                )?;
                 guest_answer(&mut f)?;
                 let folder_times = parse_folder_times(&times)?;
-                let placeholder = Digest::parse(&temp_digest).map_err(|_| bad_digest(&temp_digest))?;
-                self.lock().insert(temp_digest.clone(), Known { diff_id: placeholder, media_type: TAR.into(), size: 0 });
-                self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()).push(temp_digest.clone());
-                self.adopted_in_build.lock().unwrap_or_else(|e| e.into_inner()).insert(temp_digest.clone());
+                let placeholder =
+                    Digest::parse(&temp_digest).map_err(|_| bad_digest(&temp_digest))?;
+                self.lock().insert(
+                    temp_digest.clone(),
+                    Known {
+                        diff_id: placeholder,
+                        media_type: TAR.into(),
+                        size: 0,
+                    },
+                );
+                self.ephemeral_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(temp_digest.clone());
+                self.adopted_in_build
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(temp_digest.clone());
                 if let Ok(vm) = self.engine.vm() {
                     let _ = vm.has_layer(&temp_digest, &temp_digest);
                 }
@@ -1128,13 +1504,29 @@ impl Ports {
                     .name("kiri-stepdiff-bg".into())
                     .spawn(move || -> Result<(String, u64), Error> {
                         let _awake = engine.hold_awake();
-                        let s = engine.step_layer(&format!("layer:{temp_hex_bg}"), &layers_bg, "").map_err(engine_error)?;
+                        let s = engine
+                            .step_layer(&format!("layer:{temp_hex_bg}"), &layers_bg, "")
+                            .map_err(engine_error)?;
                         let mut sf = File::from(s.fd.try_clone()?);
                         guest_answer(&mut sf)?;
                         let mut ingest = engine.store.ingest()?;
-                        io::copy(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut ingest)?;
+                        io::copy(
+                            &mut Chunks {
+                                inner: &mut sf,
+                                left: 0,
+                                done: false,
+                            },
+                            &mut ingest,
+                        )?;
                         let mut ignored_times = Vec::new();
-                        io::Read::read_to_end(&mut Chunks { inner: &mut sf, left: 0, done: false }, &mut ignored_times)?;
+                        io::Read::read_to_end(
+                            &mut Chunks {
+                                inner: &mut sf,
+                                left: 0,
+                                done: false,
+                            },
+                            &mut ignored_times,
+                        )?;
                         guest_answer(&mut sf)?;
                         let (actual_digest, size, pin) = ingest.finish_pinned_nosync()?;
                         pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
@@ -1144,40 +1536,88 @@ impl Ports {
                     handle: Mutex::new(Some(handle)),
                     resolved: Mutex::new(None),
                 });
-                self.pipelined.lock().unwrap_or_else(|e| e.into_inner()).insert(temp_digest.clone(), pipe);
-                Ok(NewLayer { id: LayerId(temp_digest), folder_times })
+                self.pipelined
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(temp_digest.clone(), pipe);
+                Ok(NewLayer {
+                    id: LayerId(temp_digest),
+                    folder_times,
+                })
             })();
             self.engine.step_remove(&id);
             return result;
         }
         let result = (|| {
-            let targets = self.step_mounts.lock().unwrap_or_else(|e| e.into_inner()).remove(&id).unwrap_or_default();
-            let stream = self.engine.step_layer(&id, &layers, &targets).map_err(engine_error)?;
+            let targets = self
+                .step_mounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id)
+                .unwrap_or_default();
+            let stream = self
+                .engine
+                .step_layer(&id, &layers, &targets)
+                .map_err(engine_error)?;
             let mut f = File::from(stream.fd.try_clone()?);
             guest_answer(&mut f)?;
             let mut ingest = self.engine.store.ingest()?;
-            io::copy(&mut Chunks { inner: &mut f, left: 0, done: false }, &mut ingest)?;
+            io::copy(
+                &mut Chunks {
+                    inner: &mut f,
+                    left: 0,
+                    done: false,
+                },
+                &mut ingest,
+            )?;
             let mut times = Vec::new();
-            io::Read::read_to_end(&mut Chunks { inner: &mut f, left: 0, done: false }, &mut times)?;
+            io::Read::read_to_end(
+                &mut Chunks {
+                    inner: &mut f,
+                    left: 0,
+                    done: false,
+                },
+                &mut times,
+            )?;
             guest_answer(&mut f)?;
             let folder_times = parse_folder_times(&times)?;
             let (digest, size) = self.finish_nosync(ingest)?;
             let d = Digest::parse(&digest).map_err(|_| bad_digest(&digest))?;
-            self.lock().insert(digest.clone(), Known { diff_id: d, media_type: TAR.into(), size });
+            self.lock().insert(
+                digest.clone(),
+                Known {
+                    diff_id: d,
+                    media_type: TAR.into(),
+                    size,
+                },
+            );
             drop(stream);
             match self.engine.step_adopt_opts(&id, &digest, false) {
                 Ok(()) => {
-                    self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
-                    self.adopted_in_build.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.clone());
+                    self.staged_layers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(digest.clone());
+                    self.adopted_in_build
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(digest.clone());
                     if let Ok(vm) = self.engine.vm() {
                         let _ = vm.has_layer(&digest, &digest);
                     }
                 }
                 Err(e) => {
-                    crate::diag::warn!("a build step's layer was not kept in place; it will be sent again", layer = digest, error = format!("{e:?}"));
+                    crate::diag::warn!(
+                        "a build step's layer was not kept in place; it will be sent again",
+                        layer = digest,
+                        error = format!("{e:?}")
+                    );
                 }
             }
-            Ok(NewLayer { id: LayerId(digest), folder_times })
+            Ok(NewLayer {
+                id: LayerId(digest),
+                folder_times,
+            })
         })();
         self.engine.step_remove(&id);
         result
@@ -1192,35 +1632,62 @@ impl Ports {
                 let temp_id = l.0.clone();
                 let temp_hex = temp_id.trim_start_matches("sha256:");
                 if temp_id != actual {
-                    if let Err(e) = self.engine.step_adopt_opts(&format!("rename:{temp_hex}:{actual}"), &actual, false) {
-                        crate::diag::warn!("pipelined step layer rename skipped", from = temp_id, to = actual, error = format!("{e:?}"));
+                    if let Err(e) = self.engine.step_adopt_opts(
+                        &format!("rename:{temp_hex}:{actual}"),
+                        &actual,
+                        false,
+                    ) {
+                        crate::diag::warn!(
+                            "pipelined step layer rename skipped",
+                            from = temp_id,
+                            to = actual,
+                            error = format!("{e:?}")
+                        );
                     } else if let Ok(vm) = self.engine.vm() {
                         let _ = vm.has_layer(&actual, &actual);
                     }
                 }
-                self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()).retain(|x| x != &temp_id);
-                self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(actual.clone());
+                self.ephemeral_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|x| x != &temp_id);
+                self.staged_layers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(actual.clone());
                 *l = LayerId(actual);
             }
         }
 
-        let cfg: Value = serde_json::from_slice(&image.config).map_err(|e| Error::Refused(format!("image config: {e}")))?;
+        let cfg: Value = serde_json::from_slice(&image.config)
+            .map_err(|e| Error::Refused(format!("image config: {e}")))?;
         let diff_ids: Vec<&str> = kiri_image::diffid::config_diff_ids(&cfg)
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
         if diff_ids.len() != image.layers.len() {
-            return Err(Error::Mismatch(format!("the config names {} layers, the image has {}", diff_ids.len(), image.layers.len())));
+            return Err(Error::Mismatch(format!(
+                "the config names {} layers, the image has {}",
+                diff_ids.len(),
+                image.layers.len()
+            )));
         }
         let mut layers = Vec::with_capacity(image.layers.len());
         for (l, want) in image.layers.iter().zip(&diff_ids) {
             let k = self.info(l)?;
             if k.diff_id.as_str() != *want {
-                return Err(Error::Mismatch(format!("layer {} is {}, the config says {want}", l.0, k.diff_id)));
+                return Err(Error::Mismatch(format!(
+                    "layer {} is {}, the config says {want}",
+                    l.0, k.diff_id
+                )));
             }
             if !self.engine.store.has_blob(&l.0, k.size) {
                 return Err(Error::NotFound(format!("layer {}", l.0)));
             }
-            layers.push(kiri_image::Layer { digest: l.0.clone(), size: k.size, media_type: k.media_type });
+            layers.push(kiri_image::Layer {
+                digest: l.0.clone(),
+                size: k.size,
+                media_type: k.media_type,
+            });
         }
         let mut ingest = self.engine.store.ingest()?;
         ingest.write_all(&image.config)?;
@@ -1230,17 +1697,26 @@ impl Ports {
         // dirty page-cache buffers (`node_modules`, Go build cache) are dropped
         // in RAM without touching disk; then sync only the exported blobs and
         // promote staged target layers.
-        let mut layer_ops: Vec<String> = std::mem::take(&mut *self.ephemeral_layers.lock().unwrap_or_else(|e| e.into_inner()))
-            .into_iter()
-            .map(|d| format!("-{d}"))
-            .collect();
-        for d in std::mem::take(&mut *self.staged_layers.lock().unwrap_or_else(|e| e.into_inner())) {
+        let mut layer_ops: Vec<String> = std::mem::take(
+            &mut *self
+                .ephemeral_layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_iter()
+        .map(|d| format!("-{d}"))
+        .collect();
+        for d in std::mem::take(&mut *self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()))
+        {
             layer_ops.push(format!("+{d}"));
         }
         if !layer_ops.is_empty()
             && let Err(e) = self.engine.sync_build_layers(&layer_ops)
         {
-            crate::diag::warn!("layer commit sync reported an error", error = format!("{e:?}"));
+            crate::diag::warn!(
+                "layer commit sync reported an error",
+                error = format!("{e:?}")
+            );
         }
         self.sync_created_blobs()?;
         let names: Vec<String> = if image.names.is_empty() {
@@ -1249,11 +1725,22 @@ impl Ports {
             image
                 .names
                 .iter()
-                .map(|n| kiri_image::Reference::parse(n).map(|r| r.short()).map_err(|e| Error::Refused(format!("invalid reference format: {e}"))))
+                .map(|n| {
+                    kiri_image::Reference::parse(n)
+                        .map(|r| r.short())
+                        .map_err(|e| Error::Refused(format!("invalid reference format: {e}")))
+                })
                 .collect::<Result<_, _>>()?
         };
         for name in names {
-            self.engine.store.put_image(kiri_image::archive::from_config(name.clone(), &config_digest, &cfg, layers.clone()))?;
+            self.engine
+                .store
+                .put_image(kiri_image::archive::from_config(
+                    name.clone(),
+                    &config_digest,
+                    &cfg,
+                    layers.clone(),
+                ))?;
             self.engine.emit_image("tag", &config_digest, &name);
         }
         Digest::parse(&config_digest).map_err(|_| bad_digest(&config_digest))
@@ -1263,16 +1750,33 @@ impl Ports {
 
     fn resolved(&self, reference: &str, image: &kiri_image::Image) -> Result<ResolvedImage, Error> {
         let parse = |d: &str| Digest::parse(d).map_err(|_| bad_digest(d));
-        let cfg: Value = serde_json::from_slice(&self.engine.store.read_config(&image.config_digest)?).map_err(|e| Error::Io(io::Error::other(e)))?;
-        let diff_ids = kiri_image::diffid::config_diff_ids(&cfg).cloned().unwrap_or_default();
+        let cfg: Value =
+            serde_json::from_slice(&self.engine.store.read_config(&image.config_digest)?)
+                .map_err(|e| Error::Io(io::Error::other(e)))?;
+        let diff_ids = kiri_image::diffid::config_diff_ids(&cfg)
+            .cloned()
+            .unwrap_or_default();
         if diff_ids.len() != image.layers.len() {
-            return Err(Error::Mismatch(format!("{reference}: the config names {} layers, the manifest {}", diff_ids.len(), image.layers.len())));
+            return Err(Error::Mismatch(format!(
+                "{reference}: the config names {} layers, the manifest {}",
+                diff_ids.len(),
+                image.layers.len()
+            )));
         }
         let mut layers = Vec::with_capacity(image.layers.len());
         for (l, d) in image.layers.iter().zip(diff_ids) {
             let diff_id = parse(d.as_str().unwrap_or_default())?;
-            self.lock().entry(l.digest.clone()).or_insert(Known { diff_id: diff_id.clone(), media_type: l.media_type.clone(), size: l.size });
-            layers.push(LayerBlob { digest: parse(&l.digest)?, media_type: l.media_type.clone(), size: l.size, diff_id });
+            self.lock().entry(l.digest.clone()).or_insert(Known {
+                diff_id: diff_id.clone(),
+                media_type: l.media_type.clone(),
+                size: l.size,
+            });
+            layers.push(LayerBlob {
+                digest: parse(&l.digest)?,
+                media_type: l.media_type.clone(),
+                size: l.size,
+                diff_id,
+            });
         }
         Ok(ResolvedImage {
             reference: reference.to_owned(),
@@ -1283,9 +1787,18 @@ impl Ports {
         })
     }
 
-    fn resolve_local(&self, reference: &str, name: &str, platforms: &[&str]) -> Result<Option<ResolvedImage>, Error> {
+    fn resolve_local(
+        &self,
+        reference: &str,
+        name: &str,
+        platforms: &[&str],
+    ) -> Result<Option<ResolvedImage>, Error> {
         let find = || -> Result<Option<kiri_image::Image>, Error> {
-            Ok(self.engine.store.find(name)?.filter(|i| platforms.contains(&i.platform.as_str())))
+            Ok(self
+                .engine
+                .store
+                .find(name)?
+                .filter(|i| platforms.contains(&i.platform.as_str())))
         };
         let mut image = find()?;
         while let Some(i) = image {
@@ -1294,7 +1807,9 @@ impl Ports {
                 self.pin(&l.digest);
             }
             match find()? {
-                Some(again) if again.config_digest == i.config_digest && again.layers == i.layers => {
+                Some(again)
+                    if again.config_digest == i.config_digest && again.layers == i.layers =>
+                {
                     return self.resolved(reference, &again).map(Some);
                 }
                 other => image = other,
@@ -1307,32 +1822,52 @@ impl Ports {
         if self.cancel.is_cancelled() {
             return Err(Error::Io(io::Error::other(crate::forge_rpc::CANCELED)));
         }
-        let r = kiri_image::Reference::parse(reference).map_err(|e| Error::Refused(format!("invalid reference format: {e}")))?;
+        let r = kiri_image::Reference::parse(reference)
+            .map_err(|e| Error::Refused(format!("invalid reference format: {e}")))?;
         let want = if platform.variant.is_empty() {
             format!("{}/{}", platform.os, platform.architecture)
         } else {
-            format!("{}/{}/{}", platform.os, platform.architecture, platform.variant)
+            format!(
+                "{}/{}/{}",
+                platform.os, platform.architecture, platform.variant
+            )
         };
         let plain = format!("{}/{}", platform.os, platform.architecture);
         if let Some(image) = self.resolve_local(reference, &r.short(), &[&want, &plain])? {
             return Ok(image);
         }
-        let wanted = kiri_image::Platform { os: platform.os.clone(), architecture: platform.architecture.clone() };
+        let wanted = kiri_image::Platform {
+            os: platform.os.clone(),
+            architecture: platform.architecture.clone(),
+        };
         let _ = self.engine.vm();
         let tee = self.engine.layer_tee();
         let pull_cancel = kiri_image::Cancel::new();
         let image = kiri_image::Client::new()
-            .pull_tee(&self.engine.store, &r, &wanted, &|_| {
-                if self.cancel.is_cancelled() {
-                    pull_cancel.cancel();
-                }
-            }, &pull_cancel, tee.as_ref().map(|t| t as &dyn kiri_image::registry::LayerTee))
+            .pull_tee(
+                &self.engine.store,
+                &r,
+                &wanted,
+                &|_| {
+                    if self.cancel.is_cancelled() {
+                        pull_cancel.cancel();
+                    }
+                },
+                &pull_cancel,
+                tee.as_ref()
+                    .map(|t| t as &dyn kiri_image::registry::LayerTee),
+            )
             .map_err(|e| match e {
                 kiri_image::registry::Error::NotFound(m) => Error::NotFound(m),
-                kiri_image::registry::Error::Cancelled => Error::Io(io::Error::other(crate::forge_rpc::CANCELED)),
-                e => Error::Io(io::Error::other(super::api::format_registry_transport_error(&e, &r.registry, true))),
+                kiri_image::registry::Error::Cancelled => {
+                    Error::Io(io::Error::other(crate::forge_rpc::CANCELED))
+                }
+                e => Error::Io(io::Error::other(
+                    super::api::format_registry_transport_error(&e, &r.registry, true),
+                )),
             })?;
-        self.engine.emit_image("pull", &image.config_digest, &image.name);
+        self.engine
+            .emit_image("pull", &image.config_digest, &image.name);
         match self.resolve_local(reference, &image.name, &[&image.platform])? {
             Some(resolved) => Ok(resolved),
             None => self.resolved(reference, &image),
@@ -1340,7 +1875,10 @@ impl Ports {
     }
 
     pub fn fetch_config(&self, image: &ResolvedImage) -> Result<Vec<u8>, Error> {
-        let bytes = self.engine.store.read_config(image.config_digest.as_str())?;
+        let bytes = self
+            .engine
+            .store
+            .read_config(image.config_digest.as_str())?;
         if Digest::of(&bytes) != image.config_digest {
             return Err(Error::Mismatch(format!("config {}", image.config_digest)));
         }
@@ -1351,13 +1889,19 @@ impl Ports {
 
     /// Serves all `{"id": u64, "<method>": ...}` port RPCs and forwards
     /// `{"event": ...}` frames until `kiri-forge worker` sends `{"done": ...}`.
-    pub fn serve_stream(&self, sock: UnixStream, on_event: &mut dyn FnMut(&Value)) -> Result<Value, String> {
+    pub fn serve_stream(
+        &self,
+        sock: UnixStream,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, String> {
         let writer = Arc::new(Mutex::new(sock.try_clone().map_err(|e| e.to_string())?));
         std::thread::scope(|scope| -> Result<Value, String> {
             loop {
                 let (frame, fds) = match recv_frame(&sock) {
                     Ok(Some(pair)) => pair,
-                    Ok(None) => return Err("kiri-forge worker closed connection before finishing".into()),
+                    Ok(None) => {
+                        return Err("kiri-forge worker closed connection before finishing".into());
+                    }
                     Err(e) => return Err(format!("kiri-forge worker read failed: {e}")),
                 };
                 if frame.get("done").is_some() {
@@ -1375,14 +1919,19 @@ impl Ports {
                     .and_then(|m| m.iter().find(|(k, _)| k.as_str() != "id"))
                     .map(|(k, v)| (k.clone(), v.clone()))
                 else {
-                    send_rpc_reply(&writer, req_id, Err(Error::Unsupported("missing RPC method".into())));
+                    send_rpc_reply(
+                        &writer,
+                        req_id,
+                        Err(Error::Unsupported("missing RPC method".into())),
+                    );
                     continue;
                 };
                 // Fast state/metadata operations run inline; potentially blocking I/O,
                 // pull, and container step operations run concurrently on scoped threads.
                 match method.as_str() {
-                    "find_layer" | "diff_id" | "begin_copy_layer" | "abort_ingest" | "begin_import_layer"
-                    | "finish_open_layer" | "finish_fetch_layer" | "release_view" => {
+                    "find_layer" | "diff_id" | "begin_copy_layer" | "abort_ingest"
+                    | "begin_import_layer" | "finish_open_layer" | "finish_fetch_layer"
+                    | "release_view" => {
                         let res = self.handle_rpc(req_id, &method, &params, fds, &writer);
                         send_rpc_reply(&writer, req_id, res);
                     }
@@ -1419,7 +1968,9 @@ impl Ports {
             }
             "layer_file" => {
                 let l = LayerId(params["layer"].as_str().unwrap_or_default().to_owned());
-                let path = self.layer_file(&l).map(|p| p.to_string_lossy().into_owned());
+                let path = self
+                    .layer_file(&l)
+                    .map(|p| p.to_string_lossy().into_owned());
                 Ok((json!({"path": path}), Vec::new()))
             }
             "open_layer" => {
@@ -1474,16 +2025,27 @@ impl Ports {
             }
             "release_view" => {
                 let token = params["token"].as_u64().unwrap_or(0);
-                if let Some(v) = self.views.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) {
+                if let Some(v) = self
+                    .views
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&token)
+                {
                     v.cleanup();
                 }
                 Ok((json!({}), Vec::new()))
             }
             "finish_open_layer" | "finish_fetch_layer" => {
                 let token = params["stream_token"].as_u64().unwrap_or(0);
-                let handle = self.streams.lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+                let handle = self
+                    .streams
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&token);
                 if let Some(h) = handle {
-                    h.join().unwrap_or_else(|_| Err(Error::Io(io::Error::other("layer stream thread panicked"))))?;
+                    h.join().unwrap_or_else(|_| {
+                        Err(Error::Io(io::Error::other("layer stream thread panicked")))
+                    })?;
                 }
                 Ok((json!({}), Vec::new()))
             }
@@ -1500,12 +2062,21 @@ impl Ports {
                 self.ingests
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(token, PendingIngest { temp_path, had_before: None });
+                    .insert(
+                        token,
+                        PendingIngest {
+                            temp_path,
+                            had_before: None,
+                        },
+                    );
                 let mut out_fds = vec![OwnedFd::from(ingest_file)];
                 if let Some(pf) = prev_file {
                     out_fds.push(OwnedFd::from(pf));
                 }
-                Ok((json!({"ingest_token": token, "has_prev": has_prev}), out_fds))
+                Ok((
+                    json!({"ingest_token": token, "has_prev": has_prev}),
+                    out_fds,
+                ))
             }
             "finish_copy_layer" => {
                 let token = params["ingest_token"].as_u64().unwrap_or(0);
@@ -1518,11 +2089,28 @@ impl Ports {
                 let trusted = params["computed_digest"]
                     .as_str()
                     .zip(params["computed_size"].as_u64());
-                let (digest, size, pin) = self.engine.store.finish_ingest_file_opts(&pending.temp_path, trusted, false)?;
-                self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
-                self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
+                let (digest, size, pin) = self.engine.store.finish_ingest_file_opts(
+                    &pending.temp_path,
+                    trusted,
+                    false,
+                )?;
+                self.pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(pin);
+                self.created_blobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(digest.clone());
                 let d = Digest::parse(&digest).map_err(|_| bad_digest(&digest))?;
-                self.lock().insert(digest.clone(), Known { diff_id: d, media_type: TAR.into(), size });
+                self.lock().insert(
+                    digest.clone(),
+                    Known {
+                        diff_id: d,
+                        media_type: TAR.into(),
+                        size,
+                    },
+                );
 
                 if let (Some(base), Some(arr), true) = (
                     params["base"].as_str(),
@@ -1541,11 +2129,21 @@ impl Ports {
                         .collect();
                     match (|| -> Result<(), Error> {
                         let file = File::open(self.engine.store.blob_path(&digest)?)?;
-                        let mut r = Ranges { file, ranges, end: layertar::END.len(), sent: 0 };
-                        self.engine.layer_delta_opts(base, &digest, &removed, &mut r, false).map_err(engine_error)
+                        let mut r = Ranges {
+                            file,
+                            ranges,
+                            end: layertar::END.len(),
+                            sent: 0,
+                        };
+                        self.engine
+                            .layer_delta_opts(base, &digest, &removed, &mut r, false)
+                            .map_err(engine_error)
                     })() {
                         Ok(()) => {
-                            self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
+                            self.staged_layers
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(digest.clone());
                             if let Ok(vm) = self.engine.vm() {
                                 let _ = vm.has_layer(&digest, &digest);
                             }
@@ -1566,7 +2164,10 @@ impl Ports {
                     if let Ok(blob_path) = self.engine.store.blob_path(&digest)
                         && self.engine.unpack_build_tar(&digest, &blob_path).is_ok()
                     {
-                        self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
+                        self.staged_layers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(digest.clone());
                     }
                     if let Err(e) = self.engine.layer_xattrs(&digest, &digest, &xattr_lines) {
                         crate::diag::warn!(
@@ -1580,21 +2181,39 @@ impl Ports {
             }
             "abort_ingest" => {
                 let token = params["ingest_token"].as_u64().unwrap_or(0);
-                if let Some(p) = self.ingests.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) {
+                if let Some(p) = self
+                    .ingests
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&token)
+                {
                     self.engine.store.abort_ingest_file(&p.temp_path);
                 }
                 Ok((json!({}), Vec::new()))
             }
             "begin_import_layer" => {
                 let diff_id = params["diff_id"].as_str().unwrap_or_default();
-                let had = self.engine.store.blob_path(diff_id).is_ok_and(|p| p.exists());
+                let had = self
+                    .engine
+                    .store
+                    .blob_path(diff_id)
+                    .is_ok_and(|p| p.exists());
                 let (temp_path, ingest_file) = self.engine.store.open_ingest_file()?;
                 let token = self.next_token.fetch_add(1, Ordering::Relaxed);
                 self.ingests
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .insert(token, PendingIngest { temp_path, had_before: Some(had) });
-                Ok((json!({"ingest_token": token}), vec![OwnedFd::from(ingest_file)]))
+                    .insert(
+                        token,
+                        PendingIngest {
+                            temp_path,
+                            had_before: Some(had),
+                        },
+                    );
+                Ok((
+                    json!({"ingest_token": token}),
+                    vec![OwnedFd::from(ingest_file)],
+                ))
             }
             "finish_import_layer" => {
                 let token = params["ingest_token"].as_u64().unwrap_or(0);
@@ -1608,25 +2227,56 @@ impl Ports {
                 let trusted = params["computed_digest"]
                     .as_str()
                     .zip(params["computed_size"].as_u64());
-                let (digest, size, pin) = self.engine.store.finish_ingest_file_opts(&pending.temp_path, trusted, false)?;
+                let (digest, size, pin) = self.engine.store.finish_ingest_file_opts(
+                    &pending.temp_path,
+                    trusted,
+                    false,
+                )?;
                 if digest != want_diff.as_str() {
                     drop(pin);
                     if pending.had_before == Some(false) {
                         let _ = self.engine.store.remove_if_unused(&digest);
                     }
-                    return Err(Error::Mismatch(format!("layer {want_diff} came as {digest}")));
+                    return Err(Error::Mismatch(format!(
+                        "layer {want_diff} came as {digest}"
+                    )));
                 }
-                self.pins.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
-                self.created_blobs.lock().unwrap_or_else(|e| e.into_inner()).push(digest.clone());
-                self.lock().insert(digest.clone(), Known { diff_id: want_diff, media_type: TAR.into(), size });
+                self.pins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(pin);
+                self.created_blobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(digest.clone());
+                self.lock().insert(
+                    digest.clone(),
+                    Known {
+                        diff_id: want_diff,
+                        media_type: TAR.into(),
+                        size,
+                    },
+                );
                 Ok((json!({"layer": digest}), Vec::new()))
             }
             "take_step_layer" => {
                 let folder_path = PathBuf::from(params["folder"].as_str().unwrap_or_default());
                 let removals = match &params["removals"] {
                     Value::Object(m) => Removals::Listed {
-                        removed: m.get("removed").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
-                        opaque: m.get("opaque").and_then(Value::as_array).into_iter().flatten().filter_map(|s| s.as_str().map(str::to_owned)).collect(),
+                        removed: m
+                            .get("removed")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s.as_str().map(str::to_owned))
+                            .collect(),
+                        opaque: m
+                            .get("opaque")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|s| s.as_str().map(str::to_owned))
+                            .collect(),
                     },
                     _ => Removals::Overlay,
                 };
@@ -1637,7 +2287,14 @@ impl Ports {
                     .filter_map(|s| s.as_str().map(|x| LayerId(x.to_owned())))
                     .collect();
                 let mode = params["mode"].as_str().unwrap_or("persistent");
-                let nl = self.take_step_layer_mode(WritableFolder { path: folder_path, removals }, &lower, mode)?;
+                let nl = self.take_step_layer_mode(
+                    WritableFolder {
+                        path: folder_path,
+                        removals,
+                    },
+                    &lower,
+                    mode,
+                )?;
                 let fts: Vec<Value> = nl
                     .folder_times
                     .into_iter()
@@ -1662,7 +2319,11 @@ impl Ports {
                     .flatten()
                     .filter_map(|s| s.as_str().map(str::to_owned))
                     .collect();
-                let id = self.record_image(ImageRecord { config, layers, names })?;
+                let id = self.record_image(ImageRecord {
+                    config,
+                    layers,
+                    names,
+                })?;
                 Ok((json!({"id": id.as_str()}), Vec::new()))
             }
             "resolve_image" => {
@@ -1688,10 +2349,16 @@ impl Ports {
                     media_type: layer.media_type.clone(),
                     size: layer.size,
                 };
-                if !self.engine.store.has_blob(layer.digest.as_str(), layer.size) {
+                if !self
+                    .engine
+                    .store
+                    .has_blob(layer.digest.as_str(), layer.size)
+                {
                     return Err(Error::NotFound(format!("layer {}", layer.digest)));
                 }
-                self.lock().entry(layer.digest.as_str().to_owned()).or_insert_with(|| k.clone());
+                self.lock()
+                    .entry(layer.digest.as_str().to_owned())
+                    .or_insert_with(|| k.clone());
                 let lid = LayerId(layer.digest.as_str().to_owned());
                 if let Some(path) = self.layer_file(&lid)
                     && let Ok(f) = File::open(&path)
@@ -1780,23 +2447,35 @@ impl Ports {
         let handle = std::thread::Builder::new()
             .name("kiri-layer-stream".into())
             .spawn(move || {
-                let res = copy_blob_out(&blob_path, &digest_owned, &k_owned, &mut w_sock).map(|_| ());
+                let res =
+                    copy_blob_out(&blob_path, &digest_owned, &k_owned, &mut w_sock).map(|_| ());
                 let _ = w_sock.shutdown(std::net::Shutdown::Both);
                 res
             })?;
-        self.streams.lock().unwrap_or_else(|e| e.into_inner()).insert(token, handle);
+        self.streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token, handle);
         Ok((token, OwnedFd::from(r_sock)))
     }
 
     fn open_unlinked_temp_file(&self) -> io::Result<File> {
         let dir = match &self.state_dir {
             Some(s) => s.join("build/tmp"),
-            None => super::state_dir().map(|s| s.join("build/tmp")).unwrap_or_else(|_| std::env::temp_dir()),
+            None => super::state_dir()
+                .map(|s| s.join("build/tmp"))
+                .unwrap_or_else(|_| std::env::temp_dir()),
         };
         std::fs::create_dir_all(&dir)?;
         for _ in 0..8 {
             let path = dir.join(format!("kiri-rpc-fetch-{}", super::engine::random_hex(8)));
-            match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
                 Ok(f) => {
                     let _ = std::fs::remove_file(&path);
                     return Ok(f);
@@ -1805,7 +2484,10 @@ impl Ports {
                 Err(e) => return Err(e),
             }
         }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "could not allocate temporary fetch file"))
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate temporary fetch file",
+        ))
     }
 
     /// Mounts (or borrows for a single layer) a read-only Linux view directly
@@ -1813,7 +2495,11 @@ impl Ports {
     /// never need to gunzip base-image blobs into `<store>/layer-tars/` or parse
     /// tar headers into memory.
     #[cfg(target_os = "linux")]
-    fn mount_linux_view(&self, layers: &[LayerId], timed_layers: &[&str]) -> Result<(Value, Vec<OwnedFd>), Error> {
+    fn mount_linux_view(
+        &self,
+        layers: &[LayerId],
+        timed_layers: &[&str],
+    ) -> Result<(Value, Vec<OwnedFd>), Error> {
         // SAFETY: `geteuid` has no preconditions.
         if unsafe { libc::geteuid() } != 0 {
             return Ok((json!({"path": Value::Null}), Vec::new()));
@@ -1823,14 +2509,19 @@ impl Ports {
             return Ok((json!({"path": Value::Null}), Vec::new()));
         }
         if !timed_layers.is_empty() {
-            let adopted = self.adopted_in_build.lock().unwrap_or_else(|e| e.into_inner());
+            let adopted = self
+                .adopted_in_build
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if timed_layers.iter().any(|t| !adopted.contains(*t)) {
                 return Ok((json!({"path": Value::Null}), Vec::new()));
             }
         }
         let views_root = match &self.state_dir {
             Some(s) => s.join("build/views"),
-            None => super::state_dir().map(|s| s.join("build/views")).unwrap_or_else(|_| std::env::temp_dir()),
+            None => super::state_dir()
+                .map(|s| s.join("build/views"))
+                .unwrap_or_else(|_| std::env::temp_dir()),
         };
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         if layers.is_empty() {
@@ -1840,7 +2531,10 @@ impl Ports {
             let root_str = root.to_string_lossy().into_owned();
             self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(
                 token,
-                MountedView { mountpoint: None, scratch_dir: Some(scratch) },
+                MountedView {
+                    mountpoint: None,
+                    scratch_dir: Some(scratch),
+                },
             );
             return Ok((json!({"path": root_str, "token": token}), Vec::new()));
         }
@@ -1872,7 +2566,10 @@ impl Ports {
                         return Ok((json!({"path": Value::Null}), Vec::new()));
                     };
                     if self.engine.unpack_build_tar(&l.0, &blob_path).is_ok() {
-                        self.staged_layers.lock().unwrap_or_else(|e| e.into_inner()).push(l.0.clone());
+                        self.staged_layers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(l.0.clone());
                         if let Ok(vm) = self.engine.vm() {
                             let _ = vm.has_layer(&l.0, &l.0);
                         }
@@ -1888,7 +2585,11 @@ impl Ports {
         if !missing_base.is_empty()
             && self
                 .engine
-                .ensure_build_layers(missing_base.iter().map(|(d, diff)| (d.as_str(), diff.as_str())))
+                .ensure_build_layers(
+                    missing_base
+                        .iter()
+                        .map(|(d, diff)| (d.as_str(), diff.as_str())),
+                )
                 .is_err()
         {
             return Ok((json!({"path": Value::Null}), Vec::new()));
@@ -1902,7 +2603,10 @@ impl Ports {
             return Ok((json!({"path": p, "token": Value::Null}), Vec::new()));
         }
 
-        let lower_opt: Vec<String> = unique_lowers.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let lower_opt: Vec<String> = unique_lowers
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
         let opts_str = format!(
             "lowerdir={},index=off,redirect_dir=nofollow,metacopy=off",
             lower_opt.join(":")
@@ -1938,13 +2642,20 @@ impl Ports {
         let root_str = root.to_string_lossy().into_owned();
         self.views.lock().unwrap_or_else(|e| e.into_inner()).insert(
             token,
-            MountedView { mountpoint: Some(root), scratch_dir: Some(scratch) },
+            MountedView {
+                mountpoint: Some(root),
+                scratch_dir: Some(scratch),
+            },
         );
         Ok((json!({"path": root_str, "token": token}), Vec::new()))
     }
 }
 
-fn send_rpc_reply(writer: &Arc<Mutex<UnixStream>>, id: u64, res: Result<(Value, Vec<OwnedFd>), Error>) {
+fn send_rpc_reply(
+    writer: &Arc<Mutex<UnixStream>>,
+    id: u64,
+    res: Result<(Value, Vec<OwnedFd>), Error>,
+) {
     let guard = writer.lock().unwrap_or_else(|e| e.into_inner());
     match res {
         Ok((val, fds)) => {
@@ -2019,7 +2730,9 @@ fn parse_step_request(v: &Value, fds: Vec<OwnedFd>, cancel: Cancel) -> Result<St
         let num = |k: &str, d: u64| m[k].as_u64().unwrap_or(d) as u32;
         let kind = match m["kind"].as_str().unwrap_or_default() {
             "tmpfs" => MountKind::Tmpfs,
-            "tmpfs_sized" => MountKind::TmpfsSized { bytes: m["bytes"].as_u64().unwrap_or(0) },
+            "tmpfs_sized" => MountKind::TmpfsSized {
+                bytes: m["bytes"].as_u64().unwrap_or(0),
+            },
             "host_bind" => {
                 let handle = m["handle_idx"]
                     .as_u64()
@@ -2051,7 +2764,10 @@ fn parse_step_request(v: &Value, fds: Vec<OwnedFd>, cancel: Cancel) -> Result<St
                 seed: m["seed"].as_object().map(|s| {
                     (
                         layers_of(s.get("layers").unwrap_or(&Value::Null)),
-                        s.get("path").and_then(Value::as_str).unwrap_or_default().to_owned(),
+                        s.get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
                     )
                 }),
                 prune_first: m["prune_first"].as_bool().unwrap_or(false),
@@ -2074,9 +2790,17 @@ fn parse_step_request(v: &Value, fds: Vec<OwnedFd>, cancel: Cancel) -> Result<St
                 gid: num("gid", 0),
                 mode: num("mode", 0o600),
             },
-            other => return Err(Error::Unsupported(format!("unknown step mount kind {other:?}"))),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "unknown step mount kind {other:?}"
+                )));
+            }
         };
-        mounts.push(Mount { target, kind, read_only });
+        mounts.push(Mount {
+            target,
+            kind,
+            read_only,
+        });
     }
     let network = match v["network"].as_str().unwrap_or("default") {
         "none" => Network::None,
@@ -2085,8 +2809,14 @@ fn parse_step_request(v: &Value, fds: Vec<OwnedFd>, cancel: Cancel) -> Result<St
     };
     let mut ulimits = Vec::new();
     for u in v["ulimits"].as_array().into_iter().flatten() {
-        if let (Some(name), Some(soft), Some(hard)) = (u["name"].as_str(), u["soft"].as_i64(), u["hard"].as_i64()) {
-            ulimits.push(Ulimit { name: name.to_owned(), soft, hard });
+        if let (Some(name), Some(soft), Some(hard)) =
+            (u["name"].as_str(), u["soft"].as_i64(), u["hard"].as_i64())
+        {
+            ulimits.push(Ulimit {
+                name: name.to_owned(),
+                soft,
+                hard,
+            });
         }
     }
     Ok(StepRequest {
@@ -2123,7 +2853,10 @@ impl Read for Ranges {
             let want = buf.len().min(usize::try_from(b - a).unwrap_or(usize::MAX));
             let n = self.file.read_at(&mut buf[..want], a)?;
             if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the layer is shorter than its record"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the layer is shorter than its record",
+                ));
             }
             self.ranges[0].0 += n as u64;
             self.sent += n as u64;
@@ -2159,7 +2892,10 @@ impl<R: Read> Read for Chunks<R> {
         let want = buf.len().min(self.left as usize);
         let n = self.inner.read(&mut buf[..want])?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the layer ended inside a chunk"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the layer ended inside a chunk",
+            ));
         }
         self.left -= n as u32;
         Ok(n)
@@ -2167,10 +2903,15 @@ impl<R: Read> Read for Chunks<R> {
 }
 
 fn parse_folder_times(mut b: &[u8]) -> Result<Vec<FolderTime>, Error> {
-    let bad = || Error::Io(io::Error::other("the guest's folder times do not read back"));
+    let bad = || {
+        Error::Io(io::Error::other(
+            "the guest's folder times do not read back",
+        ))
+    };
     let mut out = Vec::new();
     while !b.is_empty() {
-        let len = u32::from_le_bytes(b.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
+        let len =
+            u32::from_le_bytes(b.get(..4).ok_or_else(bad)?.try_into().map_err(|_| bad())?) as usize;
         let rec = b.get(4..4 + len + 12).ok_or_else(bad)?;
         let (path, t) = rec.split_at(len);
         let sec = i64::from_le_bytes(t[..8].try_into().map_err(|_| bad())?);
@@ -2178,7 +2919,9 @@ fn parse_folder_times(mut b: &[u8]) -> Result<Vec<FolderTime>, Error> {
         if let Ok(path) = std::str::from_utf8(path) {
             out.push(FolderTime {
                 path: path.to_owned(),
-                mtime_ns: sec.saturating_mul(1_000_000_000).saturating_add(i64::from(nsec)),
+                mtime_ns: sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(i64::from(nsec)),
             });
         }
         b = &b[4 + len + 12..];
@@ -2194,7 +2937,9 @@ fn guest_answer(f: &mut File) -> Result<(), Error> {
             Some(why) => Error::Refused(why.to_owned()),
             None => Error::Io(io::Error::other(m.to_owned())),
         }),
-        other => Err(Error::Io(io::Error::other(format!("unexpected answer from the guest: {other:?}")))),
+        other => Err(Error::Io(io::Error::other(format!(
+            "unexpected answer from the guest: {other:?}"
+        )))),
     }
 }
 
@@ -2209,16 +2954,34 @@ pub(super) fn try_steps(body: &[u8], engine: &Arc<Engine>) -> Result<Value, supe
     }
     let v: Value = serde_json::from_slice(body).map_err(|e| bad(e.to_string()))?;
     let strings = |v: &Value| -> Vec<String> {
-        v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     let ports = Ports::new(engine.clone());
     let host = kiri_image::Platform::host_linux();
-    let platform = Platform { os: host.os.clone(), architecture: host.architecture.clone(), variant: String::new() };
-    let base = ports.resolve(v["from"].as_str().unwrap_or_default(), &platform).map_err(fail)?;
-    let mut cfg: Value = serde_json::from_slice(&ports.fetch_config(&base).map_err(fail)?).map_err(|e| bad(e.to_string()))?;
+    let platform = Platform {
+        os: host.os.clone(),
+        architecture: host.architecture.clone(),
+        variant: String::new(),
+    };
+    let base = ports
+        .resolve(v["from"].as_str().unwrap_or_default(), &platform)
+        .map_err(fail)?;
+    let mut cfg: Value = serde_json::from_slice(&ports.fetch_config(&base).map_err(fail)?)
+        .map_err(|e| bad(e.to_string()))?;
     let mut layers = Vec::new();
     for l in &base.layers {
-        layers.push(ports.find_layer(&l.diff_id).map_err(fail)?.ok_or_else(|| super::engine::Error::NotFound(format!("base layer {}", l.diff_id)))?);
+        layers.push(
+            ports.find_layer(&l.diff_id).map_err(fail)?.ok_or_else(|| {
+                super::engine::Error::NotFound(format!("base layer {}", l.diff_id))
+            })?,
+        );
     }
     let base_layers = layers.clone();
     let mut report = Vec::new();
@@ -2234,10 +2997,25 @@ pub(super) fn try_steps(body: &[u8], engine: &Arc<Engine>) -> Result<Value, supe
             let num = |k: &str, d: u64| m[k].as_u64().unwrap_or(d) as u32;
             let kind = match m["type"].as_str().unwrap_or_default() {
                 "tmpfs" => MountKind::Tmpfs,
-                "host" => MountKind::HostBind { path: PathBuf::from(text("path")), handle: None },
-                "layers" => MountKind::Bind { layers: base_layers.clone(), path: text("path") },
-                "ssh" => return Err(super::engine::Error::BadRequest("an ssh mount needs a build's ssh session".into())),
-                "secret" => MountKind::Secret { data: text("data").into_bytes(), uid: num("uid", 0), gid: num("gid", 0), mode: num("mode", 0o400) },
+                "host" => MountKind::HostBind {
+                    path: PathBuf::from(text("path")),
+                    handle: None,
+                },
+                "layers" => MountKind::Bind {
+                    layers: base_layers.clone(),
+                    path: text("path"),
+                },
+                "ssh" => {
+                    return Err(super::engine::Error::BadRequest(
+                        "an ssh mount needs a build's ssh session".into(),
+                    ));
+                }
+                "secret" => MountKind::Secret {
+                    data: text("data").into_bytes(),
+                    uid: num("uid", 0),
+                    gid: num("gid", 0),
+                    mode: num("mode", 0o400),
+                },
                 _ => MountKind::CacheFolder {
                     id: text("id"),
                     sharing: match m["sharing"].as_str() {
@@ -2248,14 +3026,18 @@ pub(super) fn try_steps(body: &[u8], engine: &Arc<Engine>) -> Result<Value, supe
                     uid: num("uid", 0),
                     gid: num("gid", 0),
                     mode: num("mode", 0o755),
-                    seed: m["seed"].as_str().map(|p| (base_layers.clone(), p.to_owned())),
+                    seed: m["seed"]
+                        .as_str()
+                        .map(|p| (base_layers.clone(), p.to_owned())),
                     prune_first: m["prune"].as_bool() == Some(true),
                 },
             };
             mounts.push(Mount {
                 target: text("target"),
                 kind,
-                read_only: m["rw"].as_bool() != Some(true) && m["type"] != "cache" && m["type"] != "tmpfs",
+                read_only: m["rw"].as_bool() != Some(true)
+                    && m["type"] != "cache"
+                    && m["type"] != "tmpfs",
             });
         }
         let step = StepRequest {
@@ -2273,7 +3055,9 @@ pub(super) fn try_steps(body: &[u8], engine: &Arc<Engine>) -> Result<Value, supe
         };
         let mut out = Vec::new();
         let started = std::time::Instant::now();
-        let outcome = ports.run(step, &mut |_, d| out.extend_from_slice(d)).map_err(fail)?;
+        let outcome = ports
+            .run(step, &mut |_, d| out.extend_from_slice(d))
+            .map_err(fail)?;
         let run_ms = started.elapsed().as_secs_f64() * 1e3;
         let mut line = json!({"exit": outcome.exit_code, "output": String::from_utf8_lossy(&out), "run_ms": run_ms});
         let Some(folder) = outcome.changes else {
@@ -2292,9 +3076,18 @@ pub(super) fn try_steps(body: &[u8], engine: &Arc<Engine>) -> Result<Value, supe
         layers.push(new.id);
         report.push(line);
     }
-    let names = v["tag"].as_str().map(|t| vec![t.to_owned()]).unwrap_or_default();
+    let names = v["tag"]
+        .as_str()
+        .map(|t| vec![t.to_owned()])
+        .unwrap_or_default();
     let config = serde_json::to_vec(&cfg).map_err(|e| bad(e.to_string()))?;
-    let id = ports.record_image(ImageRecord { config, layers, names }).map_err(fail)?;
+    let id = ports
+        .record_image(ImageRecord {
+            config,
+            layers,
+            names,
+        })
+        .map_err(fail)?;
     Ok(json!({"steps": report, "image": id.as_str()}))
 }
 
@@ -2346,7 +3139,10 @@ pub(super) fn golden_build(
         .map_err(|m| super::engine::Error::Io(io::Error::other(m)))?;
     if done["done"].as_str() == Some("error") {
         return Err(super::engine::Error::Io(io::Error::other(
-            done["message"].as_str().unwrap_or("golden_build failed").to_owned(),
+            done["message"]
+                .as_str()
+                .unwrap_or("golden_build failed")
+                .to_owned(),
         )));
     }
     let result = &done["result"];
@@ -2357,9 +3153,9 @@ pub(super) fn golden_build(
     if let Some(why) = result["unsupported"].as_str() {
         return Ok(json!({"steps": steps, "unsupported": why}));
     }
-    let id = result["image"]
-        .as_str()
-        .ok_or_else(|| super::engine::Error::Io(io::Error::other("golden_build returned no image")))?;
+    let id = result["image"].as_str().ok_or_else(|| {
+        super::engine::Error::Io(io::Error::other("golden_build returned no image"))
+    })?;
     let image = engine
         .store
         .images()?
@@ -2375,7 +3171,8 @@ pub(super) fn golden_build(
             .map_err(|e| super::engine::Error::Io(io::Error::other(e.to_string())))?;
         layers.push(json!(kiri_image::b64::encode(&tar)));
     }
-    let config: Value = serde_json::from_slice(&engine.store.read_config(&image.config_digest)?).unwrap_or(Value::Null);
+    let config: Value = serde_json::from_slice(&engine.store.read_config(&image.config_digest)?)
+        .unwrap_or(Value::Null);
     let _ = engine.store.remove_image(&image.name);
     Ok(json!({"steps": steps, "image": id, "layers": layers, "config": config}))
 }
@@ -2408,25 +3205,37 @@ mod tests {
 
     #[test]
     fn cache_sharing_holds_across_builds() {
-        let root = std::env::temp_dir().join(format!("kiri-cache-sharing-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-cache-sharing-{}",
+            super::super::engine::random_hex(8)
+        ));
         let engine = super::super::engine::boot_without_vm(&root);
         let id = format!("//c-{}", super::super::engine::random_hex(8));
         let (a, b) = (Ports::new(engine.clone()), Ports::new(engine.clone()));
         let (mut la, mut lb) = (Vec::new(), Vec::new());
         let held = a.cache_folder(&id, Sharing::Shared, &mut la);
         let private = b.cache_folder(&id, Sharing::Private, &mut lb);
-        assert_ne!(private.folder, held.folder, "a private step took the folder another build's step uses");
+        assert_ne!(
+            private.folder, held.folder,
+            "a private step took the folder another build's step uses"
+        );
         drop((held, private));
         let (mut la, mut lb) = (Vec::new(), Vec::new());
         let _ua = a.cache_folder(&id, Sharing::Locked, &mut la);
         let _ub = b.cache_folder(&id, Sharing::Locked, &mut lb);
-        assert!(Arc::ptr_eq(&la[0], &lb[0]), "two builds' locked steps on one id have different locks");
+        assert!(
+            Arc::ptr_eq(&la[0], &lb[0]),
+            "two builds' locked steps on one id have different locks"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn an_image_recorded_while_its_twin_is_removed_keeps_its_config() {
-        let root = std::env::temp_dir().join(format!("kiri-record-race-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-record-race-{}",
+            super::super::engine::random_hex(8)
+        ));
         let engine = super::super::engine::boot_without_vm(&root);
         let config = serde_json::to_vec(&json!({
             "os": "linux",
@@ -2442,10 +3251,17 @@ mod tests {
                     for round in 0..100 {
                         let ports = Ports::new(engine.clone());
                         let id = ports
-                            .record_image(ImageRecord { config: config.clone(), layers: Vec::new(), names: vec![name.into()] })
+                            .record_image(ImageRecord {
+                                config: config.clone(),
+                                layers: Vec::new(),
+                                names: vec![name.into()],
+                            })
                             .unwrap();
                         drop(ports);
-                        assert!(engine.store.blob_path(id.as_str()).unwrap().exists(), "{name} round {round}: its config is gone");
+                        assert!(
+                            engine.store.blob_path(id.as_str()).unwrap().exists(),
+                            "{name} round {round}: its config is gone"
+                        );
                         engine.store.remove_image(name).unwrap();
                     }
                 });
@@ -2456,7 +3272,10 @@ mod tests {
 
     #[test]
     fn a_resolved_local_image_stays_whole_while_its_name_is_removed() {
-        let root = std::env::temp_dir().join(format!("kiri-resolve-race-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-resolve-race-{}",
+            super::super::engine::random_hex(8)
+        ));
         let engine = super::super::engine::boot_without_vm(&root);
         let layer_tar = {
             let mut b = tar::Builder::new(Vec::new());
@@ -2485,7 +3304,11 @@ mod tests {
                 "localhost:1/base:1".into(),
                 &cfg,
                 &config,
-                vec![kiri_image::Layer { digest: layer, size, media_type: TAR.into() }],
+                vec![kiri_image::Layer {
+                    digest: layer,
+                    size,
+                    media_type: TAR.into(),
+                }],
             );
             image.digest = cfg.clone();
             engine.store.put_image(image).unwrap();
@@ -2494,10 +3317,16 @@ mod tests {
         let platform = format!("linux/{}", kiri_image::Platform::host_linux().architecture);
         {
             let ports = Ports::new(engine.clone());
-            let image = ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &[&platform]).unwrap().unwrap();
+            let image = ports
+                .resolve_local("localhost:1/base:1", "localhost:1/base:1", &[&platform])
+                .unwrap()
+                .unwrap();
             engine.store.remove_image("localhost:1/base:1").unwrap();
             ports.fetch_config(&image).unwrap();
-            let l = ports.find_layer(&image.layers[0].diff_id).unwrap().expect("the layer is held");
+            let l = ports
+                .find_layer(&image.layers[0].diff_id)
+                .unwrap()
+                .expect("the layer is held");
             ports.read_layer(&l, &mut Vec::new()).unwrap();
         }
         record();
@@ -2511,19 +3340,27 @@ mod tests {
             });
             for round in 0..2000 {
                 let ports = Ports::new(engine.clone());
-                let image = match ports.resolve_local("localhost:1/base:1", "localhost:1/base:1", &[&platform]) {
+                let image = match ports.resolve_local(
+                    "localhost:1/base:1",
+                    "localhost:1/base:1",
+                    &[&platform],
+                ) {
                     Ok(Some(i)) => i,
                     Ok(None) => continue,
                     Err(e) => panic!("round {round}: resolve: {e:?}"),
                 };
-                let config = ports.fetch_config(&image).unwrap_or_else(|e| panic!("round {round}: config: {e}"));
+                let config = ports
+                    .fetch_config(&image)
+                    .unwrap_or_else(|e| panic!("round {round}: config: {e}"));
                 assert!(!config.is_empty());
                 let l = ports
                     .find_layer(&image.layers[0].diff_id)
                     .unwrap()
                     .unwrap_or_else(|| panic!("round {round}: the layer is gone"));
                 let mut out = Vec::new();
-                ports.read_layer(&l, &mut out).unwrap_or_else(|e| panic!("round {round}: layer: {e}"));
+                ports
+                    .read_layer(&l, &mut out)
+                    .unwrap_or_else(|e| panic!("round {round}: layer: {e}"));
             }
             stop.store(true, Ordering::Relaxed);
         });
@@ -2567,7 +3404,11 @@ mod tests {
             name.into(),
             &cfg,
             &config,
-            vec![kiri_image::Layer { digest: layer, size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }],
+            vec![kiri_image::Layer {
+                digest: layer,
+                size,
+                media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+            }],
         );
         image.digest = cfg.clone();
         engine.store.put_image(image).unwrap();
@@ -2575,7 +3416,9 @@ mod tests {
     }
 
     fn read_f(ports: &Ports, layer: &LayerId) -> Vec<u8> {
-        let path = ports.layer_file(layer).expect("cached unpacked layer tar path");
+        let path = ports
+            .layer_file(layer)
+            .expect("cached unpacked layer tar path");
         let mut a = tar::Archive::new(File::open(path).unwrap());
         for entry in a.entries().unwrap() {
             let mut entry = entry.unwrap();
@@ -2590,24 +3433,37 @@ mod tests {
 
     #[test]
     fn a_pulled_layer_is_decompressed_once_whatever_reads_a_view_of_it() {
-        let root = std::env::temp_dir().join(format!("kiri-view-once-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-view-once-{}",
+            super::super::engine::random_hex(8)
+        ));
         let engine = super::super::engine::boot_without_vm(&root);
         let diff_id = pulled(&engine, "localhost:1/big:1", b"first");
         for build in 0..3 {
             let ports = Ports::new(engine.clone());
-            let l = ports.find_layer(&diff_id).unwrap().expect("the layer is there");
+            let l = ports
+                .find_layer(&diff_id)
+                .unwrap()
+                .expect("the layer is there");
             for _ in 0..3 {
                 assert_eq!(read_f(&ports, &l), b"first");
             }
             let n = ports.unpacked.load(Ordering::Relaxed);
-            assert_eq!(n, u64::from(build == 0), "build {build}: decompressed {n} times");
+            assert_eq!(
+                n,
+                u64::from(build == 0),
+                "build {build}: decompressed {n} times"
+            );
         }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn what_a_view_keeps_of_a_pulled_layer_goes_with_it_and_is_checked() {
-        let root = std::env::temp_dir().join(format!("kiri-view-gone-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-view-gone-{}",
+            super::super::engine::random_hex(8)
+        ));
         let engine = super::super::engine::boot_without_vm(&root);
         let first = pulled(&engine, "localhost:1/big:1", b"first");
         let kept = |d: &Digest| -> Vec<PathBuf> {
@@ -2623,7 +3479,10 @@ mod tests {
         let paths = kept(&first);
         assert!(paths[0].exists(), "a view keeps the layer unpacked");
         engine.store.remove_image("localhost:1/big:1").unwrap();
-        assert!(!paths[0].exists(), "removing the image removes what was kept of its layer");
+        assert!(
+            !paths[0].exists(),
+            "removing the image removes what was kept of its layer"
+        );
         let second = pulled(&engine, "localhost:1/big:1", b"second");
         assert_ne!(first, second);
         {
@@ -2649,7 +3508,10 @@ mod tests {
     fn ephemeral_layers_materialize_on_demand_and_clean_up_on_drop() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let root = std::env::temp_dir().join(format!("kiri-eph-lazy-{}", super::super::engine::random_hex(8)));
+        let root = std::env::temp_dir().join(format!(
+            "kiri-eph-lazy-{}",
+            super::super::engine::random_hex(8)
+        ));
         let state_dir = root.join("state");
         let engine_dir = root.join("engine");
         std::fs::create_dir_all(&state_dir).unwrap();
@@ -2690,7 +3552,8 @@ mod tests {
                     let mut frame = Vec::new();
                     kiri_proto::Msg::CopyDone.encode(&mut frame);
                     guest_end.write_all(&frame).unwrap();
-                    super::super::api::send_chunks(&mut io::Cursor::new(&payload), &mut guest_end).unwrap();
+                    super::super::api::send_chunks(&mut io::Cursor::new(&payload), &mut guest_end)
+                        .unwrap();
                     guest_end.write_all(&0u32.to_le_bytes()).unwrap();
                     guest_end.write_all(&frame).unwrap();
                 });
@@ -2713,7 +3576,11 @@ mod tests {
             let d = Digest::parse(digest).unwrap();
             ports.lock().insert(
                 digest.to_owned(),
-                Known { diff_id: d, media_type: TAR.into(), size: 0 },
+                Known {
+                    diff_id: d,
+                    media_type: TAR.into(),
+                    size: 0,
+                },
             );
             ports.ephemeral_tars.lock().unwrap().insert(
                 digest.to_owned(),
@@ -2736,14 +3603,26 @@ mod tests {
         assert!(!state_dir.join("build/ephemeral").exists());
 
         // 1. `layer_file` materializes once into a 0700 build folder as a 0600 tar file.
-        let path = ports.layer_file(&eph_id).expect("materialized ephemeral tar path");
+        let path = ports
+            .layer_file(&eph_id)
+            .expect("materialized ephemeral tar path");
         assert!(path.is_file());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         let eph_dir = path.parent().unwrap().to_path_buf();
-        assert_eq!(std::fs::metadata(&eph_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&eph_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         assert_eq!(ports.layer_file(&eph_id).as_deref(), Some(path.as_path()));
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "second layer_file call must reuse cached tar");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "second layer_file call must reuse cached tar"
+        );
         assert_eq!(ports.diff_id(&eph_id).unwrap(), expected_placeholder);
 
         // 2. `read_layer` streams the cached tar and checks its byte length.
@@ -2757,9 +3636,18 @@ mod tests {
         let (s1, _s2) = UnixStream::pair().unwrap();
         let writer = Arc::new(Mutex::new(s1));
         let (ok, mut fds) = ports
-            .handle_rpc(7, "open_layer", &json!({"layer": eph_digest}), Vec::new(), &writer)
+            .handle_rpc(
+                7,
+                "open_layer",
+                &json!({"layer": eph_digest}),
+                Vec::new(),
+                &writer,
+            )
             .unwrap();
-        assert!(ok["diff_id"].is_null(), "ephemeral open_layer must omit diff_id: {ok}");
+        assert!(
+            ok["diff_id"].is_null(),
+            "ephemeral open_layer must omit diff_id: {ok}"
+        );
         assert!(ok["stream_token"].is_null(), "{ok}");
         assert_eq!(ok["size"].as_u64(), Some(tar_bytes.len() as u64));
         assert_eq!(fds.len(), 1);
@@ -2782,7 +3670,10 @@ mod tests {
         let remaining: Vec<_> = std::fs::read_dir(state_dir.join("build/ephemeral"))
             .unwrap()
             .collect();
-        assert!(remaining.is_empty(), "build/ephemeral must be empty after drop: {remaining:?}");
+        assert!(
+            remaining.is_empty(),
+            "build/ephemeral must be empty after drop: {remaining:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2832,7 +3723,10 @@ mod tests {
         ];
         let merged_http = step_env_with_proxy(&with_upper_http, proxy_env.clone());
         assert!(merged_http.contains(&"HTTP_PROXY=http://dockerfile:3128".to_owned()));
-        assert!(!merged_http.iter().any(|e| e.starts_with("http_proxy=")), "{merged_http:?}");
+        assert!(
+            !merged_http.iter().any(|e| e.starts_with("http_proxy=")),
+            "{merged_http:?}"
+        );
         assert!(merged_http.contains(&"HTTPS_PROXY=http://host.docker.internal:8889".to_owned()));
         assert!(merged_http.contains(&"NO_PROXY=corp.internal,localhost,127.0.0.1,.kiri.local,.kiri.localhost,host.docker.internal".to_owned()));
 
@@ -2843,8 +3737,14 @@ mod tests {
         ];
         let merged_lower = step_env_with_proxy(&with_lower, proxy_env);
         assert!(merged_lower.contains(&"https_proxy=http://arg:8443".to_owned()));
-        assert!(!merged_lower.iter().any(|e| e.starts_with("HTTPS_PROXY=")), "{merged_lower:?}");
-        assert!(!merged_lower.iter().any(|e| e.starts_with("NO_PROXY=")), "{merged_lower:?}");
+        assert!(
+            !merged_lower.iter().any(|e| e.starts_with("HTTPS_PROXY=")),
+            "{merged_lower:?}"
+        );
+        assert!(
+            !merged_lower.iter().any(|e| e.starts_with("NO_PROXY=")),
+            "{merged_lower:?}"
+        );
         assert!(merged_lower.contains(&"HTTP_PROXY=http://host.docker.internal:8888".to_owned()));
     }
 }

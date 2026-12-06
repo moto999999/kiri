@@ -37,8 +37,15 @@ pub enum Reply {
     Listening(Vec<String>),
     UsbNodes(Vec<String>),
     Uplink([u8; 4], [u8; 4]),
-    DiskUsage { in_use: u64, capacity: u64 },
-    DiskTrimmed { trimmed: u64, in_use: u64, capacity: u64 },
+    DiskUsage {
+        in_use: u64,
+        capacity: u64,
+    },
+    DiskTrimmed {
+        trimmed: u64,
+        in_use: u64,
+        capacity: u64,
+    },
     Error(String),
 }
 
@@ -54,20 +61,32 @@ pub struct FileInfo {
 
 impl From<kiri_proto::FsEntry<'_>> for FileInfo {
     fn from(e: kiri_proto::FsEntry<'_>) -> FileInfo {
-        FileInfo { name: e.name.to_owned(), mode: e.mode, size: e.size, mtime: e.mtime, mtime_nsec: e.mtime_nsec }
+        FileInfo {
+            name: e.name.to_owned(),
+            mode: e.mode,
+            size: e.size,
+            mtime: e.mtime,
+            mtime_nsec: e.mtime_nsec,
+        }
     }
 }
-
 
 /// Something a container did, routed to the engine.
 #[derive(Debug)]
 pub enum Event<'a> {
-    Output { id: &'a str, stream: Stream, data: &'a [u8] },
+    Output {
+        id: &'a str,
+        stream: Stream,
+        data: &'a [u8],
+    },
     /// `oom` when the kernel killed a process in it for memory.
     Exited { id: &'a str, code: i32, oom: bool },
     /// The guest is short of memory right now, and what it can see: the
     /// readings that go with a memory kill.
-    Pressure { mem_available_kib: u64, mem_stall: u64 },
+    Pressure {
+        mem_available_kib: u64,
+        mem_stall: u64,
+    },
     /// The connection is gone: the VM stopped.
     Lost,
 }
@@ -163,14 +182,26 @@ impl Writer {
                 );
             }
         }
-        Writer { conn, out: Vec::with_capacity(4096), blob: vec![0; 256 * 1024], write_timeout }
+        Writer {
+            conn,
+            out: Vec::with_capacity(4096),
+            blob: vec![0; 256 * 1024],
+            write_timeout,
+        }
     }
     /// Whether the encoded request is within the agent's frame limit: one
     /// over it ends the agent, and every container with it, so it fails
     /// here alone, before anything is queued or sent.
     fn fits(&self) -> io::Result<()> {
         if self.out.len() > kiri_proto::MAX_FRAME {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the request is too large for the engine ({} bytes, the limit is {})", self.out.len(), kiri_proto::MAX_FRAME)));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the request is too large for the engine ({} bytes, the limit is {})",
+                    self.out.len(),
+                    kiri_proto::MAX_FRAME
+                ),
+            ));
         }
         Ok(())
     }
@@ -184,7 +215,9 @@ impl Writer {
             windows.lose();
             use std::os::fd::AsRawFd;
             // SAFETY: conn owns a live stream socket for this entire call.
-            unsafe { libc::shutdown(self.conn.as_raw_fd(), libc::SHUT_RDWR); }
+            unsafe {
+                libc::shutdown(self.conn.as_raw_fd(), libc::SHUT_RDWR);
+            }
         }
         result
     }
@@ -199,7 +232,10 @@ impl Writer {
                 let want = left.min(self.blob.len() as u64) as usize;
                 let n = file.read(&mut self.blob[..want])?;
                 if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "layer blob shrank while sending"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "layer blob shrank while sending",
+                    ));
                 }
                 write_all_timeout(fd, &self.blob[..n], self.write_timeout)?;
                 left -= n as u64;
@@ -212,7 +248,11 @@ impl Writer {
 /// Writes `buf` to non-blocking stream socket `fd`, bounding any single stall
 /// with `chunk_timeout` so `Writer`'s mutex can never be held forever when the
 /// guest agent wedges (#948).
-fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std::time::Duration) -> io::Result<()> {
+fn write_all_timeout(
+    fd: std::os::fd::RawFd,
+    mut buf: &[u8],
+    chunk_timeout: std::time::Duration,
+) -> io::Result<()> {
     let mut deadline = std::time::Instant::now() + chunk_timeout;
     let mut polled_would_block = false;
     while !buf.is_empty() {
@@ -232,7 +272,10 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
             continue;
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer"));
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write whole buffer",
+            ));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
@@ -240,7 +283,10 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
             io::ErrorKind::WouldBlock => {
                 let now = std::time::Instant::now();
                 if now >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing to guest agent",
+                    ));
                 }
                 if polled_would_block {
                     std::thread::sleep((deadline - now).min(std::time::Duration::from_millis(1)));
@@ -250,11 +296,18 @@ fn write_all_timeout(fd: std::os::fd::RawFd, mut buf: &[u8], chunk_timeout: std:
                     .as_micros()
                     .div_ceil(1000)
                     .min(i32::MAX as u128) as i32;
-                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
                 // SAFETY: one valid pollfd.
                 let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 if ready == 0 {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out writing to guest agent"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out writing to guest agent",
+                    ));
                 }
                 if ready < 0 {
                     let pe = io::Error::last_os_error();
@@ -293,7 +346,9 @@ impl Windows {
         self.credit.lock().unwrap_or_else(|e| e.into_inner())
     }
     fn open(&self, id: &str) {
-        self.lock().by_id.insert(id.to_owned(), kiri_proto::INPUT_WINDOW);
+        self.lock()
+            .by_id
+            .insert(id.to_owned(), kiri_proto::INPUT_WINDOW);
     }
     fn close(&self, id: &str) {
         self.lock().by_id.remove(id);
@@ -334,7 +389,9 @@ impl Windows {
             if g.lost {
                 return Err(io::Error::other("the VM stopped"));
             }
-            let Some(c) = g.by_id.get_mut(id) else { return Ok(false) };
+            let Some(c) = g.by_id.get_mut(id) else {
+                return Ok(false);
+            };
             if *c >= n {
                 *c -= n;
                 return Ok(true);
@@ -360,7 +417,8 @@ impl Channel {
         long_timeout: std::time::Duration,
         on_event: impl Fn(Event<'_>) + Send + 'static,
     ) -> io::Result<Channel> {
-        let pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let mut reader = conn.try_clone()?;
         let abort_conn = Arc::new(conn.try_clone()?);
         let queue = pending.clone();
@@ -368,75 +426,105 @@ impl Channel {
         let wins = windows.clone();
         let usage = Arc::new(UsageSlot::default());
         let slot = usage.clone();
-        std::thread::Builder::new().name("kiri-vm-reader".into()).spawn(move || {
-            let mut frame = Vec::with_capacity(64 * 1024);
-            while read_frame(&mut reader, &mut frame).is_ok() {
-                let msg = kiri_proto::decode(&frame);
-                let reply = match msg {
-                    Ok(Msg::Output { id, stream, data }) => {
-                        on_event(Event::Output { id, stream, data });
-                        continue;
+        std::thread::Builder::new()
+            .name("kiri-vm-reader".into())
+            .spawn(move || {
+                let mut frame = Vec::with_capacity(64 * 1024);
+                while read_frame(&mut reader, &mut frame).is_ok() {
+                    let msg = kiri_proto::decode(&frame);
+                    let reply = match msg {
+                        Ok(Msg::Output { id, stream, data }) => {
+                            on_event(Event::Output { id, stream, data });
+                            continue;
+                        }
+                        // Not a reply: the guest measures on a thread and sends
+                        // this when done, between other replies.
+                        Ok(Msg::Usage(lines)) => {
+                            let mut g = slot.lines.lock().unwrap_or_else(|e| e.into_inner());
+                            g.0 += 1;
+                            g.1 = Some(lines.iter().map(str::to_owned).collect());
+                            drop(g);
+                            slot.arrived.notify_all();
+                            continue;
+                        }
+                        Ok(Msg::Exited(e)) => {
+                            wins.close(e.id);
+                            on_event(Event::Exited {
+                                id: e.id,
+                                code: e.code,
+                                oom: e.oom_killed,
+                            });
+                            continue;
+                        }
+                        Ok(Msg::InputConsumed { id, bytes }) => {
+                            wins.add(id, bytes as usize);
+                            continue;
+                        }
+                        Ok(Msg::MemoryPressure(p)) => {
+                            on_event(Event::Pressure {
+                                mem_available_kib: p.mem_available_kib,
+                                mem_stall: p.mem_stall,
+                            });
+                            continue;
+                        }
+                        Ok(Msg::LayerStatus { present, diff_id }) => {
+                            Reply::LayerStatus(present, diff_id.to_owned())
+                        }
+                        Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned()),
+                        Ok(Msg::Started { pid, starting, .. }) => Reply::Started(pid, starting),
+                        Ok(Msg::Stats(s)) => Reply::Stats(s),
+                        Ok(Msg::Pong(_)) => Reply::Pong,
+                        Ok(Msg::FsStat(e)) => Reply::FsStat(FileInfo::from(e)),
+                        Ok(Msg::FsList { count, raw }) => Reply::FsList(
+                            kiri_proto::fs_entries(count, raw)
+                                .map(FileInfo::from)
+                                .collect(),
+                        ),
+                        Ok(Msg::FsData(d)) => Reply::FsData(d.to_vec()),
+                        Ok(Msg::Ack) => Reply::Ack,
+                        Ok(Msg::ContainerStats(s)) => Reply::ContainerStats(s),
+                        Ok(Msg::Top(lines)) => {
+                            Reply::Top(lines.iter().map(str::to_owned).collect())
+                        }
+                        Ok(Msg::Listening(lines)) => {
+                            Reply::Listening(lines.iter().map(str::to_owned).collect())
+                        }
+                        Ok(Msg::UsbNodes(lines)) => {
+                            Reply::UsbNodes(lines.iter().map(str::to_owned).collect())
+                        }
+                        Ok(Msg::Uplink { ip, gateway }) => Reply::Uplink(ip, gateway),
+                        Ok(Msg::DiskUsage { in_use, capacity }) => {
+                            Reply::DiskUsage { in_use, capacity }
+                        }
+                        Ok(Msg::DiskTrimmed {
+                            trimmed,
+                            in_use,
+                            capacity,
+                        }) => Reply::DiskTrimmed {
+                            trimmed,
+                            in_use,
+                            capacity,
+                        },
+                        Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
+                        Ok(other) => {
+                            Reply::Error(format!("unexpected message from guest: {other:?}"))
+                        }
+                        Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
+                    };
+                    if let Some(slot) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+                    {
+                        let _ = slot.send(reply);
                     }
-                    // Not a reply: the guest measures on a thread and sends
-                    // this when done, between other replies.
-                    Ok(Msg::Usage(lines)) => {
-                        let mut g = slot.lines.lock().unwrap_or_else(|e| e.into_inner());
-                        g.0 += 1;
-                        g.1 = Some(lines.iter().map(str::to_owned).collect());
-                        drop(g);
-                        slot.arrived.notify_all();
-                        continue;
-                    }
-                    Ok(Msg::Exited(e)) => {
-                        wins.close(e.id);
-                        on_event(Event::Exited { id: e.id, code: e.code, oom: e.oom_killed });
-                        continue;
-                    }
-                    Ok(Msg::InputConsumed { id, bytes }) => {
-                        wins.add(id, bytes as usize);
-                        continue;
-                    }
-                    Ok(Msg::MemoryPressure(p)) => {
-                        on_event(Event::Pressure { mem_available_kib: p.mem_available_kib, mem_stall: p.mem_stall });
-                        continue;
-                    }
-                    Ok(Msg::LayerStatus { present, diff_id }) => Reply::LayerStatus(present, diff_id.to_owned()),
-                    Ok(Msg::LayerStored(s)) => Reply::LayerStored(s.diff_id.to_owned()),
-                    Ok(Msg::Started { pid, starting, .. }) => Reply::Started(pid, starting),
-                    Ok(Msg::Stats(s)) => Reply::Stats(s),
-                    Ok(Msg::Pong(_)) => Reply::Pong,
-                    Ok(Msg::FsStat(e)) => Reply::FsStat(FileInfo::from(e)),
-                    Ok(Msg::FsList { count, raw }) => Reply::FsList(
-                        kiri_proto::fs_entries(count, raw)
-                            .map(FileInfo::from)
-                            .collect(),
-                    ),
-                    Ok(Msg::FsData(d)) => Reply::FsData(d.to_vec()),
-                    Ok(Msg::Ack) => Reply::Ack,
-                    Ok(Msg::ContainerStats(s)) => Reply::ContainerStats(s),
-                    Ok(Msg::Top(lines)) => Reply::Top(lines.iter().map(str::to_owned).collect()),
-                    Ok(Msg::Listening(lines)) => Reply::Listening(lines.iter().map(str::to_owned).collect()),
-                    Ok(Msg::UsbNodes(lines)) => Reply::UsbNodes(lines.iter().map(str::to_owned).collect()),
-                    Ok(Msg::Uplink { ip, gateway }) => Reply::Uplink(ip, gateway),
-                    Ok(Msg::DiskUsage { in_use, capacity }) => Reply::DiskUsage { in_use, capacity },
-                    Ok(Msg::DiskTrimmed { trimmed, in_use, capacity }) => Reply::DiskTrimmed { trimmed, in_use, capacity },
-                    Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
-                    Ok(other) => Reply::Error(format!("unexpected message from guest: {other:?}")),
-                    Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
-                };
-                if let Some(slot) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() {
-                    let _ = slot.send(reply);
                 }
-            }
-            // Publish loss before waking callers: a retry must not borrow
-            // this dead link while the engine is still accounting exits.
-            wins.lose();
-            for slot in queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-                let _ = slot.send(Reply::Error("the VM stopped".into()));
-            }
-            on_event(Event::Lost);
-            wins.finish_loss();
-        })?;
+                // Publish loss before waking callers: a retry must not borrow
+                // this dead link while the engine is still accounting exits.
+                wins.lose();
+                for slot in queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+                    let _ = slot.send(Reply::Error("the VM stopped".into()));
+                }
+                on_event(Event::Lost);
+                wins.finish_loss();
+            })?;
         Ok(Channel {
             writer: Mutex::new(Writer::new(conn, write_timeout)),
             abort_conn,
@@ -469,7 +557,8 @@ impl Channel {
         body: Option<(File, u64)>,
     ) -> io::Result<Reply> {
         let _long = is_long.then(|| {
-            self.long_in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.long_in_flight
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             LongCallGuard(&self.long_in_flight)
         });
         let (tx, rx) = mpsc::sync_channel(1);
@@ -499,11 +588,16 @@ impl Channel {
             match rx.recv_timeout(wait) {
                 Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
                 Ok(r) => return Ok(r),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("the VM stopped")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("the VM stopped"));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let extended = began + self.long_timeout;
                     if !is_long
-                        && self.long_in_flight.load(std::sync::atomic::Ordering::Acquire) > 0
+                        && self
+                            .long_in_flight
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            > 0
                         && std::time::Instant::now() < extended
                     {
                         deadline = deadline.max(extended);
@@ -512,17 +606,28 @@ impl Channel {
                     // `pending` is a positional FIFO: never leave the stream
                     // open after abandoning a reply slot (#948).
                     self.disconnect();
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "guest agent timed out"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "guest agent timed out",
+                    ));
                 }
             }
         }
     }
 
-    fn call(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+    fn call(
+        &self,
+        encode: impl FnOnce(&mut Vec<u8>),
+        body: Option<(File, u64)>,
+    ) -> io::Result<Reply> {
         self.call_with(self.fast_timeout, false, encode, body)
     }
 
-    fn call_long(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+    fn call_long(
+        &self,
+        encode: impl FnOnce(&mut Vec<u8>),
+        body: Option<(File, u64)>,
+    ) -> io::Result<Reply> {
         self.call_with(self.long_timeout, true, encode, body)
     }
 
@@ -549,8 +654,18 @@ impl VmLink {
 
     /// Starts the reader thread. `on_event` runs on that thread, so it must
     /// not block for long: it holds up every reply behind it.
-    pub fn new(vm: Vm, conn: File, on_event: impl Fn(Event<'_>) + Send + 'static) -> io::Result<VmLink> {
-        let rpc = Channel::new(conn, WRITE_TIMEOUT, FAST_CALL_TIMEOUT, LONG_CALL_TIMEOUT, on_event)?;
+    pub fn new(
+        vm: Vm,
+        conn: File,
+        on_event: impl Fn(Event<'_>) + Send + 'static,
+    ) -> io::Result<VmLink> {
+        let rpc = Channel::new(
+            conn,
+            WRITE_TIMEOUT,
+            FAST_CALL_TIMEOUT,
+            LONG_CALL_TIMEOUT,
+            on_event,
+        )?;
         // On a Linux host the connection is a socket the agent process
         // shares with its children: one that hung before closing its copy
         // kept it open after the agent was gone, so the reader never saw
@@ -588,13 +703,21 @@ impl VmLink {
     /// A body is opened by the caller, before anything is sent: a blob that
     /// can't be read fails this call alone, not the connection (a request
     /// cut off after its header can't be taken back, and loses the VM).
-    fn call(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+    fn call(
+        &self,
+        encode: impl FnOnce(&mut Vec<u8>),
+        body: Option<(File, u64)>,
+    ) -> io::Result<Reply> {
         self.rpc.call(encode, body)
     }
 
     /// Sends a potentially long-running request (`send_layer`, `run`,
     /// `AwaitStart`, `ping`, `trim_disk`) with `LONG_CALL_TIMEOUT`.
-    fn call_long(&self, encode: impl FnOnce(&mut Vec<u8>), body: Option<(File, u64)>) -> io::Result<Reply> {
+    fn call_long(
+        &self,
+        encode: impl FnOnce(&mut Vec<u8>),
+        body: Option<(File, u64)>,
+    ) -> io::Result<Reply> {
         self.rpc.call_long(encode, body)
     }
 
@@ -607,10 +730,26 @@ impl VmLink {
     /// `KIND NAME BYTES` lines of `Msg::Usage`, or None if they don't come
     /// within `wait` or the VM stops.
     pub fn usage(&self, wait: std::time::Duration) -> Option<Vec<String>> {
-        let asked = self.rpc.usage.lines.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let asked = self
+            .rpc
+            .usage
+            .lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
         self.send(|o| Msg::UsageQuery.encode(o)).ok()?;
-        let g = self.rpc.usage.lines.lock().unwrap_or_else(|e| e.into_inner());
-        let (g, _) = self.rpc.usage.arrived.wait_timeout_while(g, wait, |g| g.0 == asked).unwrap_or_else(|e| e.into_inner());
+        let g = self
+            .rpc
+            .usage
+            .lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (g, _) = self
+            .rpc
+            .usage
+            .arrived
+            .wait_timeout_while(g, wait, |g| g.0 == asked)
+            .unwrap_or_else(|e| e.into_inner());
         if g.0 == asked { None } else { g.1.clone() }
     }
 
@@ -630,7 +769,9 @@ impl VmLink {
         }
         match self.call(|o| Msg::LayerQuery(digest).encode(o), None)? {
             Reply::LayerStatus(present, diff_id) => {
-                let matches = present && !diff_id.is_empty() && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
+                let matches = present
+                    && !diff_id.is_empty()
+                    && (expected_diff_id.is_empty() || diff_id == expected_diff_id);
                 let mut cached = self.layers.lock().unwrap_or_else(|e| e.into_inner());
                 if matches {
                     cached.insert(digest.to_owned(), diff_id);
@@ -639,7 +780,9 @@ impl VmLink {
                 }
                 Ok(matches)
             }
-            other => Err(io::Error::other(format!("expected LayerStatus, got {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "expected LayerStatus, got {other:?}"
+            ))),
         }
     }
 
@@ -648,19 +791,34 @@ impl VmLink {
         // fails here rather than half-way through the request.
         let file = File::open(blob)?;
         let size = file.metadata()?.len();
-        let got_diff_id = match self.call_long(|o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o), Some((file, size)))? {
+        let got_diff_id = match self.call_long(
+            |o| Msg::LayerBegin(LayerBegin { digest, size }).encode(o),
+            Some((file, size)),
+        )? {
             Reply::LayerStored(diff_id) => diff_id,
-            other => return Err(io::Error::other(format!("expected LayerStored, got {other:?}"))),
+            other => {
+                return Err(io::Error::other(format!(
+                    "expected LayerStored, got {other:?}"
+                )));
+            }
         };
         if !expected_diff_id.is_empty() && got_diff_id != expected_diff_id {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).remove(digest);
+            self.layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(digest);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"),
+                format!(
+                    "layer {digest} unpacked to {got_diff_id} in guest, expected {expected_diff_id}"
+                ),
             ));
         }
         if !got_diff_id.is_empty() {
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).insert(digest.to_owned(), got_diff_id);
+            self.layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(digest.to_owned(), got_diff_id);
         }
         Ok(())
     }
@@ -690,7 +848,15 @@ impl VmLink {
         // stall every other container meanwhile. The start is reported only
         // once an exec can enter it (#311), or fails as a start.
         let r = self
-            .call_long(|o| kiri_proto::encode_run(o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits, caps, opts, seccomp), None)
+            .call_long(
+                |o| {
+                    kiri_proto::encode_run(
+                        o, id, layers, argv, env, cwd, user, hostname, flags, net, mounts, limits,
+                        caps, opts, seccomp,
+                    )
+                },
+                None,
+            )
             .and_then(started)
             .and_then(|(pid, starting)| {
                 if starting {
@@ -737,7 +903,9 @@ impl VmLink {
     pub fn container_stats(&self, id: &str) -> io::Result<kiri_proto::ContainerStats> {
         match self.call(|o| Msg::StatsQuery { id }.encode(o), None)? {
             Reply::ContainerStats(s) => Ok(s),
-            other => Err(io::Error::other(format!("expected ContainerStats, got {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "expected ContainerStats, got {other:?}"
+            ))),
         }
     }
 
@@ -752,7 +920,9 @@ impl VmLink {
     pub fn listening(&self, id: &str) -> io::Result<Vec<String>> {
         match self.call(|o| Msg::ListenQuery { id }.encode(o), None)? {
             Reply::Listening(lines) => Ok(lines),
-            other => Err(io::Error::other(format!("expected Listening, got {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "expected Listening, got {other:?}"
+            ))),
         }
     }
 
@@ -761,25 +931,57 @@ impl VmLink {
     pub fn usb_nodes(&self) -> io::Result<Vec<String>> {
         match self.call(|o| Msg::UsbNodesQuery.encode(o), None)? {
             Reply::UsbNodes(lines) => Ok(lines),
-            other => Err(io::Error::other(format!("expected UsbNodes, got {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "expected UsbNodes, got {other:?}"
+            ))),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     /// Routes `dst/prefix` through `via` in the VM, or removes that route.
     pub fn route(&self, dst: [u8; 4], prefix: u8, via: [u8; 4], add: bool) -> io::Result<()> {
-        self.ack(|o| Msg::Route { dst, prefix, via, add }.encode(o))
+        self.ack(|o| {
+            Msg::Route {
+                dst,
+                prefix,
+                via,
+                add,
+            }
+            .encode(o)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn net_attach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns_names: &[String], opts: &[String]) -> io::Result<()> {
+    pub fn net_attach(
+        &self,
+        id: &str,
+        n: u32,
+        bridge: &str,
+        ip: [u8; 4],
+        prefix: u8,
+        gateway: [u8; 4],
+        dns_names: &[String],
+        opts: &[String],
+    ) -> io::Result<()> {
         let ifname = format!("eth{n}");
-        self.ack(|o| kiri_proto::encode_net_attach(o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts))
+        self.ack(|o| {
+            kiri_proto::encode_net_attach(
+                o, id, &ifname, bridge, ip, prefix, gateway, dns_names, opts,
+            )
+        })
     }
 
     pub fn net_detach(&self, id: &str, n: u32, bridge: &str, ip: [u8; 4]) -> io::Result<()> {
         let ifname = format!("eth{n}");
-        self.ack(|o| Msg::NetDetach { id, ifname: &ifname, bridge, ip }.encode(o))
+        self.ack(|o| {
+            Msg::NetDetach {
+                id,
+                ifname: &ifname,
+                bridge,
+                ip,
+            }
+            .encode(o)
+        })
     }
 
     /// Replaces the DNS names the guest resolves for a container's address
@@ -788,14 +990,52 @@ impl VmLink {
     /// agent would answer an unknown frame with an error, and the next
     /// request would take it for its own reply. The guest refuses a frame
     /// that names no running container's address.
-    pub fn dns_rename(&self, id: &str, bridge: &str, ip: [u8; 4], ip6: Option<[u8; 16]>, v4: bool, names: &[String]) -> io::Result<()> {
+    pub fn dns_rename(
+        &self,
+        id: &str,
+        bridge: &str,
+        ip: [u8; 4],
+        ip6: Option<[u8; 16]>,
+        v4: bool,
+        names: &[String],
+    ) -> io::Result<()> {
         self.send(|o| kiri_proto::encode_dns_rename(o, id, bridge, ip, ip6, v4, names))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn exec(&self, container_id: &str, exec_id: &str, argv: &[String], env: &[String], cwd: &str, user: &str, flags: u32, caps: u64, opts: &[String]) -> io::Result<u32> {
+    pub fn exec(
+        &self,
+        container_id: &str,
+        exec_id: &str,
+        argv: &[String],
+        env: &[String],
+        cwd: &str,
+        user: &str,
+        flags: u32,
+        caps: u64,
+        opts: &[String],
+    ) -> io::Result<u32> {
         self.rpc.windows.open(exec_id);
-        let r = self.call(|o| kiri_proto::encode_exec(o, container_id, exec_id, argv, env, cwd, user, flags, caps, opts), None).and_then(started).map(|(pid, _)| pid);
+        let r = self
+            .call(
+                |o| {
+                    kiri_proto::encode_exec(
+                        o,
+                        container_id,
+                        exec_id,
+                        argv,
+                        env,
+                        cwd,
+                        user,
+                        flags,
+                        caps,
+                        opts,
+                    )
+                },
+                None,
+            )
+            .and_then(started)
+            .map(|(pid, _)| pid);
         if r.is_err() {
             self.rpc.windows.close(exec_id);
         }
@@ -836,8 +1076,22 @@ impl VmLink {
 
     /// Configures the VM's uplink (`eth0`) directly when macOS DHCP did not
     /// answer. Ignored by the guest if it already obtained a DHCP lease.
-    pub fn set_uplink(&self, ip: [u8; 4], prefix: u8, gateway: [u8; 4], dns: [u8; 4]) -> io::Result<()> {
-        self.ack(|o| Msg::SetUplink { ip, prefix, gateway, dns }.encode(o))
+    pub fn set_uplink(
+        &self,
+        ip: [u8; 4],
+        prefix: u8,
+        gateway: [u8; 4],
+        dns: [u8; 4],
+    ) -> io::Result<()> {
+        self.ack(|o| {
+            Msg::SetUplink {
+                ip,
+                prefix,
+                gateway,
+                dns,
+            }
+            .encode(o)
+        })
     }
 
     /// Forwards a published port in the kernel (on a Linux host; in the VM,
@@ -880,7 +1134,9 @@ impl VmLink {
     /// The Mac's wall clock, for the guest. Sent at boot, and again while it
     /// runs: the VM's clock stops while the Mac sleeps.
     pub fn set_time(&self) -> io::Result<()> {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         self.send(|o| Msg::SetTime(now.as_nanos() as u64).encode(o))
     }
 
@@ -902,8 +1158,12 @@ impl VmLink {
     /// Tells the guest which unpacked layers are still used; it deletes the rest.
     pub fn retain_layers(&self, digests: &[String]) -> io::Result<()> {
         {
-            let keep: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
-            self.layers.lock().unwrap_or_else(|e| e.into_inner()).retain(|d, _| keep.contains(d.as_str()));
+            let keep: std::collections::HashSet<&str> =
+                digests.iter().map(String::as_str).collect();
+            self.layers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|d, _| keep.contains(d.as_str()));
         }
         self.send(|o| kiri_proto::encode_retain_layers(o, digests))
     }
@@ -935,12 +1195,18 @@ impl VmLink {
 
     /// Sets the balloon so the guest runs in `bytes`; returns the old target.
     pub fn set_memory_target(&self, bytes: u64) -> Option<u64> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner()).set_memory_target(bytes)
+        self._vm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_memory_target(bytes)
     }
 
     /// Accepts guest-initiated streams on `port`.
     pub fn listen(&self, port: u32, handler: kiri_vmm::Handler) -> io::Result<()> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner()).listen(port, handler)
+        self._vm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .listen(port, handler)
     }
 
     /// A new stream to a port the guest agent listens on.
@@ -963,7 +1229,18 @@ impl VmLink {
     }
 
     pub fn fs_read(&self, id: &str, path: &str, offset: u64, len: u32) -> io::Result<Vec<u8>> {
-        match self.call(|o| Msg::FsRead { id, path, offset, len }.encode(o), None)? {
+        match self.call(
+            |o| {
+                Msg::FsRead {
+                    id,
+                    path,
+                    offset,
+                    len,
+                }
+                .encode(o)
+            },
+            None,
+        )? {
             Reply::FsData(d) => Ok(d),
             other => Err(io::Error::other(format!("expected FsData, got {other:?}"))),
         }
@@ -986,14 +1263,22 @@ impl VmLink {
     pub fn disk_usage(&self) -> io::Result<(u64, u64)> {
         match self.call(|o| Msg::DiskUsageQuery.encode(o), None)? {
             Reply::DiskUsage { in_use, capacity } => Ok((in_use, capacity)),
-            other => Err(io::Error::other(format!("expected DiskUsage, got {other:?}"))),
+            other => Err(io::Error::other(format!(
+                "expected DiskUsage, got {other:?}"
+            ))),
         }
     }
 
     pub fn trim_disk(&self) -> io::Result<(u64, u64, u64)> {
         match self.call_long(|o| Msg::TrimDisk.encode(o), None)? {
-            Reply::DiskTrimmed { trimmed, in_use, capacity } => Ok((trimmed, in_use, capacity)),
-            other => Err(io::Error::other(format!("expected DiskTrimmed, got {other:?}"))),
+            Reply::DiskTrimmed {
+                trimmed,
+                in_use,
+                capacity,
+            } => Ok((trimmed, in_use, capacity)),
+            other => Err(io::Error::other(format!(
+                "expected DiskTrimmed, got {other:?}"
+            ))),
         }
     }
 
@@ -1004,7 +1289,11 @@ impl VmLink {
     pub fn host_warnings(&self) -> Vec<String> {
         #[cfg(target_os = "linux")]
         if let Ok(text) = std::fs::read_to_string(self.agent_dir.join("firewall-warnings")) {
-            return text.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
+            return text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned)
+                .collect();
         }
         Vec::new()
     }
@@ -1029,8 +1318,10 @@ impl VmLink {
     /// Success confirms both shutdown and release of the old generation's
     /// resources, even while relay threads retain this link.
     pub fn retire(&self) -> io::Result<()> {
-        self._vm.lock().unwrap_or_else(|e| e.into_inner())
-            .retire(std::time::Duration::from_secs(10), std::time::Duration::from_secs(10))
+        self._vm.lock().unwrap_or_else(|e| e.into_inner()).retire(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10),
+        )
     }
 
     #[cfg(test)]
@@ -1040,10 +1331,16 @@ impl VmLink {
 
     #[cfg(test)]
     pub(super) fn interrupted_layer(&self, blob: &Path) -> io::Result<()> {
-        self.call(|out| Msg::LayerBegin(LayerBegin {
+        self.call(
+            |out| {
+                Msg::LayerBegin(LayerBegin {
             digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             size: 1,
-        }).encode(out), Some((File::open(blob)?, 1))).map(|_| ())
+        }).encode(out)
+            },
+            Some((File::open(blob)?, 1)),
+        )
+        .map(|_| ())
     }
 
     /// Waits for the guest to stop after `shutdown`, and forces it if it has
@@ -1082,7 +1379,10 @@ fn started(r: Reply) -> io::Result<(u32, bool)> {
 /// 8, 16 ms, then every 25 ms. Most volumes fill within the first few; a
 /// big one is noticed within 25 ms of being done.
 fn await_backoff() -> impl Iterator<Item = std::time::Duration> {
-    [0, 1, 2, 4, 8, 16].into_iter().chain(std::iter::repeat(25)).map(std::time::Duration::from_millis)
+    [0, 1, 2, 4, 8, 16]
+        .into_iter()
+        .chain(std::iter::repeat(25))
+        .map(std::time::Duration::from_millis)
 }
 
 /// Asks (`ask` sends `AwaitStart`) until the agent says the root is in
@@ -1091,7 +1391,10 @@ fn await_backoff() -> impl Iterator<Item = std::time::Duration> {
 /// with the child's own reason, and sends no `Exited`), or the VM stopped.
 /// No lock is held while it sleeps: `call` takes and lets go of its own for
 /// each ask.
-fn wait_started(mut ask: impl FnMut() -> io::Result<Reply>, mut sleep: impl FnMut(std::time::Duration)) -> io::Result<()> {
+fn wait_started(
+    mut ask: impl FnMut() -> io::Result<Reply>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> io::Result<()> {
     for pause in await_backoff() {
         if !pause.is_zero() {
             sleep(pause);
@@ -1114,13 +1417,20 @@ fn read_exact_blocking(fd: std::os::fd::RawFd, mut buf: &mut [u8]) -> io::Result
             continue;
         }
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
         }
         let e = io::Error::last_os_error();
         match e.kind() {
             io::ErrorKind::Interrupted => continue,
             io::ErrorKind::WouldBlock => {
-                let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 // SAFETY: one valid pollfd; wakes on incoming bytes or SHUT_RDWR/EOF.
                 let ready = unsafe { libc::poll(&mut pfd, 1, -1) };
                 if ready < 0 {
@@ -1155,33 +1465,81 @@ mod tests {
     #[test]
     fn a_starting_container_is_asked_about_until_its_root_is_in_place() {
         use std::time::Duration;
-        let ms = |v: &[u64]| v.iter().map(|&m| Duration::from_millis(m)).collect::<Vec<_>>();
-        assert_eq!(await_backoff().take(9).collect::<Vec<_>>(), ms(&[0, 1, 2, 4, 8, 16, 25, 25, 25]));
+        let ms = |v: &[u64]| {
+            v.iter()
+                .map(|&m| Duration::from_millis(m))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            await_backoff().take(9).collect::<Vec<_>>(),
+            ms(&[0, 1, 2, 4, 8, 16, 25, 25, 25])
+        );
         // Starting twice, then in place: three asks, the first at once.
-        let mut answers = vec![Reply::Started(7, false), Reply::Started(7, true), Reply::Started(7, true)];
+        let mut answers = vec![
+            Reply::Started(7, false),
+            Reply::Started(7, true),
+            Reply::Started(7, true),
+        ];
         let (mut asks, mut slept) = (0, Vec::new());
-        assert!(wait_started(|| { asks += 1; Ok(answers.pop().unwrap()) }, |d| slept.push(d)).is_ok());
+        assert!(
+            wait_started(
+                || {
+                    asks += 1;
+                    Ok(answers.pop().unwrap())
+                },
+                |d| slept.push(d)
+            )
+            .is_ok()
+        );
         assert_eq!((asks, slept), (3, ms(&[1, 2])));
         // An error (the child failed before its root was ready, the VM
         // stopped) ends the wait and fails the start with it.
-        let mut answers = vec![Err(io::Error::other("run c1: mount /payload: No space left on device")), Ok(Reply::Started(7, true))];
+        let mut answers = vec![
+            Err(io::Error::other(
+                "run c1: mount /payload: No space left on device",
+            )),
+            Ok(Reply::Started(7, true)),
+        ];
         let mut asks = 0;
-        let e = wait_started(|| { asks += 1; answers.pop().unwrap() }, |_| {}).unwrap_err();
-        assert_eq!((asks, e.to_string().as_str()), (2, "run c1: mount /payload: No space left on device"));
+        let e = wait_started(
+            || {
+                asks += 1;
+                answers.pop().unwrap()
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            (asks, e.to_string().as_str()),
+            (2, "run c1: mount /payload: No space left on device")
+        );
     }
 
     #[test]
     fn a_failed_write_disconnects_before_the_reader_accounts_loss() {
         let (socket, peer) = UnixStream::pair().unwrap();
         socket.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut writer = Writer::new(std::os::fd::OwnedFd::from(socket).into(), std::time::Duration::from_millis(50));
+        let mut writer = Writer::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            std::time::Duration::from_millis(50),
+        );
         writer.out = vec![1];
         let windows = Windows::default();
         assert!(writer.write(&windows, None).is_err());
-        assert!(windows.lock().lost, "a writer failure must publish loss before a start can record an ordinary failure");
-        assert!(!windows.lock().loss_handled, "only the reader owns exit accounting");
+        assert!(
+            windows.lock().lost,
+            "a writer failure must publish loss before a start can record an ordinary failure"
+        );
+        assert!(
+            !windows.lock().loss_handled,
+            "only the reader owns exit accounting"
+        );
         let mut peer = peer;
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "the failed transport is closed in both directions");
+        assert_eq!(
+            peer.read(&mut [0]).unwrap(),
+            0,
+            "the failed transport is closed in both directions"
+        );
     }
 
     /// The agent ends on a frame over its limit (every container with it):
@@ -1194,13 +1552,20 @@ mod tests {
         // Never blocks on a peer that does not read: a request that were
         // sent fills the socket and fails with WouldBlock instead.
         socket.set_nonblocking(true).unwrap();
-        let mut writer = Writer::new(std::os::fd::OwnedFd::from(socket).into(), std::time::Duration::from_millis(50));
+        let mut writer = Writer::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            std::time::Duration::from_millis(50),
+        );
         writer.out = vec![0; kiri_proto::MAX_FRAME + 1];
         let windows = Windows::default();
         let e = writer.write(&windows, None).unwrap_err();
         assert!(e.to_string().contains("too large"), "{e}");
         assert!(!windows.lock().lost, "the link stays");
-        assert_eq!(peer.read(&mut [0; 16]).map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock), "nothing sent");
+        assert_eq!(
+            peer.read(&mut [0; 16]).map_err(|e| e.kind()),
+            Err(io::ErrorKind::WouldBlock),
+            "nothing sent"
+        );
         writer.out = vec![7; 8];
         assert!(writer.write(&windows, None).is_ok());
         peer.set_nonblocking(false).unwrap();
@@ -1213,7 +1578,10 @@ mod tests {
     #[test]
     fn a_request_at_the_agents_frame_limit_fits() {
         let (socket, _peer) = UnixStream::pair().unwrap();
-        let mut writer = Writer::new(std::os::fd::OwnedFd::from(socket).into(), std::time::Duration::from_millis(50));
+        let mut writer = Writer::new(
+            std::os::fd::OwnedFd::from(socket).into(),
+            std::time::Duration::from_millis(50),
+        );
         writer.out = vec![0; kiri_proto::MAX_FRAME];
         assert!(writer.fits().is_ok());
         writer.out.push(0);
@@ -1260,14 +1628,22 @@ mod tests {
         let ch2 = channel.clone();
         let second = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            ch2.call_with(Duration::from_secs(5), false, |o| Msg::StatsRequest.encode(o), None)
+            ch2.call_with(
+                Duration::from_secs(5),
+                false,
+                |o| Msg::StatsRequest.encode(o),
+                None,
+            )
         });
 
         let began = Instant::now();
         let err = channel.call(|o| Msg::Ping(0).encode(o), None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         assert!(began.elapsed() < Duration::from_secs(2));
-        assert!(channel.windows.lock().lost, "timeout must mark windows.lost immediately");
+        assert!(
+            channel.windows.lock().lost,
+            "timeout must mark windows.lost immediately"
+        );
 
         let second_err = second.join().unwrap().unwrap_err();
         assert!(
@@ -1276,8 +1652,15 @@ mod tests {
         );
         assert!(began.elapsed() < Duration::from_secs(2));
         reader_peer.join().unwrap();
-        assert!(channel.windows.is_lost(), "reader finished loss accounting without deadlock");
-        assert_eq!(lost_events.load(Ordering::SeqCst), 1, "Event::Lost emitted exactly once");
+        assert!(
+            channel.windows.is_lost(),
+            "reader finished loss accounting without deadlock"
+        );
+        assert_eq!(
+            lost_events.load(Ordering::SeqCst),
+            1,
+            "Event::Lost emitted exactly once"
+        );
     }
 
     /// Regression test for #948(b): when the socket send buffer is full and
@@ -1321,13 +1704,28 @@ mod tests {
 
         let began = Instant::now();
         let big = vec![b'x'; 256 * 1024];
-        let err = channel.send(|o| Msg::Input { id: "c1", data: &big }.encode(o)).unwrap_err();
+        let err = channel
+            .send(|o| {
+                Msg::Input {
+                    id: "c1",
+                    data: &big,
+                }
+                .encode(o)
+            })
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
-        assert!(began.elapsed() < Duration::from_secs(2), "writer mutex released promptly");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "writer mutex released promptly"
+        );
         assert!(channel.windows.lock().lost, "stalled write marks link lost");
 
         let contender_err = contender.join().unwrap().unwrap_err();
-        assert!(contender_err.to_string().contains("the VM stopped") || contender_err.kind() == io::ErrorKind::TimedOut, "{contender_err}");
+        assert!(
+            contender_err.to_string().contains("the VM stopped")
+                || contender_err.kind() == io::ErrorKind::TimedOut,
+            "{contender_err}"
+        );
         assert!(channel.windows.is_lost(), "reader exited after SHUT_RDWR");
     }
 
@@ -1346,7 +1744,10 @@ mod tests {
         }
         let left = layers.into_inner().unwrap();
         assert_eq!(left.len(), 1);
-        assert_eq!(left.get("sha256:bbb").map(String::as_str), Some("sha256:222"));
+        assert_eq!(
+            left.get("sha256:bbb").map(String::as_str),
+            Some("sha256:222")
+        );
     }
 
     /// Regression test for #1113: while a `RetainLayers` + `Ping` barrier
@@ -1383,7 +1784,10 @@ mod tests {
             let mut out = Vec::new();
             // 1. RetainLayers (no reply) followed by Ping(0) under `call_long`.
             read_frame(&mut peer_file, &mut frame).unwrap();
-            assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::RetainLayers(_))));
+            assert!(matches!(
+                kiri_proto::decode(&frame),
+                Ok(Msg::RetainLayers(_))
+            ));
             read_frame(&mut peer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
             // Simulate slow work taking 3x `fast_timeout` (150 ms > 50 ms).
@@ -1420,7 +1824,10 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(15));
         let stats_reply = channel.call(|o| Msg::StatsRequest.encode(o), None).unwrap();
-        assert!(matches!(stats_reply, Reply::Stats(_)), "concurrent fast call must succeed: {stats_reply:?}");
+        assert!(
+            matches!(stats_reply, Reply::Stats(_)),
+            "concurrent fast call must succeed: {stats_reply:?}"
+        );
         assert!(matches!(gc_handle.join().unwrap().unwrap(), Reply::Pong));
         let _keep_peer_open = guest.join().unwrap();
         assert!(!channel.windows.lock().lost, "link must remain connected");
@@ -1477,7 +1884,10 @@ mod tests {
         }
 
         let reply = channel.call(|o| Msg::Ping(99).encode(o), None).unwrap();
-        assert!(matches!(reply, Reply::Pong), "expected Pong in lockstep, got {reply:?}");
+        assert!(
+            matches!(reply, Reply::Pong),
+            "expected Pong in lockstep, got {reply:?}"
+        );
         let _keep_peer_open = guest.join().unwrap();
         assert!(!channel.windows.lock().lost);
     }

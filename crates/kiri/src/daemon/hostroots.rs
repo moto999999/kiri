@@ -23,12 +23,20 @@ fn path() -> Option<PathBuf> {
 
 /// The roots in `body` (`{"certs": [hex DER…], "distrusted": [hex DER…]}`).
 pub fn parse(body: &Value) -> Host {
-    let list = |k: &str| body[k].as_array().into_iter().flatten().filter_map(Value::as_str);
+    let list = |k: &str| {
+        body[k]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
     Host::from_hex(list("certs"), list("distrusted"))
 }
 
 fn to_json(h: &Host) -> Value {
-    let list = |l: &[rustls::pki_types::CertificateDer<'static>]| l.iter().map(|c| roots::hex(c)).collect::<Vec<_>>();
+    let list = |l: &[rustls::pki_types::CertificateDer<'static>]| {
+        l.iter().map(|c| roots::hex(c)).collect::<Vec<_>>()
+    };
     json!({"certs": list(&h.certs), "distrusted": list(&h.distrusted)})
 }
 
@@ -81,7 +89,11 @@ fn save_to(p: &Path, host: &Host) -> io::Result<()> {
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(bytes)?;
     f.sync_all()
@@ -139,7 +151,10 @@ mod tests {
 
         assert_eq!(host.certs.len(), 1);
         assert_eq!(host.distrusted[0].as_ref(), &[0x30, 0x02, 0x0a, 0x0b]);
-        assert_eq!(to_json(&host), json!({"certs": ["3001"], "distrusted": ["30020a0b"]}));
+        assert_eq!(
+            to_json(&host),
+            json!({"certs": ["3001"], "distrusted": ["30020a0b"]})
+        );
     }
 
     #[test]
@@ -166,10 +181,17 @@ mod tests {
             .env(CHILD, &d)
             .output()
             .unwrap();
-        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stdout));
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
         for i in 0..3 {
             let f = d.join(format!("host-roots-{i}.json.tmp"));
-            assert_eq!(std::fs::metadata(&f).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -181,8 +203,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let fifo = d.join("host-roots.json");
-        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-        assert!(read_kept(&fifo).unwrap_err().to_string().contains("regular"));
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            read_kept(&fifo)
+                .unwrap_err()
+                .to_string()
+                .contains("regular")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -207,7 +240,10 @@ mod tests {
         // symlink with a 0600 regular file without modifying the victim.
         let host = parse(&json!({"certs": ["3002"], "distrusted": []}));
         save_to(&link, &host).unwrap();
-        assert_eq!(std::fs::read_to_string(&victim).unwrap(), r#"{"certs":["3001"],"distrusted":[]}"#);
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            r#"{"certs":["3001"],"distrusted":[]}"#
+        );
         let meta = std::fs::symlink_metadata(&link).unwrap();
         assert!(meta.file_type().is_file());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -221,8 +257,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let f = d.join("host-roots.json");
-        std::fs::write(&f, format!(r#"{{"certs":["{}"],"distrusted":[]}}"#, "00".repeat(64))).unwrap();
-        assert!(read_kept_limit(&f, 64).unwrap_err().to_string().contains("too large"));
+        std::fs::write(
+            &f,
+            format!(r#"{{"certs":["{}"],"distrusted":[]}}"#, "00".repeat(64)),
+        )
+        .unwrap();
+        assert!(
+            read_kept_limit(&f, 64)
+                .unwrap_err()
+                .to_string()
+                .contains("too large")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

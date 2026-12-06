@@ -74,7 +74,9 @@ struct Rec<T> {
 ///
 /// # Safety
 /// `T` must be `libc::passwd` or `libc::group`, and `call` the matching `_r` lookup.
-unsafe fn nss<T>(mut call: impl FnMut(*mut T, *mut c_char, usize, *mut *mut T) -> c_int) -> io::Result<Option<Rec<T>>> {
+unsafe fn nss<T>(
+    mut call: impl FnMut(*mut T, *mut c_char, usize, *mut *mut T) -> c_int,
+) -> io::Result<Option<Rec<T>>> {
     let mut size = 1024;
     loop {
         let mut buf: Vec<c_char> = vec![0; size];
@@ -95,7 +97,11 @@ unsafe fn nss<T>(mut call: impl FnMut(*mut T, *mut c_char, usize, *mut *mut T) -
 
 /// Trusted locations for `getent`: never searched through `PATH` because this
 /// code runs as root in the daemon and in `kiri host-access`.
-const GETENT_PATHS: &[&str] = &["/usr/bin/getent", "/bin/getent", "/run/current-system/sw/bin/getent"];
+const GETENT_PATHS: &[&str] = &[
+    "/usr/bin/getent",
+    "/bin/getent",
+    "/run/current-system/sw/bin/getent",
+];
 
 fn find_getent() -> Option<&'static Path> {
     GETENT_PATHS.iter().map(Path::new).find(|p| p.is_file())
@@ -116,7 +122,11 @@ impl Account {
         }
         // SAFETY: pw_name is a NUL-terminated string in the record's buffer.
         let name = unsafe { CStr::from_ptr(a.rec.pw_name) }.to_owned();
-        Some(Account { name, uid: a.rec.pw_uid, gid: a.rec.pw_gid })
+        Some(Account {
+            name,
+            uid: a.rec.pw_uid,
+            gid: a.rec.pw_gid,
+        })
     }
 }
 
@@ -144,7 +154,11 @@ impl Group {
                 m = m.add(1);
             }
         }
-        Some(Group { name, gid: g.rec.gr_gid, members })
+        Some(Group {
+            name,
+            gid: g.rec.gr_gid,
+            members,
+        })
     }
 }
 
@@ -160,24 +174,35 @@ enum LookupResult<T> {
 
 fn local_account_by_name(name: &CStr) -> io::Result<Option<Account>> {
     // SAFETY: getpwnam_r with a valid C string, a passwd record and a buffer of the stated size.
-    Ok(unsafe { nss(|rec, buf, len, out| libc::getpwnam_r(name.as_ptr(), rec, buf, len, out)) }?.and_then(|a| Account::from_rec(&a)))
+    Ok(
+        unsafe { nss(|rec, buf, len, out| libc::getpwnam_r(name.as_ptr(), rec, buf, len, out)) }?
+            .and_then(|a| Account::from_rec(&a)),
+    )
 }
 
 fn local_group_by_name(name: &CStr) -> io::Result<Option<Group>> {
     // SAFETY: getgrnam_r with a valid C string, a group record and a buffer of the stated size.
-    Ok(unsafe { nss(|rec, buf, len, out| libc::getgrnam_r(name.as_ptr(), rec, buf, len, out)) }?.and_then(|g| Group::from_rec(&g)))
+    Ok(
+        unsafe { nss(|rec, buf, len, out| libc::getgrnam_r(name.as_ptr(), rec, buf, len, out)) }?
+            .and_then(|g| Group::from_rec(&g)),
+    )
 }
 
 fn local_account_by_uid(uid: u32) -> io::Result<Option<Account>> {
     // SAFETY: getpwuid_r with a passwd record and a buffer of the stated size.
-    Ok(unsafe { nss(|rec, buf, len, out| libc::getpwuid_r(uid, rec, buf, len, out)) }?.and_then(|a| Account::from_rec(&a)))
+    Ok(
+        unsafe { nss(|rec, buf, len, out| libc::getpwuid_r(uid, rec, buf, len, out)) }?
+            .and_then(|a| Account::from_rec(&a)),
+    )
 }
 
 fn account_by_uid_detailed(uid: u32) -> io::Result<LookupResult<Account>> {
     if let Some(a) = local_account_by_uid(uid)? {
         return Ok(LookupResult::Found(a));
     }
-    let Some(program) = find_getent() else { return Ok(LookupResult::NotFound) };
+    let Some(program) = find_getent() else {
+        return Ok(LookupResult::NotFound);
+    };
     let key = uid.to_string();
     match getent_account_lookup_with(program, key.as_bytes(), GETENT_TIMEOUT, GETENT_MAX_STDOUT)? {
         LookupResult::Found(a) if a.uid == uid => Ok(LookupResult::Found(a)),
@@ -197,7 +222,10 @@ fn account_by_uid(uid: u32) -> io::Result<Option<Account>> {
 fn account_by_name(name: &CStr) -> io::Result<Option<Account>> {
     match local_account_by_name(name)? {
         Some(a) => Ok(Some(a)),
-        None => Ok(getent_account(name.to_bytes())?.and_then(|a| match_account_name(name.to_bytes(), a))),
+        None => {
+            Ok(getent_account(name.to_bytes())?
+                .and_then(|a| match_account_name(name.to_bytes(), a)))
+        }
     }
 }
 
@@ -208,11 +236,17 @@ fn valid_key(key: &[u8]) -> bool {
 /// Whether `strtoul(key, &end, 10)` in the C locale would consume all of `key`
 /// as a numeric id rather than a name (`"0"`, `"+0"`, `" 0"`, `" -0"`, etc.).
 fn is_numeric_key(key: &[u8]) -> bool {
-    let Some(start) = key.iter().position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)) else {
+    let Some(start) = key
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c))
+    else {
         return false;
     };
     let rest = &key[start..];
-    let digits = rest.strip_prefix(b"+").or_else(|| rest.strip_prefix(b"-")).unwrap_or(rest);
+    let digits = rest
+        .strip_prefix(b"+")
+        .or_else(|| rest.strip_prefix(b"-"))
+        .unwrap_or(rest);
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
@@ -293,13 +327,26 @@ impl GetentDb {
 /// `db` is a closed enum (`passwd`, `group`, `initgroups`) and every element of
 /// `keys` is validated against empty or dash-prefixed values so no option flag
 /// can be injected without needing `"--"` (which `musl-utils` `getent` rejects).
-fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration, max_bytes: usize) -> io::Result<GetentRaw> {
+fn exec_getent(
+    program: &Path,
+    db: GetentDb,
+    keys: &[&OsStr],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<GetentRaw> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
-    if keys.is_empty() || keys.iter().any(|a| a.as_bytes().is_empty() || a.as_bytes()[0] == b'-') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid getent argument"));
+    if keys.is_empty()
+        || keys
+            .iter()
+            .any(|a| a.as_bytes().is_empty() || a.as_bytes()[0] == b'-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid getent argument",
+        ));
     }
 
     let mut cmd = Command::new(program);
@@ -349,10 +396,20 @@ fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration,
         if now >= deadline {
             drop(stdout);
             kill_and_reap(&mut child);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("getent timed out after {}ms", timeout.as_millis())));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("getent timed out after {}ms", timeout.as_millis()),
+            ));
         }
-        let rem_ms = deadline.saturating_duration_since(now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let rem_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         // SAFETY: `pfd` points to one valid `pollfd` struct.
         let ready = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
         if ready < 0 {
@@ -367,7 +424,10 @@ fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration,
         if ready == 0 {
             drop(stdout);
             kill_and_reap(&mut child);
-            return Err(io::Error::new(io::ErrorKind::TimedOut, format!("getent timed out after {}ms", timeout.as_millis())));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("getent timed out after {}ms", timeout.as_millis()),
+            ));
         }
         loop {
             match stdout.read(&mut chunk) {
@@ -379,7 +439,10 @@ fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration,
                     if out.len().saturating_add(n) > max_bytes {
                         drop(stdout);
                         kill_and_reap(&mut child);
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "getent output exceeded size limit"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "getent output exceeded size limit",
+                        ));
                     }
                     out.extend_from_slice(&chunk[..n]);
                 }
@@ -401,7 +464,10 @@ fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     kill_and_reap(&mut child);
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, format!("getent timed out after {}ms", timeout.as_millis())));
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("getent timed out after {}ms", timeout.as_millis()),
+                    ));
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -415,7 +481,12 @@ fn exec_getent(program: &Path, db: GetentDb, keys: &[&OsStr], timeout: Duration,
 
 /// Looks up one `passwd` record via `getent`, distinguishing exit 2 (absent or
 /// directory unavailable) from missing `getent` binary or invalid key.
-fn getent_account_lookup_with(program: &Path, key: &[u8], timeout: Duration, max_bytes: usize) -> io::Result<LookupResult<Account>> {
+fn getent_account_lookup_with(
+    program: &Path,
+    key: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<LookupResult<Account>> {
     if !valid_key(key) {
         return Ok(LookupResult::NotFound);
     }
@@ -425,9 +496,20 @@ fn getent_account_lookup_with(program: &Path, key: &[u8], timeout: Duration, max
         GetentRaw::Ran(status, stdout) => match status.code() {
             Some(0) => passwd_line(&stdout)
                 .map(LookupResult::Found)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected getent passwd output for {}", String::from_utf8_lossy(key)))),
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected getent passwd output for {}",
+                            String::from_utf8_lossy(key)
+                        ),
+                    )
+                }),
             Some(2) => Ok(LookupResult::UnavailableOrNotFound),
-            _ => Err(io::Error::other(format!("getent passwd {}: {status}", String::from_utf8_lossy(key)))),
+            _ => Err(io::Error::other(format!(
+                "getent passwd {}: {status}",
+                String::from_utf8_lossy(key)
+            ))),
         },
     }
 }
@@ -437,7 +519,9 @@ fn getent_account_lookup_with(program: &Path, key: &[u8], timeout: Duration, max
 /// lookups read /etc/passwd alone and can't load the system's NSS modules
 /// (#349). `getent` uses them. Ok(None): no such account, or no getent.
 fn getent_account(key: &[u8]) -> io::Result<Option<Account>> {
-    let Some(program) = find_getent() else { return Ok(None) };
+    let Some(program) = find_getent() else {
+        return Ok(None);
+    };
     getent_account_with(program, key)
 }
 
@@ -445,7 +529,12 @@ fn getent_account_with(program: &Path, key: &[u8]) -> io::Result<Option<Account>
     getent_account_with_limits(program, key, GETENT_TIMEOUT, GETENT_MAX_STDOUT)
 }
 
-fn getent_account_with_limits(program: &Path, key: &[u8], timeout: Duration, max_bytes: usize) -> io::Result<Option<Account>> {
+fn getent_account_with_limits(
+    program: &Path,
+    key: &[u8],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<Option<Account>> {
     match getent_account_lookup_with(program, key, timeout, max_bytes)? {
         LookupResult::Found(a) => Ok(Some(a)),
         LookupResult::NotFound | LookupResult::UnavailableOrNotFound => Ok(None),
@@ -465,7 +554,12 @@ fn parse_passwd_lines(text: &[u8]) -> io::Result<Vec<Account>> {
     let trimmed = text.strip_suffix(b"\n").unwrap_or(text);
     let mut out = Vec::new();
     for raw in trimmed.split(|&b| b == b'\n') {
-        let account = passwd_line(raw).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "unexpected getent passwd output"))?;
+        let account = passwd_line(raw).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected getent passwd output",
+            )
+        })?;
         out.push(account);
     }
     Ok(out)
@@ -474,39 +568,66 @@ fn parse_passwd_lines(text: &[u8]) -> io::Result<Vec<Account>> {
 /// Queries a batch of non-numeric account names in one `getent passwd` call,
 /// falling back to single-key queries if a non-glibc `getent` rejects or
 /// ignores extra keys.
-fn getent_accounts_batch_with(program: &Path, keys: &[&CStr], timeout: Duration, max_bytes: usize) -> io::Result<BatchAccounts> {
+fn getent_accounts_batch_with(
+    program: &Path,
+    keys: &[&CStr],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<BatchAccounts> {
     if keys.is_empty() {
         return Ok(BatchAccounts::default());
     }
-    let args: Vec<&OsStr> = keys.iter().map(|k| OsStr::from_bytes(k.to_bytes())).collect();
+    let args: Vec<&OsStr> = keys
+        .iter()
+        .map(|k| OsStr::from_bytes(k.to_bytes()))
+        .collect();
     match exec_getent(program, GetentDb::Passwd, &args, timeout, max_bytes)? {
         GetentRaw::NoBinary => Ok(BatchAccounts::default()),
         GetentRaw::Ran(status, stdout) => match status.code() {
             Some(0) => {
                 let accounts = parse_passwd_lines(&stdout)?;
                 if accounts.is_empty() || accounts.len() > keys.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected getent passwd batch output"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected getent passwd batch output",
+                    ));
                 }
                 if keys.len() > 1 && accounts.len() < keys.len() {
                     return getent_accounts_individually(program, keys, timeout, max_bytes);
                 }
-                Ok(BatchAccounts { accounts, unresolved: 0 })
+                Ok(BatchAccounts {
+                    accounts,
+                    unresolved: 0,
+                })
             }
             Some(2) => {
                 let accounts = parse_passwd_lines(&stdout)?;
                 if accounts.len() > keys.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected getent passwd batch output"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected getent passwd batch output",
+                    ));
                 }
                 let unresolved = keys.len().saturating_sub(accounts.len()).max(1);
-                Ok(BatchAccounts { accounts, unresolved })
+                Ok(BatchAccounts {
+                    accounts,
+                    unresolved,
+                })
             }
-            Some(1) if keys.len() > 1 => getent_accounts_individually(program, keys, timeout, max_bytes),
+            Some(1) if keys.len() > 1 => {
+                getent_accounts_individually(program, keys, timeout, max_bytes)
+            }
             _ => Err(io::Error::other(format!("getent passwd batch: {status}"))),
         },
     }
 }
 
-fn getent_accounts_individually(program: &Path, keys: &[&CStr], timeout: Duration, max_bytes: usize) -> io::Result<BatchAccounts> {
+fn getent_accounts_individually(
+    program: &Path,
+    keys: &[&CStr],
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<BatchAccounts> {
     let mut out = BatchAccounts::default();
     for k in keys {
         match getent_account_lookup_with(program, k.to_bytes(), timeout, max_bytes)? {
@@ -521,7 +642,9 @@ fn getent_accounts_individually(program: &Path, keys: &[&CStr], timeout: Duratio
 /// A group resolved through NSS (`getent group`), returning `Ok(None)` only
 /// when no `getent` binary exists so the caller can fall back to `/etc/group`.
 fn getent_group_lookup(key: &[u8]) -> io::Result<Option<LookupResult<Group>>> {
-    let Some(program) = find_getent() else { return Ok(None) };
+    let Some(program) = find_getent() else {
+        return Ok(None);
+    };
     getent_group_lookup_with(program, key)
 }
 
@@ -530,14 +653,31 @@ fn getent_group_lookup_with(program: &Path, key: &[u8]) -> io::Result<Option<Loo
         return Ok(Some(LookupResult::NotFound));
     }
     let keys = [OsStr::from_bytes(key)];
-    match exec_getent(program, GetentDb::Group, &keys, GETENT_TIMEOUT, GETENT_MAX_STDOUT)? {
+    match exec_getent(
+        program,
+        GetentDb::Group,
+        &keys,
+        GETENT_TIMEOUT,
+        GETENT_MAX_STDOUT,
+    )? {
         GetentRaw::NoBinary => Ok(None),
         GetentRaw::Ran(status, stdout) => match status.code() {
             Some(0) => group_line(&stdout)
                 .map(|g| Some(LookupResult::Found(g)))
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected getent group output for {}", String::from_utf8_lossy(key)))),
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected getent group output for {}",
+                            String::from_utf8_lossy(key)
+                        ),
+                    )
+                }),
             Some(2) => Ok(Some(LookupResult::UnavailableOrNotFound)),
-            _ => Err(io::Error::other(format!("getent group {}: {status}", String::from_utf8_lossy(key)))),
+            _ => Err(io::Error::other(format!(
+                "getent group {}: {status}",
+                String::from_utf8_lossy(key)
+            ))),
         },
     }
 }
@@ -569,11 +709,19 @@ enum InitgroupsResult {
 /// Checks supplementary group memberships through NSS (`getent initgroups`),
 /// covering directory memberships that are not written into /etc/group.
 fn initgroups_has_detailed(user: &CStr, gid: u32) -> io::Result<InitgroupsResult> {
-    let Some(program) = find_getent() else { return Ok(InitgroupsResult::NotMember) };
+    let Some(program) = find_getent() else {
+        return Ok(InitgroupsResult::NotMember);
+    };
     initgroups_has_detailed_with_limits(program, user, gid, GETENT_TIMEOUT, GETENT_MAX_STDOUT)
 }
 
-fn initgroups_has_detailed_with_limits(program: &Path, user: &CStr, gid: u32, timeout: Duration, max_bytes: usize) -> io::Result<InitgroupsResult> {
+fn initgroups_has_detailed_with_limits(
+    program: &Path,
+    user: &CStr,
+    gid: u32,
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<InitgroupsResult> {
     let key = user.to_bytes();
     if !valid_key(key) {
         return Ok(InitgroupsResult::NotMember);
@@ -583,15 +731,29 @@ fn initgroups_has_detailed_with_limits(program: &Path, user: &CStr, gid: u32, ti
         GetentRaw::NoBinary => Ok(InitgroupsResult::NotMember),
         GetentRaw::Ran(status, stdout) => match status.code() {
             Some(0) => {
-                let gids = initgroups_line(&stdout, key)
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("unexpected getent initgroups output for {}", user.to_string_lossy())))?;
-                Ok(if gids.contains(&gid) { InitgroupsResult::Member } else { InitgroupsResult::NotMember })
+                let gids = initgroups_line(&stdout, key).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "unexpected getent initgroups output for {}",
+                            user.to_string_lossy()
+                        ),
+                    )
+                })?;
+                Ok(if gids.contains(&gid) {
+                    InitgroupsResult::Member
+                } else {
+                    InitgroupsResult::NotMember
+                })
             }
             // 1: database unknown (non-glibc getent).
             Some(1) => Ok(InitgroupsResult::NotMember),
             // 2: no such key or NSS temporarily unavailable.
             Some(2) => Ok(InitgroupsResult::UnavailableOrNotFound),
-            _ => Err(io::Error::other(format!("getent initgroups {}: {status}", user.to_string_lossy()))),
+            _ => Err(io::Error::other(format!(
+                "getent initgroups {}: {status}",
+                user.to_string_lossy()
+            ))),
         },
     }
 }
@@ -602,8 +764,17 @@ fn initgroups_has_with(program: &Path, user: &CStr, gid: u32) -> io::Result<bool
 }
 
 #[cfg(test)]
-fn initgroups_has_with_limits(program: &Path, user: &CStr, gid: u32, timeout: Duration, max_bytes: usize) -> io::Result<bool> {
-    Ok(initgroups_has_detailed_with_limits(program, user, gid, timeout, max_bytes)? == InitgroupsResult::Member)
+fn initgroups_has_with_limits(
+    program: &Path,
+    user: &CStr,
+    gid: u32,
+    timeout: Duration,
+    max_bytes: usize,
+) -> io::Result<bool> {
+    Ok(
+        initgroups_has_detailed_with_limits(program, user, gid, timeout, max_bytes)?
+            == InitgroupsResult::Member,
+    )
 }
 
 /// `name:password:uid:gid:gecos:dir:shell`, the single line of `getent passwd`.
@@ -646,7 +817,10 @@ fn initgroups_line(text: &[u8], expected_user: &[u8]) -> Option<Vec<u32>> {
         return None;
     }
     let mut gids = Vec::new();
-    for tok in rest.split(|b| matches!(b, b' ' | b'\t')).filter(|s| !s.is_empty()) {
+    for tok in rest
+        .split(|b| matches!(b, b' ' | b'\t'))
+        .filter(|s| !s.is_empty())
+    {
         gids.push(parse_initgroups_gid(tok)?);
     }
     Some(gids)
@@ -661,7 +835,8 @@ fn group_by_name_with(
     // `[SUCCESS=merge]` are honored. Fall back to static `getgrnam_r` only
     // when no `getent` binary exists.
     match getent_lookup(name.to_bytes())? {
-        Some(LookupResult::Found(g)) => Ok(match_group_name(name.to_bytes(), g).map_or(LookupResult::NotFound, LookupResult::Found)),
+        Some(LookupResult::Found(g)) => Ok(match_group_name(name.to_bytes(), g)
+            .map_or(LookupResult::NotFound, LookupResult::Found)),
         Some(other) => Ok(other),
         None => Ok(local_lookup(name)?.map_or(LookupResult::NotFound, LookupResult::Found)),
     }
@@ -674,7 +849,10 @@ fn group_by_name_detailed(name: &CStr) -> io::Result<LookupResult<Group>> {
 fn group_by_name(name: &CStr) -> io::Result<Group> {
     match group_by_name_detailed(name)? {
         LookupResult::Found(g) => Ok(g),
-        LookupResult::NotFound | LookupResult::UnavailableOrNotFound => Err(io::Error::new(io::ErrorKind::NotFound, format!("no group {}", name.to_string_lossy()))),
+        LookupResult::NotFound | LookupResult::UnavailableOrNotFound => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no group {}", name.to_string_lossy()),
+        )),
     }
 }
 
@@ -684,7 +862,10 @@ fn c_name(s: &str) -> io::Result<CString> {
 
 fn group_members(group: &CStr) -> io::Result<Vec<String>> {
     let g = group_by_name(group)?;
-    Ok(g.members.iter().map(|n| n.to_string_lossy().into_owned()).collect())
+    Ok(g.members
+        .iter()
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect())
 }
 
 /// The users in `group` by name (its member list, not primary-group users).
@@ -694,7 +875,8 @@ pub fn members(group: &str) -> io::Result<Vec<String>> {
 
 /// A group's numeric id.
 pub fn group_gid(group: &OsStr) -> io::Result<u32> {
-    let name = CString::new(group.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let name =
+        CString::new(group.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     Ok(group_by_name(&name)?.gid)
 }
 
@@ -707,13 +889,16 @@ pub fn uid(user: &str) -> Option<u32> {
 /// Resolves an account by name and returns its canonical name from the user
 /// database (which may differ in case or domain suffix for directory accounts).
 pub fn account_name(user: &str) -> io::Result<Option<String>> {
-    let Ok(name) = c_name(user) else { return Ok(None) };
+    let Ok(name) = c_name(user) else {
+        return Ok(None);
+    };
     match account_by_name(&name)? {
-        Some(a) => a
-            .name
-            .into_string()
-            .map(Some)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF-8 account name for {user}"))),
+        Some(a) => a.name.into_string().map(Some).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("non-UTF-8 account name for {user}"),
+            )
+        }),
         None => Ok(None),
     }
 }
@@ -743,7 +928,9 @@ fn resolve_members(group: &Group) -> io::Result<ResolvedMembers> {
             None => Ok(BatchAccounts::default()),
         },
         |name| match program {
-            Some(p) => getent_account_lookup_with(p, name.to_bytes(), GETENT_TIMEOUT, GETENT_MAX_STDOUT),
+            Some(p) => {
+                getent_account_lookup_with(p, name.to_bytes(), GETENT_TIMEOUT, GETENT_MAX_STDOUT)
+            }
             None => Ok(LookupResult::NotFound),
         },
     )
@@ -763,7 +950,12 @@ fn resolve_members_with(
         }
     }
     if unique.len() > MAX_ACL_MEMBERS {
-        return Ok(ResolvedMembers { uids: Vec::new(), directory_members: 0, unresolved: 0, oversized: true });
+        return Ok(ResolvedMembers {
+            uids: Vec::new(),
+            directory_members: 0,
+            unresolved: 0,
+            oversized: true,
+        });
     }
 
     let mut uids = Vec::new();
@@ -808,11 +1000,19 @@ fn resolve_members_with(
 
     uids.sort_unstable();
     uids.dedup();
-    Ok(ResolvedMembers { uids, directory_members, unresolved, oversized: false })
+    Ok(ResolvedMembers {
+        uids,
+        directory_members,
+        unresolved,
+        oversized: false,
+    })
 }
 
 #[cfg(test)]
-fn uids_of_with(group: &Group, lookup: impl Fn(&CStr) -> io::Result<Option<Account>>) -> io::Result<Vec<u32>> {
+fn uids_of_with(
+    group: &Group,
+    lookup: impl Fn(&CStr) -> io::Result<Option<Account>>,
+) -> io::Result<Vec<u32>> {
     let mut out = Vec::new();
     for name in &group.members {
         if let Some(a) = lookup(name)? {
@@ -847,9 +1047,21 @@ fn peer_uid(conn: &UnixStream) -> io::Result<u32> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the output pointers are valid and the buffer is the stated size.
-    let r = unsafe { libc::getsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
     if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
-        return Err(if r != 0 { io::Error::last_os_error() } else { io::Error::new(io::ErrorKind::InvalidData, "short peer credentials") });
+        return Err(if r != 0 {
+            io::Error::last_os_error()
+        } else {
+            io::Error::new(io::ErrorKind::InvalidData, "short peer credentials")
+        });
     }
     Ok(cred.uid)
 }
@@ -859,7 +1071,11 @@ fn parse_status_groups(status: &str) -> Vec<u32> {
     status
         .lines()
         .find_map(|l| l.strip_prefix("Groups:"))
-        .map(|line| line.split_whitespace().filter_map(|tok| tok.parse::<u32>().ok()).collect())
+        .map(|line| {
+            line.split_whitespace()
+                .filter_map(|tok| tok.parse::<u32>().ok())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -882,7 +1098,13 @@ fn read_proc_file_at(dir_fd: std::os::fd::RawFd, name: &CStr) -> Option<String> 
     use std::io::Read;
     use std::os::fd::FromRawFd;
     // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
-    let raw = unsafe { libc::openat(dir_fd, name.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW) };
+    let raw = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
     if raw < 0 {
         return None;
     }
@@ -911,7 +1133,15 @@ impl PinnedPeer {
         let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         // SAFETY: valid output pointers and buffer length.
-        let r = unsafe { libc::getsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        let r = unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
         if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() || cred.pid <= 0 {
             return None;
         }
@@ -927,7 +1157,12 @@ impl PinnedPeer {
         }
         let proc_path = CString::new(format!("/proc/{}", cred.pid)).ok()?;
         // SAFETY: valid NUL-terminated path; pins the `/proc/<pid>` directory inode.
-        let raw_dir = unsafe { libc::open(proc_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+        let raw_dir = unsafe {
+            libc::open(
+                proc_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
         if raw_dir < 0 {
             return None;
         }
@@ -1011,7 +1246,13 @@ fn member_of_with(
         uid,
         &g,
         |u| Ok(lookup(u)?.map_or(LookupResult::NotFound, LookupResult::Found)),
-        |n, gid| Ok(if initgroups(n, gid)? { InitgroupsResult::Member } else { InitgroupsResult::NotMember }),
+        |n, gid| {
+            Ok(if initgroups(n, gid)? {
+                InitgroupsResult::Member
+            } else {
+                InitgroupsResult::NotMember
+            })
+        },
     )?;
     Ok(m == Membership::Allowed)
 }
@@ -1033,7 +1274,13 @@ struct FileStamp {
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(path).ok()?;
-    Some(FileStamp { dev: m.dev(), ino: m.ino(), len: m.len(), mtime_sec: m.mtime(), mtime_nsec: m.mtime_nsec() })
+    Some(FileStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime_sec: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1080,7 +1327,11 @@ impl<'a> LookupGuard<'a> {
     fn finish(mut self, res: &io::Result<bool>) {
         self.finished = true;
         let mut state = self.gate.lookup.lock().unwrap_or_else(|e| e.into_inner());
-        Gate::insert_recent(&mut state.recent, self.uid, CachedDecision::from_result(res));
+        Gate::insert_recent(
+            &mut state.recent,
+            self.uid,
+            CachedDecision::from_result(res),
+        );
         state.in_flight.remove(&self.uid);
         state.active = state.active.saturating_sub(1);
         self.waiter.notify_all();
@@ -1151,7 +1402,10 @@ enum PeerSubject {
     /// host account at connect time (#127). Retains `uid` so sweeps re-verify
     /// both group GID validity (with `DIRECTORY_MISS_GRACE`) and host user
     /// absence.
-    ContainerGroup { uid: u32, gid: u32 },
+    ContainerGroup {
+        uid: u32,
+        gid: u32,
+    },
 }
 
 /// Who may use the engine's socket: root, the account the daemon runs as, and
@@ -1192,13 +1446,18 @@ pub struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.gate.open.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+        self.gate
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
 impl Gate {
     pub fn new(sockets: &[&Path], group: &OsStr) -> io::Result<Arc<Gate>> {
-        let group = CString::new(group.as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let group = CString::new(group.as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         // SAFETY: geteuid cannot fail.
         let owner = unsafe { libc::geteuid() };
         Ok(Arc::new(Gate {
@@ -1222,7 +1481,11 @@ impl Gate {
         self.group.to_string_lossy()
     }
 
-    fn insert_recent(recent: &mut HashMap<u32, (CachedDecision, Instant)>, uid: u32, decision: CachedDecision) {
+    fn insert_recent(
+        recent: &mut HashMap<u32, (CachedDecision, Instant)>,
+        uid: u32,
+        decision: CachedDecision,
+    ) {
         recent.retain(|_, (_, at)| at.elapsed() < RECHECK);
         if recent.len() >= MAX_RECENT_ENTRIES
             && !recent.contains_key(&uid)
@@ -1238,8 +1501,14 @@ impl Gate {
         Self::insert_recent(&mut state.recent, uid, decision);
     }
 
-    fn store_group_cache(&self, stamp: Option<FileStamp>, at: Instant, result: Result<LookupResult<Group>, (io::ErrorKind, String)>) {
-        *self.group_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedGroup { stamp, at, result });
+    fn store_group_cache(
+        &self,
+        stamp: Option<FileStamp>,
+        at: Instant,
+        result: Result<LookupResult<Group>, (io::ErrorKind, String)>,
+    ) {
+        *self.group_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(CachedGroup { stamp, at, result });
     }
 
     fn cached_group(&self) -> io::Result<LookupResult<Group>> {
@@ -1301,10 +1570,16 @@ impl Gate {
             }
             if state.active >= MAX_CONCURRENT_LOOKUPS {
                 if state.waiting >= MAX_WAITING_LOOKUPS {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent access checks"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "too many concurrent access checks",
+                    ));
                 }
                 state.waiting += 1;
-                state = self.lookup_slot.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self
+                    .lookup_slot
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
                 state.waiting -= 1;
                 continue;
             }
@@ -1313,7 +1588,12 @@ impl Gate {
             state.active += 1;
             drop(state);
 
-            let guard = LookupGuard { gate: self, uid, waiter, finished: false };
+            let guard = LookupGuard {
+                gate: self,
+                uid,
+                waiter,
+                finished: false,
+            };
             let res = check(uid);
             guard.finish(&res);
             return res;
@@ -1325,7 +1605,15 @@ impl Gate {
     fn tick(&self, state: &mut AclState) {
         let now = Instant::now();
         let stamp = file_stamp(Path::new(ETC_GROUP));
-        self.tick_with(state, now, stamp, || group_by_name_detailed(&self.group), member_of_detailed, resolve_members, |uids| self.set_all(uids));
+        self.tick_with(
+            state,
+            now,
+            stamp,
+            || group_by_name_detailed(&self.group),
+            member_of_detailed,
+            resolve_members,
+            |uids| self.set_all(uids),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1339,13 +1627,21 @@ impl Gate {
         resolve: impl Fn(&Group) -> io::Result<ResolvedMembers>,
         write_acl: impl Fn(&[u32]) -> io::Result<()>,
     ) {
-        let connected = !self.open.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        let connected = !self
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let stamp_changed = state.etc_group_stamp != stamp;
 
         // Avoid idle `getent` forks when nobody is connected, `/etc/group` is
         // unchanged, and no unresolved directory members need fast retry.
         if !connected && !stamp_changed && state.initialized() && !state.fast_retry() {
-            let interval = if state.has_directory || state.has_unresolved { IDLE_DIRECTORY_REFRESH } else { IDLE_LOCAL_NSS_REFRESH };
+            let interval = if state.has_directory || state.has_unresolved {
+                IDLE_DIRECTORY_REFRESH
+            } else {
+                IDLE_LOCAL_NSS_REFRESH
+            };
             if let Some(last) = state.last_group_fetch
                 && now.saturating_duration_since(last) < interval
             {
@@ -1364,18 +1660,24 @@ impl Gate {
                     if uid == 0 || uid == self.owner {
                         return Ok(Membership::Allowed);
                     }
-                    let g = group.as_ref().map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                    let g = group
+                        .as_ref()
+                        .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
                     check_member(uid, g)
                 },
                 |uid, gid| {
-                    let g = group.as_ref().map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
+                    let g = group
+                        .as_ref()
+                        .map_err(|e| io::Error::new(e.kind(), e.to_string()))?;
                     match g {
                         LookupResult::Found(found) if found.gid == gid => {
                             // Re-verify `uid` is still not a revoked host account
                             // (e.g., if NSS recovered after an ambiguous connect-time miss).
                             match account_by_uid_detailed(uid)? {
                                 LookupResult::Found(_) => check_member(uid, g),
-                                LookupResult::NotFound | LookupResult::UnavailableOrNotFound => Ok(Membership::Allowed),
+                                LookupResult::NotFound | LookupResult::UnavailableOrNotFound => {
+                                    Ok(Membership::Allowed)
+                                }
                             }
                         }
                         LookupResult::Found(_) | LookupResult::NotFound => Ok(Membership::Revoked),
@@ -1421,7 +1723,10 @@ impl Gate {
                 // ACL on a single transient outage; clear only after grace.
                 state.has_unresolved = true;
                 state.unresolved_streak = state.unresolved_streak.saturating_add(1);
-                let shrinking = state.uids.as_ref().is_some_and(|prev| prev.iter().any(|u| !closed_uids.contains(u)));
+                let shrinking = state
+                    .uids
+                    .as_ref()
+                    .is_some_and(|prev| prev.iter().any(|u| !closed_uids.contains(u)));
                 if shrinking {
                     state.shrink_streak = state.shrink_streak.saturating_add(1);
                 } else {
@@ -1462,7 +1767,10 @@ impl Gate {
                     || names_changed
                     || !closed_uids.is_empty()
                     || state.fast_retry()
-                    || ((state.has_directory || state.has_unresolved) && state.last_resolve.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_DIRECTORY_REFRESH));
+                    || ((state.has_directory || state.has_unresolved)
+                        && state.last_resolve.is_none_or(|t| {
+                            now.saturating_duration_since(t) >= IDLE_DIRECTORY_REFRESH
+                        }));
 
                 if !refresh_due {
                     return;
@@ -1485,7 +1793,11 @@ impl Gate {
                         let _ = write_acl(&[]);
                     }
                     if !state.warned_skip {
-                        crate::diag::warn!("socket access list skipped: group exceeds access list limit; using group permissions", group = self.name(), members = now_names.len());
+                        crate::diag::warn!(
+                            "socket access list skipped: group exceeds access list limit; using group permissions",
+                            group = self.name(),
+                            members = now_names.len()
+                        );
                         state.warned_skip = true;
                     }
                     state.names = Some(now_names.clone());
@@ -1503,7 +1815,10 @@ impl Gate {
                 }
 
                 let shrinking = resolved.unresolved > 0
-                    && state.uids.as_ref().is_some_and(|prev| prev.iter().any(|u| !closed_uids.contains(u) && !resolved.uids.contains(u)));
+                    && state.uids.as_ref().is_some_and(|prev| {
+                        prev.iter()
+                            .any(|u| !closed_uids.contains(u) && !resolved.uids.contains(u))
+                    });
                 if shrinking {
                     state.shrink_streak = state.shrink_streak.saturating_add(1);
                 } else {
@@ -1512,7 +1827,11 @@ impl Gate {
 
                 let effective_uids = if shrinking && state.shrink_streak < DIRECTORY_MISS_GRACE {
                     if let Some(prev) = &state.uids {
-                        let mut merged: Vec<u32> = prev.iter().copied().filter(|u| !closed_uids.contains(u)).collect();
+                        let mut merged: Vec<u32> = prev
+                            .iter()
+                            .copied()
+                            .filter(|u| !closed_uids.contains(u))
+                            .collect();
                         merged.extend(resolved.uids.iter().copied());
                         merged.sort_unstable();
                         merged.dedup();
@@ -1533,7 +1852,10 @@ impl Gate {
 
                 match write_acl(&effective_uids) {
                     Ok(()) => {
-                        crate::diag::info!("socket access list written", members = effective_uids.len());
+                        crate::diag::info!(
+                            "socket access list written",
+                            members = effective_uids.len()
+                        );
                         state.names = Some(now_names);
                         state.uids = Some(effective_uids);
                         state.skipped_for_names = None;
@@ -1545,7 +1867,11 @@ impl Gate {
                     Err(e) if acl_too_large(&e) => {
                         let _ = write_acl(&[]);
                         if !state.warned_skip {
-                            crate::diag::warn!("socket access list skipped: filesystem access list limit reached; using group permissions", group = self.name(), error = e);
+                            crate::diag::warn!(
+                                "socket access list skipped: filesystem access list limit reached; using group permissions",
+                                group = self.name(),
+                                error = e
+                            );
                             state.warned_skip = true;
                         }
                         state.names = Some(now_names.clone());
@@ -1602,10 +1928,18 @@ impl Gate {
         pinned: Option<PinnedPeer>,
         is_running_container_cgroup: impl FnOnce(&str) -> bool,
     ) -> Option<Seat> {
-        let uid = match pinned.as_ref().map(|p| Ok(p.uid)).unwrap_or_else(|| peer_uid(conn)) {
+        let uid = match pinned
+            .as_ref()
+            .map(|p| Ok(p.uid))
+            .unwrap_or_else(|| peer_uid(conn))
+        {
             Ok(u) => u,
             Err(e) => {
-                crate::diag::warn!("socket connection refused: access check failed", group = self.name(), error = e);
+                crate::diag::warn!(
+                    "socket connection refused: access check failed",
+                    group = self.name(),
+                    error = e
+                );
                 return None;
             }
         };
@@ -1614,16 +1948,28 @@ impl Gate {
             Ok(false) => match self.container_group_subject(pinned, is_running_container_cgroup) {
                 Ok(Some(sub)) => sub,
                 Ok(None) => {
-                    crate::diag::warn!("socket connection refused: user is not in the access group", group = self.name(), uid = uid);
+                    crate::diag::warn!(
+                        "socket connection refused: user is not in the access group",
+                        group = self.name(),
+                        uid = uid
+                    );
                     return None;
                 }
                 Err(e) => {
-                    crate::diag::warn!("socket connection refused: access check failed", group = self.name(), error = e);
+                    crate::diag::warn!(
+                        "socket connection refused: access check failed",
+                        group = self.name(),
+                        error = e
+                    );
                     return None;
                 }
             },
             Err(e) => {
-                crate::diag::warn!("socket connection refused: access check failed", group = self.name(), error = e);
+                crate::diag::warn!(
+                    "socket connection refused: access check failed",
+                    group = self.name(),
+                    error = e
+                );
                 return None;
             }
         };
@@ -1632,7 +1978,10 @@ impl Gate {
 
     fn uid_absent_throttled(&self, uid: u32) -> io::Result<bool> {
         {
-            let mut cache = self.container_uid_absent.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = self
+                .container_uid_absent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             cache.retain(|_, (_, at)| at.elapsed() < RECHECK);
             if let Some(&(absent, _)) = cache.get(&uid) {
                 return Ok(absent);
@@ -1644,10 +1993,16 @@ impl Gate {
             let mut state = self.lookup.lock().unwrap_or_else(|e| e.into_inner());
             while state.active >= MAX_CONCURRENT_LOOKUPS {
                 if state.waiting >= MAX_WAITING_LOOKUPS {
-                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "too many concurrent access checks"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "too many concurrent access checks",
+                    ));
                 }
                 state.waiting += 1;
-                state = self.lookup_slot.wait(state).unwrap_or_else(|e| e.into_inner());
+                state = self
+                    .lookup_slot
+                    .wait(state)
+                    .unwrap_or_else(|e| e.into_inner());
                 state.waiting -= 1;
             }
             state.active += 1;
@@ -1662,7 +2017,10 @@ impl Gate {
             LookupResult::NotFound | LookupResult::UnavailableOrNotFound => true,
             LookupResult::Found(_) => false,
         };
-        let mut cache = self.container_uid_absent.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = self
+            .container_uid_absent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MAX_RECENT_ENTRIES
             && !cache.contains_key(&uid)
             && let Some(&oldest) = cache.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| k)
@@ -1679,26 +2037,43 @@ impl Gate {
         is_running_container_cgroup: impl FnOnce(&str) -> bool,
     ) -> io::Result<Option<PeerSubject>> {
         let Some(peer) = pinned else { return Ok(None) };
-        let LookupResult::Found(group) = self.cached_group()? else { return Ok(None) };
+        let LookupResult::Found(group) = self.cached_group()? else {
+            return Ok(None);
+        };
         if !peer.holds_gid(group.gid) || !is_running_container_cgroup(&peer.cgroup) {
             return Ok(None);
         }
         if !self.uid_absent_throttled(peer.uid)? {
             return Ok(None);
         }
-        Ok(Some(PeerSubject::ContainerGroup { uid: peer.uid, gid: group.gid }))
+        Ok(Some(PeerSubject::ContainerGroup {
+            uid: peer.uid,
+            gid: group.gid,
+        }))
     }
 
-    fn admit_with(self: &Arc<Self>, conn: &UnixStream, check: impl Fn(u32) -> io::Result<bool>) -> Option<Seat> {
+    fn admit_with(
+        self: &Arc<Self>,
+        conn: &UnixStream,
+        check: impl Fn(u32) -> io::Result<bool>,
+    ) -> Option<Seat> {
         let checked = peer_uid(conn).and_then(|uid| Ok((uid, check(uid)?)));
         let uid = match checked {
             Ok((uid, true)) => uid,
             Ok((uid, false)) => {
-                crate::diag::warn!("socket connection refused: user is not in the access group", group = self.name(), uid = uid);
+                crate::diag::warn!(
+                    "socket connection refused: user is not in the access group",
+                    group = self.name(),
+                    uid = uid
+                );
                 return None;
             }
             Err(e) => {
-                crate::diag::warn!("socket connection refused: access check failed", group = self.name(), error = e);
+                crate::diag::warn!(
+                    "socket connection refused: access check failed",
+                    group = self.name(),
+                    error = e
+                );
                 return None;
             }
         };
@@ -1714,8 +2089,14 @@ impl Gate {
             }
         };
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.open.lock().unwrap_or_else(|e| e.into_inner()).insert(id, (subject, keep));
-        Some(Seat { gate: self.clone(), id })
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (subject, keep));
+        Some(Seat {
+            gate: self.clone(),
+            id,
+        })
     }
 
     #[cfg(test)]
@@ -1732,7 +2113,13 @@ impl Gate {
         check_user: impl Fn(u32) -> io::Result<Membership>,
         check_container: impl Fn(u32, u32) -> io::Result<Membership>,
     ) -> HashSet<u32> {
-        let subjects: HashSet<PeerSubject> = self.open.lock().unwrap_or_else(|e| e.into_inner()).values().map(|(s, _)| *s).collect();
+        let subjects: HashSet<PeerSubject> = self
+            .open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .map(|(s, _)| *s)
+            .collect();
         let host_uids: HashSet<u32> = subjects
             .iter()
             .filter_map(|s| match s {
@@ -1744,18 +2131,30 @@ impl Gate {
         let mut removed_uids = HashSet::new();
         let mut removed_container_uids = HashSet::new();
         let mut failed = None;
-        self.misses.lock().unwrap_or_else(|e| e.into_inner()).retain(|u, _| host_uids.contains(u));
-        self.container_misses.lock().unwrap_or_else(|e| e.into_inner()).retain(|s, _| subjects.contains(s));
+        self.misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|u, _| host_uids.contains(u));
+        self.container_misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|s, _| subjects.contains(s));
 
         for subject in subjects {
             match subject {
                 PeerSubject::HostUser(uid) => match check_user(uid) {
                     Ok(Membership::Allowed) => {
-                        self.misses.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
+                        self.misses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&uid);
                         self.remember_decision(uid, CachedDecision::Allowed);
                     }
                     Ok(Membership::Revoked) => {
-                        self.misses.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
+                        self.misses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&uid);
                         self.remember_decision(uid, CachedDecision::Denied);
                         removed_subjects.insert(subject);
                         removed_uids.insert(uid);
@@ -1775,21 +2174,36 @@ impl Gate {
                 },
                 PeerSubject::ContainerGroup { uid, gid } => match check_container(uid, gid) {
                     Ok(Membership::Allowed) => {
-                        self.container_misses.lock().unwrap_or_else(|e| e.into_inner()).remove(&subject);
+                        self.container_misses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&subject);
                     }
                     Ok(Membership::Revoked) => {
-                        self.container_misses.lock().unwrap_or_else(|e| e.into_inner()).remove(&subject);
-                        self.container_uid_absent.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
+                        self.container_misses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&subject);
+                        self.container_uid_absent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&uid);
                         removed_subjects.insert(subject);
                         removed_container_uids.insert(uid);
                     }
                     Ok(Membership::MissingFromDirectory) => {
-                        let mut misses = self.container_misses.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut misses = self
+                            .container_misses
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
                         let count = misses.entry(subject).or_insert(0);
                         *count = count.saturating_add(1);
                         if *count >= DIRECTORY_MISS_GRACE {
                             misses.remove(&subject);
-                            self.container_uid_absent.lock().unwrap_or_else(|e| e.into_inner()).remove(&uid);
+                            self.container_uid_absent
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .remove(&uid);
                             removed_subjects.insert(subject);
                             removed_container_uids.insert(uid);
                         }
@@ -1799,8 +2213,14 @@ impl Gate {
             }
         }
         match failed {
-            Some(e) if !self.failing.swap(true, Ordering::Relaxed) => crate::diag::warn!("access check failed; open connections kept until it works again", group = self.name(), error = e),
-            None if self.failing.swap(false, Ordering::Relaxed) => crate::diag::info!("access check works again", group = self.name()),
+            Some(e) if !self.failing.swap(true, Ordering::Relaxed) => crate::diag::warn!(
+                "access check failed; open connections kept until it works again",
+                group = self.name(),
+                error = e
+            ),
+            None if self.failing.swap(false, Ordering::Relaxed) => {
+                crate::diag::info!("access check works again", group = self.name())
+            }
             _ => {}
         }
         if removed_subjects.is_empty() {
@@ -1808,40 +2228,65 @@ impl Gate {
         }
         // Taken out as they're closed, so a thread that takes a while to
         // notice isn't closed and logged again on every recheck.
-        self.open.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, (subject, conn)| {
-            if !removed_subjects.contains(subject) {
-                return true;
-            }
-            // Ends the connection for every thread using it: reads see the
-            // end, writes fail, as if the client had hung up.
-            let _ = conn.shutdown(Shutdown::Both);
-            false
-        });
+        self.open
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, (subject, conn)| {
+                if !removed_subjects.contains(subject) {
+                    return true;
+                }
+                // Ends the connection for every thread using it: reads see the
+                // end, writes fail, as if the client had hung up.
+                let _ = conn.shutdown(Shutdown::Both);
+                false
+            });
         for uid in removed_uids.iter().chain(removed_container_uids.iter()) {
-            crate::diag::warn!("connections closed: user is no longer in the access group", group = self.name(), uid = uid);
+            crate::diag::warn!(
+                "connections closed: user is no longer in the access group",
+                group = self.name(),
+                uid = uid
+            );
         }
         removed_uids
     }
 
     #[cfg(test)]
     fn sweep_with(&self, check: impl Fn(u32) -> io::Result<bool>) -> usize {
-        self.sweep_membership_with(|uid| check(uid).map(|yes| if yes { Membership::Allowed } else { Membership::Revoked })).len()
+        self.sweep_membership_with(|uid| {
+            check(uid).map(|yes| {
+                if yes {
+                    Membership::Allowed
+                } else {
+                    Membership::Revoked
+                }
+            })
+        })
+        .len()
     }
 
     /// Checks everyone connected every few seconds, and writes the access
     /// list again whenever the group's members change.
     pub fn watch(self: Arc<Self>) -> io::Result<()> {
-        std::thread::Builder::new().name("kiri-access".into()).spawn(move || {
-            // Names unknown at first so tick 1 catches any change after startup;
-            // seed uids from startup grant() so a brief outage right after boot
-            // does not shrink the initial ACL on tick 1.
-            let initial_uids = self.startup_uids.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let mut state = AclState { uids: initial_uids, ..AclState::default() };
-            loop {
-                std::thread::sleep(RECHECK);
-                self.tick(&mut state);
-            }
-        })?;
+        std::thread::Builder::new()
+            .name("kiri-access".into())
+            .spawn(move || {
+                // Names unknown at first so tick 1 catches any change after startup;
+                // seed uids from startup grant() so a brief outage right after boot
+                // does not shrink the initial ACL on tick 1.
+                let initial_uids = self
+                    .startup_uids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut state = AclState {
+                    uids: initial_uids,
+                    ..AclState::default()
+                };
+                loop {
+                    std::thread::sleep(RECHECK);
+                    self.tick(&mut state);
+                }
+            })?;
         Ok(())
     }
 }
@@ -1850,10 +2295,23 @@ impl Gate {
 /// says), each of `uids` (rw), nobody else.
 pub fn set(socket: &Path, uids: &[u32]) -> io::Result<()> {
     let blob = acl(uids);
-    let path = CString::new(socket.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let path = CString::new(socket.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: both strings are valid and NUL-terminated; blob outlives the call.
-    let r = unsafe { libc::setxattr(path.as_ptr(), c"system.posix_acl_access".as_ptr(), blob.as_ptr().cast(), blob.len(), 0) };
-    if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    let r = unsafe {
+        libc::setxattr(
+            path.as_ptr(),
+            c"system.posix_acl_access".as_ptr(),
+            blob.as_ptr().cast(),
+            blob.len(),
+            0,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Best-effort grants a single non-root `uid` (such as `SUDO_UID` when running
@@ -1867,14 +2325,23 @@ pub fn grant_uid(sockets: &[&Path], uid: u32) {
         if let Err(e) = set(socket, &[uid])
             && !unsupported(&e)
         {
-            crate::diag::warn!("socket access list for invoking user not written", uid = uid, path = socket.display(), error = e);
+            crate::diag::warn!(
+                "socket access list for invoking user not written",
+                uid = uid,
+                path = socket.display(),
+                error = e
+            );
         }
     }
 }
 
 /// Writes the access list of every one of `sockets` with `set`, each tried
 /// whatever became of the one before; the first error, if any.
-fn set_each(sockets: &[PathBuf], uids: &[u32], set: impl Fn(&Path, &[u32]) -> io::Result<()>) -> io::Result<()> {
+fn set_each(
+    sockets: &[PathBuf],
+    uids: &[u32],
+    set: impl Fn(&Path, &[u32]) -> io::Result<()>,
+) -> io::Result<()> {
     let mut first = Ok(());
     for s in sockets {
         if let Err(e) = set(s, uids) {
@@ -1942,7 +2409,11 @@ mod tests {
         let written = Mutex::new(Vec::new());
         let r = set_each(&sockets, &[1000], |s, _| {
             written.lock().unwrap().push(s.to_path_buf());
-            if s.ends_with("a.sock") { Err(io::Error::other("no")) } else { Ok(()) }
+            if s.ends_with("a.sock") {
+                Err(io::Error::other("no"))
+            } else {
+                Ok(())
+            }
         });
         assert!(r.is_err());
         assert_eq!(*written.lock().unwrap(), sockets);
@@ -1954,14 +2425,34 @@ mod tests {
         assert_eq!(&b[..4], &[2, 0, 0, 0]);
         let entries: Vec<(u16, u16, u32)> = b[4..]
             .chunks(8)
-            .map(|c| (u16::from_le_bytes([c[0], c[1]]), u16::from_le_bytes([c[2], c[3]]), u32::from_le_bytes([c[4], c[5], c[6], c[7]])))
+            .map(|c| {
+                (
+                    u16::from_le_bytes([c[0], c[1]]),
+                    u16::from_le_bytes([c[2], c[3]]),
+                    u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                )
+            })
             .collect();
-        assert_eq!(entries, vec![(1, 6, u32::MAX), (2, 6, 1000), (2, 6, 1001), (4, 6, u32::MAX), (0x10, 6, u32::MAX), (0x20, 0, u32::MAX)]);
+        assert_eq!(
+            entries,
+            vec![
+                (1, 6, u32::MAX),
+                (2, 6, 1000),
+                (2, 6, 1001),
+                (4, 6, u32::MAX),
+                (0x10, 6, u32::MAX),
+                (0x20, 0, u32::MAX)
+            ]
+        );
     }
 
     #[test]
     fn membership_includes_names_and_primary_group() {
-        let group = Group { name: c"kiri".to_owned(), gid: 100, members: vec![c"alice".to_owned()] };
+        let group = Group {
+            name: c"kiri".to_owned(),
+            gid: 100,
+            members: vec![c"alice".to_owned()],
+        };
         assert!(group_member(c"alice", 1, &group));
         assert!(group_member(c"bob", 100, &group));
         assert!(!group_member(c"bob", 1, &group));
@@ -1980,7 +2471,9 @@ mod tests {
     fn current_users_primary_group_counts() {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let Some(a) = account_by_uid(uid).unwrap() else { return };
+        let Some(a) = account_by_uid(uid).unwrap() else {
+            return;
+        };
         let g = {
             // SAFETY: getgrgid_r with a group record and a buffer of the stated size.
             let gid = a.gid;
@@ -1991,14 +2484,19 @@ mod tests {
         let name = unsafe { CStr::from_ptr(g.rec.gr_name) }.to_owned();
         assert!(member(uid, &name).unwrap());
         assert!(!member(u32::MAX - 7, &name).unwrap(), "no such account");
-        assert!(!member(uid, c"kiri-no-such-group-x").unwrap(), "a deleted group has nobody in it");
+        assert!(
+            !member(uid, c"kiri-no-such-group-x").unwrap(),
+            "a deleted group has nobody in it"
+        );
     }
 
     #[test]
     fn lookups_from_many_threads_agree() {
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let Some(me) = account_by_uid(uid).unwrap() else { return };
+        let Some(me) = account_by_uid(uid).unwrap() else {
+            return;
+        };
         // Asked of getent too, so once rather than in the loop.
         assert!(account_by_uid(u32::MAX - 7).unwrap().is_none());
         std::thread::scope(|s| {
@@ -2022,7 +2520,11 @@ mod tests {
     fn root_and_the_daemons_own_account_need_no_group() {
         let g = gate();
         assert!(g.allowed(0).unwrap());
-        let mut g2 = Gate::new(&[Path::new("/nonexistent")], OsStr::new("kiri-no-such-group-x")).unwrap();
+        let mut g2 = Gate::new(
+            &[Path::new("/nonexistent")],
+            OsStr::new("kiri-no-such-group-x"),
+        )
+        .unwrap();
         Arc::get_mut(&mut g2).unwrap().owner = 4242;
         assert!(g2.allowed(4242).unwrap());
         assert!(!g2.allowed(4243).unwrap(), "anyone else is looked up");
@@ -2033,12 +2535,18 @@ mod tests {
         let g = gate();
         let (a, _b) = UnixStream::pair().unwrap();
         assert!(g.admit_with(&a, |_| Ok(false)).is_none());
-        assert!(g.admit_with(&a, |_| Err(io::Error::other("nss down"))).is_none());
+        assert!(
+            g.admit_with(&a, |_| Err(io::Error::other("nss down")))
+                .is_none()
+        );
         assert!(g.open.lock().unwrap().is_empty());
         let seat = g.admit_with(&a, |_| Ok(true)).unwrap();
         assert_eq!(g.open.lock().unwrap().len(), 1);
         drop(seat);
-        assert!(g.open.lock().unwrap().is_empty(), "a closed connection isn't watched");
+        assert!(
+            g.open.lock().unwrap().is_empty(),
+            "a closed connection isn't watched"
+        );
     }
 
     #[test]
@@ -2061,7 +2569,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         // Removed: the blocked read sees the end, and the client does too.
         assert_eq!(g.sweep_with(|_| Ok(false)), 1);
-        assert_eq!(g.sweep_with(|_| Ok(false)), 0, "closed once, not again on every recheck");
+        assert_eq!(
+            g.sweep_with(|_| Ok(false)),
+            0,
+            "closed once, not again on every recheck"
+        );
         assert_eq!(blocked.join().unwrap(), 0);
         assert_eq!(b.read(&mut [0; 16]).unwrap(), 0);
         assert!((&a).write_all(b"y").is_err());
@@ -2088,7 +2600,11 @@ mod tests {
                     libc::setgroups(0, std::ptr::null());
                     libc::setgid(as_uid);
                     libc::setuid(as_uid);
-                    libc::_exit(if std::os::unix::net::UnixStream::connect(&sock).is_ok() { 0 } else { 1 });
+                    libc::_exit(if std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                        0
+                    } else {
+                        1
+                    });
                 }
                 let mut status = 0;
                 libc::waitpid(pid, &mut status, 0);
@@ -2121,13 +2637,26 @@ mod tests {
         use std::io::Read;
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
-        let run = |args: &[&str]| assert!(Command::new(args[0]).args(&args[1..]).status().unwrap().success(), "{args:?}");
+        let run = |args: &[&str]| {
+            assert!(
+                Command::new(args[0])
+                    .args(&args[1..])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{args:?}"
+            )
+        };
         let _ = Command::new("userdel").arg("kiritest").status();
         let _ = Command::new("groupdel").arg("kiritestg").status();
         run(&["groupadd", "kiritestg"]);
         run(&["useradd", "-M", "-G", "kiritestg", "kiritest"]);
         let who = uid("kiritest").unwrap();
-        assert!(members("kiritestg").unwrap().contains(&"kiritest".to_owned()));
+        assert!(
+            members("kiritestg")
+                .unwrap()
+                .contains(&"kiritest".to_owned())
+        );
 
         let dir = Path::new("/dev/shm").join(format!("kiri-gate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2146,7 +2675,10 @@ mod tests {
             let pid = libc::fork();
             if pid == 0 {
                 // A gid that isn't the test group, so only the list can let it in.
-                if libc::setgroups(0, std::ptr::null()) != 0 || libc::setgid(65534) != 0 || libc::setuid(who) != 0 {
+                if libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setgid(65534) != 0
+                    || libc::setuid(who) != 0
+                {
                     libc::_exit(3);
                 }
                 let code = match std::os::unix::net::UnixStream::connect(&sock) {
@@ -2168,14 +2700,29 @@ mod tests {
 
         run(&["gpasswd", "-d", "kiritest", "kiritestg"]);
         gate.tick(&mut state);
-        assert!(gate.open.lock().unwrap().is_empty(), "removed: their connection is closed");
-        assert_eq!(state.names, Some(vec![]), "and the list is written without them");
+        assert!(
+            gate.open.lock().unwrap().is_empty(),
+            "removed: their connection is closed"
+        );
+        assert_eq!(
+            state.names,
+            Some(vec![]),
+            "and the list is written without them"
+        );
         assert_eq!(state.uids, Some(vec![]), "and the list uids are cleared");
         let mut status = 0;
         // SAFETY: waits for the child forked above.
         unsafe { libc::waitpid(pid, &mut status, 0) };
-        assert_eq!(libc::WEXITSTATUS(status), 0, "the client saw the connection end");
-        assert_eq!(gate.grant().unwrap(), 0, "and the list no longer names them");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "the client saw the connection end"
+        );
+        assert_eq!(
+            gate.grant().unwrap(),
+            0,
+            "and the list no longer names them"
+        );
 
         let _ = Command::new("userdel").arg("kiritest").status();
         let _ = Command::new("groupdel").arg("kiritestg").status();
@@ -2190,10 +2737,24 @@ mod tests {
     /// Accounts only NSS knows (#349) come from getent's passwd line.
     #[test]
     fn getent_lines_read_as_accounts() {
-        let alice = Account { name: c"alice".to_owned(), uid: 5001, gid: 5001 };
-        assert_eq!(passwd_line(b"alice:x:5001:5001:Directory user:/home/alice:/bin/bash\n"), Some(alice));
-        assert_eq!(passwd_line(b"alice@corp.example:*:1916400001:1916400001::/home/alice:/bin/sh").map(|a| a.uid), Some(1_916_400_001));
-        assert_eq!(passwd_line(b"CORP\\alice:x:5002:5002:Room: 101:/home/alice:/bin/sh").map(|a| a.uid), Some(5002));
+        let alice = Account {
+            name: c"alice".to_owned(),
+            uid: 5001,
+            gid: 5001,
+        };
+        assert_eq!(
+            passwd_line(b"alice:x:5001:5001:Directory user:/home/alice:/bin/bash\n"),
+            Some(alice)
+        );
+        assert_eq!(
+            passwd_line(b"alice@corp.example:*:1916400001:1916400001::/home/alice:/bin/sh")
+                .map(|a| a.uid),
+            Some(1_916_400_001)
+        );
+        assert_eq!(
+            passwd_line(b"CORP\\alice:x:5002:5002:Room: 101:/home/alice:/bin/sh").map(|a| a.uid),
+            Some(5002)
+        );
         for bad in [
             &b""[..],
             b"\n",
@@ -2215,9 +2776,20 @@ mod tests {
 
     #[test]
     fn getent_lines_read_as_groups() {
-        let g = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"alice".to_owned(), c"bob@corp.example".to_owned()] };
+        let g = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"alice".to_owned(), c"bob@corp.example".to_owned()],
+        };
         assert_eq!(group_line(b"kiri:x:998:alice,bob@corp.example\n"), Some(g));
-        assert_eq!(group_line(b"kiri:x:998:\n"), Some(Group { name: c"kiri".to_owned(), gid: 998, members: vec![] }));
+        assert_eq!(
+            group_line(b"kiri:x:998:\n"),
+            Some(Group {
+                name: c"kiri".to_owned(),
+                gid: 998,
+                members: vec![]
+            })
+        );
         for bad in [
             &b""[..],
             b"\n",
@@ -2234,11 +2806,20 @@ mod tests {
 
     #[test]
     fn getent_initgroups_lines_match_exact_user_and_gids() {
-        assert_eq!(initgroups_line(b"alice                 65200 1002\n", b"alice"), Some(vec![65200, 1002]));
+        assert_eq!(
+            initgroups_line(b"alice                 65200 1002\n", b"alice"),
+            Some(vec![65200, 1002])
+        );
         assert_eq!(initgroups_line(b"alice\t998\n", b"alice"), Some(vec![998]));
-        assert_eq!(initgroups_line(b"alice                 \n", b"alice"), Some(vec![]));
+        assert_eq!(
+            initgroups_line(b"alice                 \n", b"alice"),
+            Some(vec![])
+        );
         assert_eq!(initgroups_line(b"alice\n", b"alice"), Some(vec![]));
-        assert_eq!(initgroups_line(b"alice@corp.example 998 44\n", b"alice@corp.example"), Some(vec![998, 44]));
+        assert_eq!(
+            initgroups_line(b"alice@corp.example 998 44\n", b"alice@corp.example"),
+            Some(vec![998, 44])
+        );
         for bad in [
             &b""[..],
             b"\n",
@@ -2286,18 +2867,37 @@ mod tests {
         std::fs::write(&prog, script).unwrap();
         std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let alice = Account { name: c"alice".to_owned(), uid: 5001, gid: 5001 };
+        let alice = Account {
+            name: c"alice".to_owned(),
+            uid: 5001,
+            gid: 5001,
+        };
         assert_eq!(getent_account_with(&prog, b"alice").unwrap(), Some(alice));
         assert_eq!(getent_account_with(&prog, b"missing").unwrap(), None);
-        assert_eq!(getent_account_with(&prog, b"badline").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            getent_account_with(&prog, b"badline").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(getent_account_with(&prog, b"err").is_err());
         // Numeric username returning a different account name is rejected by the caller's exact check.
-        assert_eq!(getent_account_with(&prog, b"0").unwrap().filter(|a| a.name.as_c_str() == c"0"), None);
+        assert_eq!(
+            getent_account_with(&prog, b"0")
+                .unwrap()
+                .filter(|a| a.name.as_c_str() == c"0"),
+            None
+        );
 
-        let dirkiri = Group { name: c"dirkiri".to_owned(), gid: 65200, members: vec![c"alice".to_owned(), c"localbob".to_owned()] };
+        let dirkiri = Group {
+            name: c"dirkiri".to_owned(),
+            gid: 65200,
+            members: vec![c"alice".to_owned(), c"localbob".to_owned()],
+        };
         assert_eq!(getent_group_with(&prog, b"dirkiri").unwrap(), Some(dirkiri));
         assert_eq!(getent_group_with(&prog, b"missing").unwrap(), None);
-        assert_eq!(getent_group_with(&prog, b"badline").unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            getent_group_with(&prog, b"badline").unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(getent_group_with(&prog, b"err").is_err());
 
         assert!(initgroups_has_with(&prog, c"alice", 1002).unwrap());
@@ -2305,7 +2905,12 @@ mod tests {
         assert!(!initgroups_has_with(&prog, c"outsider", 1002).unwrap());
         assert!(!initgroups_has_with(&prog, c"unsupported", 1002).unwrap());
         assert!(!initgroups_has_with(&prog, c"missing", 1002).unwrap());
-        assert_eq!(initgroups_has_with(&prog, c"badline", 1002).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            initgroups_has_with(&prog, c"badline", 1002)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(initgroups_has_with(&prog, c"err", 1002).is_err());
 
         // Option-like keys never invoke the helper.
@@ -2325,32 +2930,78 @@ mod tests {
 
     #[test]
     fn member_and_uids_enforce_configured_group_only() {
-        let group = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"local".to_owned(), c"alice".to_owned(), c"ghost".to_owned()] };
+        let group = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![
+                c"local".to_owned(),
+                c"alice".to_owned(),
+                c"ghost".to_owned(),
+            ],
+        };
         let accounts = |uid: u32| -> io::Result<Option<Account>> {
             Ok(match uid {
-                1001 => Some(Account { name: c"local".to_owned(), uid: 1001, gid: 1001 }),
-                5001 => Some(Account { name: c"alice".to_owned(), uid: 5001, gid: 5001 }),
-                5002 => Some(Account { name: c"dirgroup".to_owned(), uid: 5002, gid: 5002 }),
-                5003 => Some(Account { name: c"outsider".to_owned(), uid: 5003, gid: 5003 }),
-                5004 => Some(Account { name: c"primary".to_owned(), uid: 5004, gid: 998 }),
+                1001 => Some(Account {
+                    name: c"local".to_owned(),
+                    uid: 1001,
+                    gid: 1001,
+                }),
+                5001 => Some(Account {
+                    name: c"alice".to_owned(),
+                    uid: 5001,
+                    gid: 5001,
+                }),
+                5002 => Some(Account {
+                    name: c"dirgroup".to_owned(),
+                    uid: 5002,
+                    gid: 5002,
+                }),
+                5003 => Some(Account {
+                    name: c"outsider".to_owned(),
+                    uid: 5003,
+                    gid: 5003,
+                }),
+                5004 => Some(Account {
+                    name: c"primary".to_owned(),
+                    uid: 5004,
+                    gid: 998,
+                }),
                 _ => None,
             })
         };
-        let initgroups = |user: &CStr, gid: u32| -> io::Result<bool> { Ok(user == c"dirgroup" && gid == 998) };
+        let initgroups =
+            |user: &CStr, gid: u32| -> io::Result<bool> { Ok(user == c"dirgroup" && gid == 998) };
 
         assert!(member_of_with(1001, Some(&group), accounts, initgroups).unwrap());
         assert!(member_of_with(5001, Some(&group), accounts, initgroups).unwrap());
         assert!(member_of_with(5002, Some(&group), accounts, initgroups).unwrap());
         assert!(member_of_with(5004, Some(&group), accounts, initgroups).unwrap());
-        assert!(!member_of_with(5003, Some(&group), accounts, initgroups).unwrap(), "non-member refused");
-        assert!(!member_of_with(7777, Some(&group), accounts, initgroups).unwrap(), "unknown uid refused");
-        assert!(!member_of_with(5001, None, accounts, initgroups).unwrap(), "deleted group admits nobody");
+        assert!(
+            !member_of_with(5003, Some(&group), accounts, initgroups).unwrap(),
+            "non-member refused"
+        );
+        assert!(
+            !member_of_with(7777, Some(&group), accounts, initgroups).unwrap(),
+            "unknown uid refused"
+        );
+        assert!(
+            !member_of_with(5001, None, accounts, initgroups).unwrap(),
+            "deleted group admits nobody"
+        );
 
         // uids_of resolves directory members, omits missing accounts, and fails closed on errors.
         let by_name = |name: &CStr| -> io::Result<Option<Account>> {
             Ok(match name.to_bytes() {
-                b"local" => Some(Account { name: c"local".to_owned(), uid: 1001, gid: 1001 }),
-                b"alice" => Some(Account { name: c"alice".to_owned(), uid: 5001, gid: 5001 }),
+                b"local" => Some(Account {
+                    name: c"local".to_owned(),
+                    uid: 1001,
+                    gid: 1001,
+                }),
+                b"alice" => Some(Account {
+                    name: c"alice".to_owned(),
+                    uid: 5001,
+                    gid: 5001,
+                }),
                 _ => None,
             })
         };
@@ -2368,7 +3019,11 @@ mod tests {
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("kiri-access-{tag}-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-access-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -2405,10 +3060,16 @@ mod tests {
                 let rest = line.strip_prefix("export ").unwrap_or(line);
                 let (k, v) = rest.split_once('=').unwrap_or((rest, ""));
                 if k == "LC_ALL" {
-                    assert!(v == "'C'" || v == "C" || v == "\"C\"", "unexpected LC_ALL: {line}");
+                    assert!(
+                        v == "'C'" || v == "C" || v == "\"C\"",
+                        "unexpected LC_ALL: {line}"
+                    );
                     saw_lc_all = true;
                 } else {
-                    assert!(matches!(k, "PWD" | "OLDPWD" | "SHLVL" | "_"), "unexpected inherited env var in getent: {line}");
+                    assert!(
+                        matches!(k, "PWD" | "OLDPWD" | "SHLVL" | "_"),
+                        "unexpected inherited env var in getent: {line}"
+                    );
                 }
             }
             assert!(saw_lc_all, "LC_ALL=C not set in {text}");
@@ -2440,19 +3101,34 @@ mod tests {
         let t0 = Instant::now();
         let err = getent_account_with_limits(&prog, b"hang", limit, GETENT_MAX_STDOUT).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(t0.elapsed() < Duration::from_secs(3), "hung passwd lookup took {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "hung passwd lookup took {:?}",
+            t0.elapsed()
+        );
 
         let t1 = Instant::now();
-        let err = initgroups_has_with_limits(&prog, c"hang", 998, limit, GETENT_MAX_STDOUT).unwrap_err();
+        let err =
+            initgroups_has_with_limits(&prog, c"hang", 998, limit, GETENT_MAX_STDOUT).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(t1.elapsed() < Duration::from_secs(3), "hung initgroups lookup took {:?}", t1.elapsed());
+        assert!(
+            t1.elapsed() < Duration::from_secs(3),
+            "hung initgroups lookup took {:?}",
+            t1.elapsed()
+        );
 
         let t2 = Instant::now();
-        let err = getent_account_with_limits(&prog, b"hang_closed", limit, GETENT_MAX_STDOUT).unwrap_err();
+        let err = getent_account_with_limits(&prog, b"hang_closed", limit, GETENT_MAX_STDOUT)
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(t2.elapsed() < Duration::from_secs(3), "closed-stdout hang took {:?}", t2.elapsed());
+        assert!(
+            t2.elapsed() < Duration::from_secs(3),
+            "closed-stdout hang took {:?}",
+            t2.elapsed()
+        );
 
-        let err = getent_account_with_limits(&prog, b"flood", Duration::from_secs(3), 256).unwrap_err();
+        let err =
+            getent_account_with_limits(&prog, b"flood", Duration::from_secs(3), 256).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2460,20 +3136,47 @@ mod tests {
 
     #[test]
     fn group_by_name_prefers_getent_for_nss_merge_and_override() {
-        let local = Group { name: c"kiri".to_owned(), gid: 100, members: vec![c"local".to_owned()] };
-        let merged = Group { name: c"kiri".to_owned(), gid: 100, members: vec![c"local".to_owned(), c"diralice".to_owned()] };
-        let overridden = Group { name: c"kiri".to_owned(), gid: 200, members: vec![c"sssonly".to_owned()] };
+        let local = Group {
+            name: c"kiri".to_owned(),
+            gid: 100,
+            members: vec![c"local".to_owned()],
+        };
+        let merged = Group {
+            name: c"kiri".to_owned(),
+            gid: 100,
+            members: vec![c"local".to_owned(), c"diralice".to_owned()],
+        };
+        let overridden = Group {
+            name: c"kiri".to_owned(),
+            gid: 200,
+            members: vec![c"sssonly".to_owned()],
+        };
 
         // Merged local + NSS members are preserved when getent is available.
-        let g = group_by_name_with(c"kiri", |_| Ok(Some(LookupResult::Found(merged.clone()))), |_| Ok(Some(local.clone()))).unwrap();
+        let g = group_by_name_with(
+            c"kiri",
+            |_| Ok(Some(LookupResult::Found(merged.clone()))),
+            |_| Ok(Some(local.clone())),
+        )
+        .unwrap();
         assert_eq!(g, LookupResult::Found(merged));
 
         // NSS-first GID and membership override /etc/group when getent is available.
-        let g = group_by_name_with(c"kiri", |_| Ok(Some(LookupResult::Found(overridden.clone()))), |_| Ok(Some(local.clone()))).unwrap();
+        let g = group_by_name_with(
+            c"kiri",
+            |_| Ok(Some(LookupResult::Found(overridden.clone()))),
+            |_| Ok(Some(local.clone())),
+        )
+        .unwrap();
         assert_eq!(g, LookupResult::Found(overridden));
 
         // Exit 2 from getent does not silently override NSS policy with /etc/group.
-        let g = group_by_name_with(c"kiri", |_| Ok(Some(LookupResult::UnavailableOrNotFound)), |_| Ok(Some(local.clone()))).unwrap();
+        let g = group_by_name_with(
+            c"kiri",
+            |_| Ok(Some(LookupResult::UnavailableOrNotFound)),
+            |_| Ok(Some(local.clone())),
+        )
+        .unwrap();
         assert_eq!(g, LookupResult::UnavailableOrNotFound);
 
         // Only when no getent binary exists do we fall back to static getgrnam_r.
@@ -2498,26 +3201,52 @@ mod tests {
              esac\n",
         );
 
-        let canonical = Account { name: c"alice@corp.example".to_owned(), uid: 5001, gid: 5001 };
+        let canonical = Account {
+            name: c"alice@corp.example".to_owned(),
+            uid: 5001,
+            gid: 5001,
+        };
         for query in [&b"alice"[..], b"Alice@corp.example"] {
-            let got = getent_account_with(&prog, query).unwrap().and_then(|a| match_account_name(query, a));
+            let got = getent_account_with(&prog, query)
+                .unwrap()
+                .and_then(|a| match_account_name(query, a));
             assert_eq!(got, Some(canonical.clone()), "{query:?}");
         }
         for numeric in [&b"0"[..], b"+0", b" 0", b" -0"] {
             assert!(is_numeric_key(numeric), "{numeric:?}");
-            let got = getent_account_with(&prog, numeric).unwrap().and_then(|a| match_account_name(numeric, a));
+            let got = getent_account_with(&prog, numeric)
+                .unwrap()
+                .and_then(|a| match_account_name(numeric, a));
             assert_eq!(got, None, "{numeric:?} must not resolve to root");
         }
         assert!(is_numeric_key(b"\t+42"));
         assert!(!is_numeric_key(b"123alice"));
         assert!(!is_numeric_key(b"   "));
 
-        let devops = Group { name: c"devops@corp.example".to_owned(), gid: 65300, members: vec![c"alice@corp.example".to_owned()] };
-        let g = group_by_name_with(c"DevOps", |k| getent_group_lookup_with(&prog, k), |_| Ok(None)).unwrap();
+        let devops = Group {
+            name: c"devops@corp.example".to_owned(),
+            gid: 65300,
+            members: vec![c"alice@corp.example".to_owned()],
+        };
+        let g = group_by_name_with(
+            c"DevOps",
+            |k| getent_group_lookup_with(&prog, k),
+            |_| Ok(None),
+        )
+        .unwrap();
         assert_eq!(g, LookupResult::Found(devops));
         for numeric in [c"0", c"+0", c" 0"] {
-            let g = group_by_name_with(numeric, |k| getent_group_lookup_with(&prog, k), |_| Ok(None)).unwrap();
-            assert_eq!(g, LookupResult::NotFound, "{numeric:?} must not resolve to group root");
+            let g = group_by_name_with(
+                numeric,
+                |k| getent_group_lookup_with(&prog, k),
+                |_| Ok(None),
+            )
+            .unwrap();
+            assert_eq!(
+                g,
+                LookupResult::NotFound,
+                "{numeric:?} must not resolve to group root"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2529,8 +3258,17 @@ mod tests {
             initgroups_line(b"alice -2147483648 -1 -1000 998\n", b"alice"),
             Some(vec![2_147_483_648, u32::MAX, 4_294_966_296, 998])
         );
-        assert_eq!(initgroups_line(b"alice 2147483648 998\n", b"alice"), Some(vec![2_147_483_648, 998]));
-        for bad in [&b"alice -0\n"[..], b"alice -\n", b"alice --1\n", b"alice -2147483649\n", b"alice +998\n"] {
+        assert_eq!(
+            initgroups_line(b"alice 2147483648 998\n", b"alice"),
+            Some(vec![2_147_483_648, 998])
+        );
+        for bad in [
+            &b"alice -0\n"[..],
+            b"alice -\n",
+            b"alice --1\n",
+            b"alice -2147483649\n",
+            b"alice +998\n",
+        ] {
             assert_eq!(initgroups_line(bad, b"alice"), None, "{bad:?}");
         }
 
@@ -2583,11 +3321,25 @@ mod tests {
         let group = Group {
             name: c"kiri".to_owned(),
             gid: 998,
-            members: vec![c"local".to_owned(), c"dir1".to_owned(), c"dir2".to_owned(), c"dir3".to_owned(), c"dir4".to_owned(), c"dir5".to_owned(), c"ghost".to_owned()],
+            members: vec![
+                c"local".to_owned(),
+                c"dir1".to_owned(),
+                c"dir2".to_owned(),
+                c"dir3".to_owned(),
+                c"dir4".to_owned(),
+                c"dir5".to_owned(),
+                c"ghost".to_owned(),
+            ],
         };
         let resolved = resolve_members_with(
             &group,
-            |n| Ok((n == c"local").then(|| Account { name: c"local".to_owned(), uid: 1001, gid: 1001 })),
+            |n| {
+                Ok((n == c"local").then(|| Account {
+                    name: c"local".to_owned(),
+                    uid: 1001,
+                    gid: 1001,
+                }))
+            },
             |chunk| getent_accounts_batch_with(&prog, chunk, GETENT_TIMEOUT, GETENT_MAX_STDOUT),
             |n| getent_account_lookup_with(&prog, n.to_bytes(), GETENT_TIMEOUT, GETENT_MAX_STDOUT),
         )
@@ -2600,7 +3352,13 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 1);
 
         // Groups exceeding MAX_ACL_MEMBERS skip lookups completely and flag oversized.
-        let huge = Group { name: c"corp".to_owned(), gid: 998, members: (0..=MAX_ACL_MEMBERS).map(|i| CString::new(format!("u{i}")).unwrap()).collect() };
+        let huge = Group {
+            name: c"corp".to_owned(),
+            gid: 998,
+            members: (0..=MAX_ACL_MEMBERS)
+                .map(|i| CString::new(format!("u{i}")).unwrap())
+                .collect(),
+        };
         let batch_calls = AtomicU64::new(0);
         let resolved = resolve_members_with(
             &huge,
@@ -2630,9 +3388,23 @@ mod tests {
         let g = gate();
         let mut state = AclState::default();
         let t0 = Instant::now();
-        let stamp = Some(FileStamp { dev: 1, ino: 1, len: 10, mtime_sec: 1, mtime_nsec: 0 });
-        let grp_big = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"u1".to_owned(), c"u2".to_owned(), c"u3".to_owned()] };
-        let grp_small = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"u1".to_owned()] };
+        let stamp = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 10,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+        });
+        let grp_big = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"u1".to_owned(), c"u2".to_owned(), c"u3".to_owned()],
+        };
+        let grp_small = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"u1".to_owned()],
+        };
 
         let resolve_calls = AtomicU64::new(0);
         let writes: Mutex<Vec<Vec<u32>>> = Mutex::default();
@@ -2646,15 +3418,27 @@ mod tests {
             |_, _| Ok(Membership::Allowed),
             |_| {
                 resolve_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(ResolvedMembers { uids: vec![5001, 5002, 5003], directory_members: 3, unresolved: 0, oversized: false })
+                Ok(ResolvedMembers {
+                    uids: vec![5001, 5002, 5003],
+                    directory_members: 3,
+                    unresolved: 0,
+                    oversized: false,
+                })
             },
             |uids| {
                 writes.lock().unwrap().push(uids.to_vec());
-                if uids.len() > 2 { Err(io::Error::from_raw_os_error(libc::ENOSPC)) } else { Ok(()) }
+                if uids.len() > 2 {
+                    Err(io::Error::from_raw_os_error(libc::ENOSPC))
+                } else {
+                    Ok(())
+                }
             },
         );
         assert_eq!(resolve_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(*writes.lock().unwrap(), vec![vec![5001, 5002, 5003], vec![]]);
+        assert_eq!(
+            *writes.lock().unwrap(),
+            vec![vec![5001, 5002, 5003], vec![]]
+        );
 
         // Tick 2 (even after directory refresh interval): unchanged member list does NOT re-resolve or retry.
         g.tick_with(
@@ -2665,18 +3449,33 @@ mod tests {
             |_, _| Ok(Membership::Allowed),
             |_| {
                 resolve_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(ResolvedMembers { uids: vec![5001, 5002, 5003], directory_members: 3, unresolved: 0, oversized: false })
+                Ok(ResolvedMembers {
+                    uids: vec![5001, 5002, 5003],
+                    directory_members: 3,
+                    unresolved: 0,
+                    oversized: false,
+                })
             },
             |uids| {
                 writes.lock().unwrap().push(uids.to_vec());
                 Err(io::Error::from_raw_os_error(libc::ENOSPC))
             },
         );
-        assert_eq!(resolve_calls.load(Ordering::Relaxed), 1, "must not repeat lookups on ENOSPC");
+        assert_eq!(
+            resolve_calls.load(Ordering::Relaxed),
+            1,
+            "must not repeat lookups on ENOSPC"
+        );
         assert_eq!(writes.lock().unwrap().len(), 2);
 
         // Tick 3: group shrinks -> retries and succeeds.
-        let stamp2 = Some(FileStamp { dev: 1, ino: 1, len: 5, mtime_sec: 2, mtime_nsec: 0 });
+        let stamp2 = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 5,
+            mtime_sec: 2,
+            mtime_nsec: 0,
+        });
         g.tick_with(
             &mut state,
             t0 + IDLE_DIRECTORY_REFRESH + Duration::from_secs(3),
@@ -2685,7 +3484,12 @@ mod tests {
             |_, _| Ok(Membership::Allowed),
             |_| {
                 resolve_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(ResolvedMembers { uids: vec![5001], directory_members: 1, unresolved: 0, oversized: false })
+                Ok(ResolvedMembers {
+                    uids: vec![5001],
+                    directory_members: 1,
+                    unresolved: 0,
+                    oversized: false,
+                })
             },
             |uids| {
                 writes.lock().unwrap().push(uids.to_vec());
@@ -2716,7 +3520,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(calls.load(Ordering::Relaxed), 1, "concurrent checks for the same uid must coalesce");
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "concurrent checks for the same uid must coalesce"
+        );
 
         // Lookup errors (e.g. getent timeout) are short-TTL cached too so repeated
         // connection attempts do not spawn a fork storm.
@@ -2735,7 +3543,11 @@ mod tests {
             })
             .unwrap_err();
         assert_eq!(e2.kind(), io::ErrorKind::TimedOut);
-        assert_eq!(err_calls.load(Ordering::Relaxed), 1, "cached error must avoid immediate re-lookup");
+        assert_eq!(
+            err_calls.load(Ordering::Relaxed),
+            1,
+            "cached error must avoid immediate re-lookup"
+        );
     }
 
     #[test]
@@ -2743,9 +3555,25 @@ mod tests {
         let g = gate();
         let mut state = AclState::default();
         let t0 = Instant::now();
-        let stamp1 = Some(FileStamp { dev: 1, ino: 1, len: 100, mtime_sec: 10, mtime_nsec: 0 });
-        let stamp2 = Some(FileStamp { dev: 1, ino: 1, len: 110, mtime_sec: 11, mtime_nsec: 0 });
-        let grp = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"local".to_owned()] };
+        let stamp1 = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 100,
+            mtime_sec: 10,
+            mtime_nsec: 0,
+        });
+        let stamp2 = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 110,
+            mtime_sec: 11,
+            mtime_nsec: 0,
+        });
+        let grp = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"local".to_owned()],
+        };
         let group_fetches = AtomicU64::new(0);
 
         // Initial tick initializes local-only group state.
@@ -2758,7 +3586,14 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
         assert_eq!(group_fetches.load(Ordering::Relaxed), 1);
@@ -2773,10 +3608,21 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
-        assert_eq!(group_fetches.load(Ordering::Relaxed), 1, "idle local tick must not fork getent");
+        assert_eq!(
+            group_fetches.load(Ordering::Relaxed),
+            1,
+            "idle local tick must not fork getent"
+        );
 
         // Changing /etc/group triggers an immediate refresh on the next tick.
         g.tick_with(
@@ -2788,7 +3634,14 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
         assert_eq!(group_fetches.load(Ordering::Relaxed), 2);
@@ -2804,7 +3657,14 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
         assert_eq!(group_fetches.load(Ordering::Relaxed), 3);
@@ -2819,10 +3679,21 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
-        assert_eq!(group_fetches.load(Ordering::Relaxed), 3, "tick after idle refresh must not refork getent");
+        assert_eq!(
+            group_fetches.load(Ordering::Relaxed),
+            3,
+            "tick after idle refresh must not refork getent"
+        );
 
         // Another full IDLE_LOCAL_NSS_REFRESH later, one refresh runs again.
         g.tick_with(
@@ -2834,7 +3705,14 @@ mod tests {
                 Ok(LookupResult::Found(grp.clone()))
             },
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |_| Ok(()),
         );
         assert_eq!(group_fetches.load(Ordering::Relaxed), 4);
@@ -2845,7 +3723,11 @@ mod tests {
         let (a, _b) = UnixStream::pair().unwrap();
         let _seat = g_dir.admit_with(&a, |_| Ok(true)).unwrap();
         let mut dir_state = AclState::default();
-        let dir_grp = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"alice".to_owned()] };
+        let dir_grp = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"alice".to_owned()],
+        };
         let dir_resolves = AtomicU64::new(0);
         for step in 0..=3u32 {
             g_dir.tick_with(
@@ -2856,12 +3738,21 @@ mod tests {
                 |_, _| Ok(Membership::Allowed),
                 |_| {
                     dir_resolves.fetch_add(1, Ordering::Relaxed);
-                    Ok(ResolvedMembers { uids: vec![5001], directory_members: 1, unresolved: 0, oversized: false })
+                    Ok(ResolvedMembers {
+                        uids: vec![5001],
+                        directory_members: 1,
+                        unresolved: 0,
+                        oversized: false,
+                    })
                 },
                 |_| Ok(()),
             );
         }
-        assert_eq!(dir_resolves.load(Ordering::Relaxed), 2, "connected 2s ticks must still refresh directory UIDs after 6s");
+        assert_eq!(
+            dir_resolves.load(Ordering::Relaxed),
+            2,
+            "connected 2s ticks must still refresh directory UIDs after 6s"
+        );
     }
 
     #[test]
@@ -2869,8 +3760,18 @@ mod tests {
         let g = gate();
         let mut state = AclState::default();
         let t0 = Instant::now();
-        let stamp = Some(FileStamp { dev: 1, ino: 1, len: 100, mtime_sec: 1, mtime_nsec: 0 });
-        let grp = Group { name: c"kiri".to_owned(), gid: 998, members: vec![c"local".to_owned(), c"alice".to_owned()] };
+        let stamp = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 100,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+        });
+        let grp = Group {
+            name: c"kiri".to_owned(),
+            gid: 998,
+            members: vec![c"local".to_owned(), c"alice".to_owned()],
+        };
         let writes: Mutex<Vec<Vec<u32>>> = Mutex::default();
 
         // 1. Boot before sssd: alice is unresolved (exit 2); local uid is written, state does not freeze.
@@ -2880,7 +3781,14 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 1, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 1,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
@@ -2896,7 +3804,14 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001, 5001], directory_members: 1, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001, 5001],
+                    directory_members: 1,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
@@ -2912,13 +3827,24 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 1, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 1,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
             },
         );
-        assert_eq!(state.uids, Some(vec![1001, 5001]), "single exit-2 miss must not shrink ACL");
+        assert_eq!(
+            state.uids,
+            Some(vec![1001, 5001]),
+            "single exit-2 miss must not shrink ACL"
+        );
         assert_eq!(writes.lock().unwrap().len(), 2);
 
         // 4. Offline UID reassignment (closed == 0, same group.members): alice now has uid 5099.
@@ -2929,7 +3855,14 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001, 5099], directory_members: 1, unresolved: 0, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001, 5099],
+                    directory_members: 1,
+                    unresolved: 0,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
@@ -2946,14 +3879,25 @@ mod tests {
                 stamp,
                 || Ok(LookupResult::Found(grp.clone())),
                 |_, _| Ok(Membership::Allowed),
-                |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 1, oversized: false }),
+                |_| {
+                    Ok(ResolvedMembers {
+                        uids: vec![1001],
+                        directory_members: 0,
+                        unresolved: 1,
+                        oversized: false,
+                    })
+                },
                 |u| {
                     writes.lock().unwrap().push(u.to_vec());
                     Ok(())
                 },
             );
             if step < DIRECTORY_MISS_GRACE {
-                assert_eq!(state.uids, Some(vec![1001, 5099]), "kept during grace tick {step}");
+                assert_eq!(
+                    state.uids,
+                    Some(vec![1001, 5099]),
+                    "kept during grace tick {step}"
+                );
             }
             t += RECHECK;
         }
@@ -2969,16 +3913,25 @@ mod tests {
 
         // Transient exit-2 misses below DIRECTORY_MISS_GRACE keep the connection open.
         for _ in 1..DIRECTORY_MISS_GRACE {
-            assert!(g.sweep_membership_with(|_| Ok(Membership::MissingFromDirectory)).is_empty());
+            assert!(
+                g.sweep_membership_with(|_| Ok(Membership::MissingFromDirectory))
+                    .is_empty()
+            );
             assert_eq!(g.open.lock().unwrap().len(), 1);
         }
         // Recovery resets the miss streak.
-        assert!(g.sweep_membership_with(|_| Ok(Membership::Allowed)).is_empty());
+        assert!(
+            g.sweep_membership_with(|_| Ok(Membership::Allowed))
+                .is_empty()
+        );
         assert_eq!(g.open.lock().unwrap().len(), 1);
 
         // Consecutive misses reaching DIRECTORY_MISS_GRACE close the connection.
         for _ in 1..DIRECTORY_MISS_GRACE {
-            assert!(g.sweep_membership_with(|_| Ok(Membership::MissingFromDirectory)).is_empty());
+            assert!(
+                g.sweep_membership_with(|_| Ok(Membership::MissingFromDirectory))
+                    .is_empty()
+            );
         }
         let closed = g.sweep_membership_with(|_| Ok(Membership::MissingFromDirectory));
         assert_eq!(closed.len(), 1);
@@ -2987,7 +3940,10 @@ mod tests {
         // Confirmed revocation closes immediately on the first tick.
         let (c, _d) = UnixStream::pair().unwrap();
         let _seat2 = g.admit_with(&c, |_| Ok(true)).unwrap();
-        assert_eq!(g.sweep_membership_with(|_| Ok(Membership::Revoked)).len(), 1);
+        assert_eq!(
+            g.sweep_membership_with(|_| Ok(Membership::Revoked)).len(),
+            1
+        );
         assert!(g.open.lock().unwrap().is_empty());
     }
 
@@ -3001,7 +3957,10 @@ mod tests {
                 if g.lookup.lock().unwrap().waiting >= target {
                     return;
                 }
-                assert!(Instant::now() < deadline, "timed out waiting for {target} lookup_slot waiters");
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for {target} lookup_slot waiters"
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
@@ -3071,7 +4030,9 @@ mod tests {
             *lock.lock().unwrap() = 1;
             cv.notify_all();
         }
-        u5005_started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        u5005_started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap();
 
         {
             let (lock, cv) = &*release_active;
@@ -3079,7 +4040,9 @@ mod tests {
             cv.notify_all();
         }
         let deadline = Instant::now() + Duration::from_secs(3);
-        while (g.lookup.lock().unwrap().active > 1 || g.lookup.lock().unwrap().waiting > 2) && Instant::now() < deadline {
+        while (g.lookup.lock().unwrap().active > 1 || g.lookup.lock().unwrap().waiting > 2)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
 
@@ -3093,7 +4056,11 @@ mod tests {
         if completed.is_err() {
             g.lookup_slot.notify_all();
         }
-        assert_eq!(completed.ok(), Some(true), "distinct uid 5006 waiter must not stay stranded after coalesced waiters drain");
+        assert_eq!(
+            completed.ok(),
+            Some(true),
+            "distinct uid 5006 waiter must not stay stranded after coalesced waiters drain"
+        );
         for h in handles {
             assert!(h.join().unwrap().unwrap());
         }
@@ -3176,7 +4143,11 @@ mod tests {
         if completed2.is_err() {
             g2.lookup_slot.notify_all();
         }
-        assert_eq!(completed2.ok(), Some(true), "distinct uid 6006 waiter must wake when LookupGuard drops on panic");
+        assert_eq!(
+            completed2.ok(),
+            Some(true),
+            "distinct uid 6006 waiter must wake when LookupGuard drops on panic"
+        );
         for h in handles2 {
             h.join().unwrap();
         }
@@ -3188,11 +4159,22 @@ mod tests {
         let g = gate();
         let mut state = AclState::default();
         let mut t = Instant::now();
-        let stamp = Some(FileStamp { dev: 1, ino: 1, len: 100, mtime_sec: 1, mtime_nsec: 0 });
+        let stamp = Some(FileStamp {
+            dev: 1,
+            ino: 1,
+            len: 100,
+            mtime_sec: 1,
+            mtime_nsec: 0,
+        });
         let grp = Group {
             name: c"kiri".to_owned(),
             gid: 998,
-            members: vec![c"local".to_owned(), c"alice".to_owned(), c"bob".to_owned(), c"stale".to_owned()],
+            members: vec![
+                c"local".to_owned(),
+                c"alice".to_owned(),
+                c"bob".to_owned(),
+                c"stale".to_owned(),
+            ],
         };
         let writes: Mutex<Vec<Vec<u32>>> = Mutex::default();
 
@@ -3204,13 +4186,24 @@ mod tests {
                 stamp,
                 || Ok(LookupResult::Found(grp.clone())),
                 |_, _| Ok(Membership::Allowed),
-                |_| Ok(ResolvedMembers { uids: vec![1001, 5001, 5002], directory_members: 2, unresolved: 1, oversized: false }),
+                |_| {
+                    Ok(ResolvedMembers {
+                        uids: vec![1001, 5001, 5002],
+                        directory_members: 2,
+                        unresolved: 1,
+                        oversized: false,
+                    })
+                },
                 |u| {
                     writes.lock().unwrap().push(u.to_vec());
                     Ok(())
                 },
             );
-            t += if step < DIRECTORY_MISS_GRACE { RECHECK } else { IDLE_DIRECTORY_REFRESH };
+            t += if step < DIRECTORY_MISS_GRACE {
+                RECHECK
+            } else {
+                IDLE_DIRECTORY_REFRESH
+            };
         }
         assert_eq!(state.uids, Some(vec![1001, 5001, 5002]));
         assert!(state.unresolved_streak >= DIRECTORY_MISS_GRACE);
@@ -3225,13 +4218,24 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001, 5002], directory_members: 1, unresolved: 2, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001, 5002],
+                    directory_members: 1,
+                    unresolved: 2,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
             },
         );
-        assert_eq!(state.uids, Some(vec![1001, 5001, 5002]), "transient outage must not drop alice on tick 1");
+        assert_eq!(
+            state.uids,
+            Some(vec![1001, 5001, 5002]),
+            "transient outage must not drop alice on tick 1"
+        );
         assert_eq!(state.shrink_streak, 1);
         assert_eq!(writes.lock().unwrap().len(), 1);
 
@@ -3246,14 +4250,23 @@ mod tests {
             |_, _| Ok(Membership::Allowed),
             |_| {
                 recovered_resolves.fetch_add(1, Ordering::Relaxed);
-                Ok(ResolvedMembers { uids: vec![1001, 5001, 5002], directory_members: 2, unresolved: 1, oversized: false })
+                Ok(ResolvedMembers {
+                    uids: vec![1001, 5001, 5002],
+                    directory_members: 2,
+                    unresolved: 1,
+                    oversized: false,
+                })
             },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
             },
         );
-        assert_eq!(recovered_resolves.load(Ordering::Relaxed), 1, "shrink grace must trigger fast 2s retry");
+        assert_eq!(
+            recovered_resolves.load(Ordering::Relaxed),
+            1,
+            "shrink grace must trigger fast 2s retry"
+        );
         assert_eq!(state.shrink_streak, 0);
         assert_eq!(state.uids, Some(vec![1001, 5001, 5002]));
 
@@ -3271,7 +4284,11 @@ mod tests {
                 Ok(())
             },
         );
-        assert_eq!(state.uids, Some(vec![1001, 5001, 5002]), "transient group exit-2 must not wipe ACL");
+        assert_eq!(
+            state.uids,
+            Some(vec![1001, 5001, 5002]),
+            "transient group exit-2 must not wipe ACL"
+        );
         assert_eq!(state.shrink_streak, 1);
         t += RECHECK;
         g.tick_with(
@@ -3280,7 +4297,14 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001, 5001, 5002], directory_members: 2, unresolved: 1, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001, 5001, 5002],
+                    directory_members: 2,
+                    unresolved: 1,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
@@ -3298,18 +4322,33 @@ mod tests {
                 stamp,
                 || Ok(LookupResult::Found(grp.clone())),
                 |_, _| Ok(Membership::Allowed),
-                |_| Ok(ResolvedMembers { uids: vec![1001, 5002], directory_members: 1, unresolved: 2, oversized: false }),
+                |_| {
+                    Ok(ResolvedMembers {
+                        uids: vec![1001, 5002],
+                        directory_members: 1,
+                        unresolved: 2,
+                        oversized: false,
+                    })
+                },
                 |u| {
                     writes.lock().unwrap().push(u.to_vec());
                     Ok(())
                 },
             );
             if step < DIRECTORY_MISS_GRACE {
-                assert_eq!(state.uids, Some(vec![1001, 5001, 5002]), "alice kept during grace tick {step}");
+                assert_eq!(
+                    state.uids,
+                    Some(vec![1001, 5001, 5002]),
+                    "alice kept during grace tick {step}"
+                );
             }
             t += RECHECK;
         }
-        assert_eq!(state.uids, Some(vec![1001, 5002]), "alice dropped after grace expires");
+        assert_eq!(
+            state.uids,
+            Some(vec![1001, 5002]),
+            "alice dropped after grace expires"
+        );
         assert_eq!(state.shrink_streak, 0);
 
         // Next refresh: transient 1-tick miss for bob must still get its own grace window.
@@ -3320,13 +4359,24 @@ mod tests {
             stamp,
             || Ok(LookupResult::Found(grp.clone())),
             |_, _| Ok(Membership::Allowed),
-            |_| Ok(ResolvedMembers { uids: vec![1001], directory_members: 0, unresolved: 3, oversized: false }),
+            |_| {
+                Ok(ResolvedMembers {
+                    uids: vec![1001],
+                    directory_members: 0,
+                    unresolved: 3,
+                    oversized: false,
+                })
+            },
             |u| {
                 writes.lock().unwrap().push(u.to_vec());
                 Ok(())
             },
         );
-        assert_eq!(state.uids, Some(vec![1001, 5002]), "bob must get a fresh grace window after alice was dropped");
+        assert_eq!(
+            state.uids,
+            Some(vec![1001, 5002]),
+            "bob must get a fresh grace window after alice was dropped"
+        );
         assert_eq!(state.shrink_streak, 1);
     }
 
@@ -3337,20 +4387,59 @@ mod tests {
         assert!(!status_groups_contain(status, 999));
         assert!(status_euid_matches(status, 54321));
         assert!(!status_euid_matches(status, 1000));
-        assert!(exec_getent(Path::new("/usr/bin/getent"), GetentDb::Passwd, &[OsStr::new("-V")], Duration::from_secs(1), 1024).is_err());
+        assert!(
+            exec_getent(
+                Path::new("/usr/bin/getent"),
+                GetentDb::Passwd,
+                &[OsStr::new("-V")],
+                Duration::from_secs(1),
+                1024
+            )
+            .is_err()
+        );
 
         let g = gate();
         let (a, _b) = UnixStream::pair().unwrap();
-        let _seat = g.track_seat(&a, PeerSubject::ContainerGroup { uid: 54321, gid: 998 }).unwrap();
+        let _seat = g
+            .track_seat(
+                &a,
+                PeerSubject::ContainerGroup {
+                    uid: 54321,
+                    gid: 998,
+                },
+            )
+            .unwrap();
         // Matching GID keeps the container connection open across sweeps.
-        assert!(g.sweep_subjects_with(|_| unreachable!(), |u, gid| Ok(if u == 54321 && gid == 998 { Membership::Allowed } else { Membership::Revoked })).is_empty());
+        assert!(
+            g.sweep_subjects_with(
+                |_| unreachable!(),
+                |u, gid| Ok(if u == 54321 && gid == 998 {
+                    Membership::Allowed
+                } else {
+                    Membership::Revoked
+                })
+            )
+            .is_empty()
+        );
         assert_eq!(g.open.lock().unwrap().len(), 1);
         // Transient directory exit-2 misses honor DIRECTORY_MISS_GRACE before closing.
         for _ in 1..DIRECTORY_MISS_GRACE {
-            assert!(g.sweep_subjects_with(|_| unreachable!(), |_, _| Ok(Membership::MissingFromDirectory)).is_empty());
+            assert!(
+                g.sweep_subjects_with(
+                    |_| unreachable!(),
+                    |_, _| Ok(Membership::MissingFromDirectory)
+                )
+                .is_empty()
+            );
             assert_eq!(g.open.lock().unwrap().len(), 1);
         }
-        assert!(g.sweep_subjects_with(|_| unreachable!(), |_, _| Ok(Membership::MissingFromDirectory)).is_empty());
+        assert!(
+            g.sweep_subjects_with(
+                |_| unreachable!(),
+                |_, _| Ok(Membership::MissingFromDirectory)
+            )
+            .is_empty()
+        );
         assert!(g.open.lock().unwrap().is_empty());
     }
 }

@@ -49,7 +49,9 @@ impl Context {
         let (Some(user), Some(role), Some(kind), Some(level)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return Err(format!("invalid SELinux context {raw:?}: expected user:role:type:level"));
+            return Err(format!(
+                "invalid SELinux context {raw:?}: expected user:role:type:level"
+            ));
         };
         validate_ident("user", user)?;
         validate_ident("role", role)?;
@@ -66,7 +68,11 @@ impl Context {
 
 impl std::fmt::Display for Context {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}:{}:{}", self.user, self.role, self.kind, self.level)
+        write!(
+            f,
+            "{}:{}:{}:{}",
+            self.user, self.role, self.kind, self.level
+        )
     }
 }
 
@@ -124,7 +130,13 @@ pub fn shared_from_mount(mount_label: &str) -> Option<String> {
         return None;
     }
     let ctx = Context::parse(mount_label).ok()?;
-    Some(Context { level: "s0".to_owned(), ..ctx }.to_string())
+    Some(
+        Context {
+            level: "s0".to_owned(),
+            ..ctx
+        }
+        .to_string(),
+    )
 }
 
 /// For `docker info`'s `SecurityOptions`, worded as Docker Engine words it.
@@ -153,7 +165,9 @@ pub fn guest_shared_line(label: &str) -> String {
 pub fn validate_ident(what: &str, val: &str) -> Result<(), String> {
     if val.is_empty()
         || val.len() > 128
-        || !val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(format!("invalid SELinux {what} {val:?}"));
     }
@@ -167,7 +181,9 @@ pub fn validate_ident(what: &str, val: &str) -> Result<(), String> {
 pub fn validate_level(val: &str) -> Result<(), String> {
     if val.is_empty()
         || val.len() > 128
-        || !val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'-'))
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'-'))
         || val.starts_with([':', ',', '-'])
         || val.ends_with([':', ',', '-'])
         || val.split(':').any(str::is_empty)
@@ -202,15 +218,23 @@ impl LabelOpts {
 pub fn parse_label_opts(security_opt: &[String]) -> Result<LabelOpts, String> {
     let mut out = LabelOpts::default();
     for raw in security_opt {
-        let Some(rest) = raw.strip_prefix("label=").or_else(|| raw.strip_prefix("label:")) else {
+        let Some(rest) = raw
+            .strip_prefix("label=")
+            .or_else(|| raw.strip_prefix("label:"))
+        else {
             continue;
         };
         if rest == "disable" {
-            out = LabelOpts { disabled: true, ..LabelOpts::default() };
+            out = LabelOpts {
+                disabled: true,
+                ..LabelOpts::default()
+            };
             continue;
         }
         let Some((key, val)) = rest.split_once(':') else {
-            return Err(format!("invalid --security-opt label option {raw:?}: expected disable or user/role/type/level/filetype:<value>"));
+            return Err(format!(
+                "invalid --security-opt label option {raw:?}: expected disable or user/role/type/level/filetype:<value>"
+            ));
         };
         match key {
             "user" => {
@@ -282,7 +306,9 @@ impl McsPool {
     fn next_u64(&mut self) -> u64 {
         if self.seed == 0 {
             use std::hash::{BuildHasher, Hasher};
-            let h = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            let h = std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish();
             self.seed = if h == 0 { 0x9e37_79b9_7f4a_7c15 } else { h };
         }
         // SplitMix64 step for fast uniform category probing.
@@ -403,8 +429,9 @@ pub fn release_container_labels(process_label: &str, mount_label: &str) {
 /// disabled or the container's `MountLabel` is empty).
 pub fn relabel_active(security_opt: &[String], unconfined_by_mode: bool, host: &Host) -> bool {
     host.confines()
-        && parse_label_opts(security_opt)
-            .is_ok_and(|opts| !opts.disabled && (!unconfined_by_mode || opts.has_process_override()))
+        && parse_label_opts(security_opt).is_ok_and(|opts| {
+            !opts.disabled && (!unconfined_by_mode || opts.has_process_override())
+        })
 }
 
 /// Whether `:z` / `:Z` bind-mount relabelling will run on [`host()`].
@@ -436,7 +463,10 @@ pub fn labels_for_in(
         None => (pool.alloc()?, true),
     };
     let pcon = Context {
-        user: opts.user.clone().unwrap_or_else(|| policy.process.user.clone()),
+        user: opts
+            .user
+            .clone()
+            .unwrap_or_else(|| policy.process.user.clone()),
         role: opts.role.unwrap_or_else(|| policy.process.role.clone()),
         kind: opts.kind.unwrap_or_else(|| policy.process.kind.clone()),
         level: level.clone(),
@@ -460,7 +490,9 @@ pub fn labels_for(
     security_opt: &[String],
     unconfined_by_mode: bool,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let mut pool = global_pool().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pool = global_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     labels_for_in(security_opt, unconfined_by_mode, host(), &mut pool)
 }
 
@@ -572,7 +604,9 @@ fn is_forbidden_relabel(p: &Path) -> bool {
 /// (directly or via symlinks) are refused before relabelling.
 pub fn check_relabel_source(src: &str, root: &Path) -> Result<(), String> {
     if !src.starts_with('/') {
-        return Err(format!("invalid mount source {src}: must be an absolute path"));
+        return Err(format!(
+            "invalid mount source {src}: must be an absolute path"
+        ));
     }
     let lex = lexical_clean(Path::new(src));
     if is_forbidden_relabel(&lex) {
@@ -602,7 +636,13 @@ pub fn check_relabel_source(src: &str, root: &Path) -> Result<(), String> {
         .to_str()
         .and_then(|s| s.strip_prefix("/private"))
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-        .map(|rest| if rest.is_empty() { PathBuf::from("/") } else { PathBuf::from(rest) });
+        .map(|rest| {
+            if rest.is_empty() {
+                PathBuf::from("/")
+            } else {
+                PathBuf::from(rest)
+            }
+        });
     if is_forbidden_relabel(&rel_to_root) || mapped.as_deref().is_some_and(is_forbidden_relabel) {
         return Err(format!("SELinux relabelling of {src} is not allowed"));
     }
@@ -645,12 +685,16 @@ pub fn enforce_mode(root: &Path) -> Option<bool> {
 pub fn parse_selinux_type(config_text: &str) -> String {
     for line in config_text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         if k.trim() == "SELINUXTYPE" {
             let val = v.trim().trim_matches('"').trim_matches('\'').trim();
             if !val.is_empty()
                 && val.len() <= 64
-                && val.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
             {
                 return val.to_owned();
             }
@@ -668,7 +712,9 @@ pub fn parse_lxc_contexts(text: &str) -> Result<(Context, Context), String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let val = v.trim().trim_matches('"').trim();
         match k.trim() {
             "process" => process = Some(Context::parse(val)?),
@@ -684,7 +730,9 @@ pub fn parse_lxc_contexts(text: &str) -> Result<(Context, Context), String> {
 /// Checks whether this process is barred from setting child SELinux execution labels.
 pub fn may_not_transition(root: &Path) -> Option<String> {
     let uid_map = std::fs::read_to_string(root.join("proc/self/uid_map")).unwrap_or_default();
-    if !uid_map.is_empty() && uid_map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"] {
+    if !uid_map.is_empty()
+        && uid_map.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"]
+    {
         return Some("the engine runs in a user namespace".into());
     }
     let candidates = [
@@ -700,7 +748,10 @@ pub fn may_not_transition(root: &Path) -> Option<String> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e)
                 if e.kind() == std::io::ErrorKind::PermissionDenied
-                    || matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM | libc::EROFS)) =>
+                    || matches!(
+                        e.raw_os_error(),
+                        Some(libc::EACCES | libc::EPERM | libc::EROFS)
+                    ) =>
             {
                 last_denied = Some(format!("{}: {e}", attr.display()));
                 break;
@@ -718,7 +769,10 @@ pub fn start(root: &Path) -> Host {
     };
     let cfg = std::fs::read_to_string(root.join("etc/selinux/config")).unwrap_or_default();
     let policy_type = parse_selinux_type(&cfg);
-    let lxc_path = root.join("etc/selinux").join(&policy_type).join("contexts/lxc_contexts");
+    let lxc_path = root
+        .join("etc/selinux")
+        .join(&policy_type)
+        .join("contexts/lxc_contexts");
     let lxc_text = match std::fs::read_to_string(&lxc_path) {
         Ok(t) => t,
         Err(e) => return Host::NoPolicy(format!("{}: {e}", lxc_path.display())),
@@ -730,8 +784,17 @@ pub fn start(root: &Path) -> Host {
     if let Some(why) = may_not_transition(root) {
         return Host::NoPermission(why);
     }
-    let shared_file = Context { level: "s0".to_owned(), ..file.clone() }.to_string();
-    Host::Loaded(Policy { process, file, shared_file, enforcing })
+    let shared_file = Context {
+        level: "s0".to_owned(),
+        ..file.clone()
+    }
+    .to_string();
+    Host::Loaded(Policy {
+        process,
+        file,
+        shared_file,
+        enforcing,
+    })
 }
 
 /// At engine start, on a Linux host: detects SELinux policy and logs once.
@@ -753,7 +816,11 @@ pub fn init() -> &'static Host {
             format!(
                 "SELinux: containers run under {} ({})",
                 policy.process.kind,
-                if policy.enforcing { "enforcing" } else { "permissive" }
+                if policy.enforcing {
+                    "enforcing"
+                } else {
+                    "permissive"
+                }
             ),
             ms = t0.elapsed().as_millis()
         ),
@@ -776,7 +843,12 @@ mod tests {
         )
         .unwrap();
         let shared_file = file.to_string();
-        Host::Loaded(Policy { process, file, shared_file, enforcing })
+        Host::Loaded(Policy {
+            process,
+            file,
+            shared_file,
+            enforcing,
+        })
     }
 
     #[test]
@@ -795,11 +867,19 @@ mod tests {
         let text = "# Fedora container-selinux\ncontent = \"system_u:object_r:virt_var_lib_t:s0\"\nprocess = \"system_u:system_r:container_t:s0\"\nfile = \"system_u:object_r:container_file_t:s0\"\n";
         let (proc_ctx, file_ctx) = parse_lxc_contexts(text).unwrap();
         assert_eq!(proc_ctx.to_string(), "system_u:system_r:container_t:s0");
-        assert_eq!(file_ctx.to_string(), "system_u:object_r:container_file_t:s0");
+        assert_eq!(
+            file_ctx.to_string(),
+            "system_u:object_r:container_file_t:s0"
+        );
 
         assert!(parse_lxc_contexts("process = \"system_u:system_r:container_t:s0\"\n").is_err());
         assert!(parse_lxc_contexts("file = \"system_u:object_r:container_file_t:s0\"\n").is_err());
-        assert!(parse_lxc_contexts("process = \"bad\"\nfile = \"system_u:object_r:container_file_t:s0\"\n").is_err());
+        assert!(
+            parse_lxc_contexts(
+                "process = \"bad\"\nfile = \"system_u:object_r:container_file_t:s0\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -813,14 +893,27 @@ mod tests {
         let (p1, m1) = (p1.unwrap(), m1.unwrap());
         let (p2, m2) = (p2.unwrap(), m2.unwrap());
         assert!(p1.starts_with("system_u:system_r:container_t:s0:c"), "{p1}");
-        assert!(m1.starts_with("system_u:object_r:container_file_t:s0:c"), "{m1}");
+        assert!(
+            m1.starts_with("system_u:object_r:container_file_t:s0:c"),
+            "{m1}"
+        );
         assert_eq!(parse_mcs_pair(&p1), parse_mcs_pair(&m1));
-        assert_ne!(parse_mcs_pair(&p1), parse_mcs_pair(&p2), "each container gets a distinct MCS pair");
+        assert_ne!(
+            parse_mcs_pair(&p1),
+            parse_mcs_pair(&p2),
+            "each container gets a distinct MCS pair"
+        );
         assert_ne!(m1, m2);
 
         // Disable (both `=` and `:`) runs unconfined.
-        assert_eq!(labels_for_in(&opts(&["label=disable"]), false, &on, &mut pool).unwrap(), (None, None));
-        assert_eq!(labels_for_in(&opts(&["label:disable"]), false, &on, &mut pool).unwrap(), (None, None));
+        assert_eq!(
+            labels_for_in(&opts(&["label=disable"]), false, &on, &mut pool).unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            labels_for_in(&opts(&["label:disable"]), false, &on, &mut pool).unwrap(),
+            (None, None)
+        );
 
         // Component overrides match go-selinux (`role` stays `object_r` on files).
         let (p, m) = labels_for_in(
@@ -836,20 +929,48 @@ mod tests {
             &mut pool,
         )
         .unwrap();
-        assert_eq!(p.as_deref(), Some("unconfined_u:unconfined_r:spc_t:s0:c10,c20"));
-        assert_eq!(m.as_deref(), Some("unconfined_u:object_r:container_ro_file_t:s0:c10,c20"));
+        assert_eq!(
+            p.as_deref(),
+            Some("unconfined_u:unconfined_r:spc_t:s0:c10,c20")
+        );
+        assert_eq!(
+            m.as_deref(),
+            Some("unconfined_u:object_r:container_ro_file_t:s0:c10,c20")
+        );
         assert!(pool.is_reserved(10, 20));
 
         // `--privileged` / `--ipc=host` defaults to unconfined unless an explicit process label override is given.
-        assert_eq!(labels_for_in(&opts(&[]), true, &on, &mut pool).unwrap(), (None, None));
-        let (priv_p, priv_m) = labels_for_in(&opts(&["label=type:spc_t", "label=level:s0:c3,c4"]), true, &on, &mut pool).unwrap();
+        assert_eq!(
+            labels_for_in(&opts(&[]), true, &on, &mut pool).unwrap(),
+            (None, None)
+        );
+        let (priv_p, priv_m) = labels_for_in(
+            &opts(&["label=type:spc_t", "label=level:s0:c3,c4"]),
+            true,
+            &on,
+            &mut pool,
+        )
+        .unwrap();
         assert_eq!(priv_p.as_deref(), Some("system_u:system_r:spc_t:s0:c3,c4"));
-        assert_eq!(priv_m.as_deref(), Some("system_u:object_r:container_file_t:s0:c3,c4"));
+        assert_eq!(
+            priv_m.as_deref(),
+            Some("system_u:object_r:container_file_t:s0:c3,c4")
+        );
 
         // Non-SELinux hosts still validate syntax so typos/injections fail with 400, while returning (None, None).
-        for off in [Host::Absent, Host::NoPolicy("missing".into()), Host::NoPermission("denied".into())] {
-            assert_eq!(labels_for_in(&opts(&["label=type:spc_t"]), false, &off, &mut pool).unwrap(), (None, None));
-            assert_eq!(labels_for_in(&opts(&["label=disable"]), false, &off, &mut pool).unwrap(), (None, None));
+        for off in [
+            Host::Absent,
+            Host::NoPolicy("missing".into()),
+            Host::NoPermission("denied".into()),
+        ] {
+            assert_eq!(
+                labels_for_in(&opts(&["label=type:spc_t"]), false, &off, &mut pool).unwrap(),
+                (None, None)
+            );
+            assert_eq!(
+                labels_for_in(&opts(&["label=disable"]), false, &off, &mut pool).unwrap(),
+                (None, None)
+            );
             assert!(labels_for_in(&opts(&["label=bogus:val"]), false, &off, &mut pool).is_err());
         }
 
@@ -873,7 +994,10 @@ mod tests {
             "label=level:s0:c1\nc2",
             "label=type:has space",
         ] {
-            assert!(labels_for_in(&opts(&[bad]), false, &on, &mut pool).is_err(), "{bad:?} must be rejected");
+            assert!(
+                labels_for_in(&opts(&[bad]), false, &on, &mut pool).is_err(),
+                "{bad:?} must be rejected"
+            );
         }
     }
 
@@ -884,7 +1008,10 @@ mod tests {
         let m = "system_u:object_r:container_file_t:s0:c7,c42";
         assert_eq!(parse_mcs_pair(p), Some((7, 42)));
         assert_eq!(parse_mcs_pair("s0:c42,c7"), Some((7, 42)));
-        assert_eq!(parse_mcs_pair("system_u:object_r:container_file_t:s0"), None);
+        assert_eq!(
+            parse_mcs_pair("system_u:object_r:container_file_t:s0"),
+            None
+        );
         assert_eq!(parse_mcs_pair("s0:c5,c5"), None);
         assert_eq!(parse_mcs_pair("s0:c0,c1024"), None);
 
@@ -930,14 +1057,21 @@ mod tests {
         std::fs::write(r_userns.join("proc/self/uid_map"), "0 100000 65536\n").unwrap();
         let h_userns = start(&r_userns);
         assert!(!h_userns.confines());
-        assert!(matches!(h_userns, Host::NoPermission(ref w) if w.contains("user namespace")), "{h_userns:?}");
+        assert!(
+            matches!(h_userns, Host::NoPermission(ref w) if w.contains("user namespace")),
+            "{h_userns:?}"
+        );
 
         // 4. Loaded when enforce=1 (or 0), lxc_contexts valid, host uid_map, and writable attr/selinux/exec.
         let r_loaded = base.join("loaded");
         std::fs::create_dir_all(r_loaded.join("sys/fs/selinux")).unwrap();
         std::fs::write(r_loaded.join("sys/fs/selinux/enforce"), "0\n").unwrap();
         std::fs::create_dir_all(r_loaded.join("etc/selinux/custom/contexts")).unwrap();
-        std::fs::write(r_loaded.join("etc/selinux/config"), "SELINUX=permissive\nSELINUXTYPE=custom\n").unwrap();
+        std::fs::write(
+            r_loaded.join("etc/selinux/config"),
+            "SELINUX=permissive\nSELINUXTYPE=custom\n",
+        )
+        .unwrap();
         std::fs::write(
             r_loaded.join("etc/selinux/custom/contexts/lxc_contexts"),
             "process = \"system_u:system_r:container_t:s0\"\nfile = \"system_u:object_r:container_file_t:s0\"\n",
@@ -946,10 +1080,16 @@ mod tests {
         std::fs::create_dir_all(r_loaded.join("proc/thread-self/attr/selinux")).unwrap();
         std::fs::write(r_loaded.join("proc/thread-self/attr/selinux/exec"), "").unwrap();
         std::fs::create_dir_all(r_loaded.join("proc/self")).unwrap();
-        std::fs::write(r_loaded.join("proc/self/uid_map"), "         0          0 4294967295\n").unwrap();
+        std::fs::write(
+            r_loaded.join("proc/self/uid_map"),
+            "         0          0 4294967295\n",
+        )
+        .unwrap();
         let h_loaded = start(&r_loaded);
         assert!(h_loaded.confines());
-        let Host::Loaded(pol) = h_loaded else { panic!("expected Loaded") };
+        let Host::Loaded(pol) = h_loaded else {
+            panic!("expected Loaded")
+        };
         assert!(!pol.enforcing);
         assert_eq!(pol.process.to_string(), "system_u:system_r:container_t:s0");
         assert_eq!(pol.shared_file, "system_u:object_r:container_file_t:s0");
@@ -997,11 +1137,21 @@ mod tests {
             "/tmp/../etc",
             "/tmp/link_to_etc",
         ] {
-            assert!(check_relabel_source(bad, &root).is_err(), "{bad} must be refused");
+            assert!(
+                check_relabel_source(bad, &root).is_err(),
+                "{bad} must be refused"
+            );
         }
 
-        for ok in ["/home/alice", "/home/alice/project", "/opt/app", "/tmp/work", "/var/tmp/data"] {
-            check_relabel_source(ok, &root).unwrap_or_else(|e| panic!("{ok} should be allowed: {e}"));
+        for ok in [
+            "/home/alice",
+            "/home/alice/project",
+            "/opt/app",
+            "/tmp/work",
+            "/var/tmp/data",
+        ] {
+            check_relabel_source(ok, &root)
+                .unwrap_or_else(|e| panic!("{ok} should be allowed: {e}"));
         }
 
         let loaded = Host::Loaded(Policy {

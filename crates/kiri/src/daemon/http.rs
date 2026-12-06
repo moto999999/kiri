@@ -80,12 +80,18 @@ enum Streamed {
 
 impl Request {
     pub fn query(&self, key: &str) -> Option<&str> {
-        self.query.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.query
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// Every value of a repeated key (`names=a&names=b`).
     pub fn queries<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.query.iter().filter(move |(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.query
+            .iter()
+            .filter(move |(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// Docker sends booleans as `1`/`true`/`0`/`false`.
@@ -94,7 +100,10 @@ impl Request {
     }
 
     pub fn header(&self, key: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
     }
 
     /// All request headers in wire order (preserving repeated header names).
@@ -108,7 +117,10 @@ impl Request {
     /// Go's net/http in dockerd decides it. A client that reads a 204 to the
     /// end of the stream waits for that close and times out if it never comes.
     pub fn wants_close(&self) -> bool {
-        let has = |token: &str| self.header("Connection").is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)));
+        let has = |token: &str| {
+            self.header("Connection")
+                .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        };
         has("close") || (self.http10 && !has("keep-alive"))
     }
 
@@ -116,14 +128,30 @@ impl Request {
         self.headers
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case("expect"))
-            .any(|(_, v)| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("100-continue")))
+            .any(|(_, v)| {
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("100-continue"))
+            })
     }
 
     /// A request the daemon makes of itself (the managed builder's
     /// container create), so it goes through the same code as a client's.
     pub fn internal(method: &str, path: &str, query: &[(&str, &str)], body: Vec<u8>) -> Request {
-        let query = query.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
-        Request { method: method.to_owned(), path: path.to_owned(), api_version: None, query, headers: Vec::new(), body, http10: false, needs_continue: Cell::new(false), streamed: Cell::new(Streamed::No) }
+        let query = query
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Request {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            api_version: None,
+            query,
+            headers: Vec::new(),
+            body,
+            http10: false,
+            needs_continue: Cell::new(false),
+            streamed: Cell::new(Streamed::No),
+        }
     }
 
     /// Whether a streamed body is still waiting for `HTTP/1.1 100 Continue`.
@@ -168,7 +196,10 @@ pub fn read_request_with_timeout(
 /// Reads the next request on a connection. `Ok(None)` is a clean close.
 /// When `stream(method, path)` is true the body stays unread: the handler
 /// reads it through [`Body`].
-pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -> bool) -> io::Result<Option<Request>> {
+pub fn read_request(
+    r: &mut BufReader<UnixStream>,
+    stream: impl Fn(&str, &str) -> bool,
+) -> io::Result<Option<Request>> {
     SERVING.with(|s| *s.borrow_mut() = (String::new(), String::new()));
     CLOSING.with(|c| c.set(false));
     PENDING_CONTINUE.with(|c| c.set(false));
@@ -180,23 +211,46 @@ pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -
         if head.read_line(&mut line)? == 0 {
             return Ok(None);
         }
-        let Some(req_line) = line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
+        let Some(req_line) = line
+            .strip_suffix('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request line",
+            ));
         };
         let mut parts = req_line.split(' ');
-        let (Some(method), Some(target), Some(version), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
+        let (Some(method), Some(target), Some(version), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request line",
+            ));
         };
-        if [method, target, version].iter().any(|p| p.is_empty() || p.chars().any(|c| c.is_ascii_control() || c.is_whitespace())) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
+        if [method, target, version]
+            .iter()
+            .any(|p| p.is_empty() || p.chars().any(|c| c.is_ascii_control() || c.is_whitespace()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request line",
+            ));
         }
         if !version.eq_ignore_ascii_case("HTTP/1.1") && !version.eq_ignore_ascii_case("HTTP/1.0") {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request line"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request line",
+            ));
         }
         let http10 = version.eq_ignore_ascii_case("HTTP/1.0");
         let method = method.to_owned();
         let Some((raw_path, raw_query)) = parse_target(target) else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request target"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad request target",
+            ));
         };
         // Decoded once, here, so every route that reads a name from the
         // path — an image's `%2F` repository slash above all — resolves the
@@ -216,11 +270,22 @@ pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -
         loop {
             line.clear();
             if head.read_line(&mut line)? == 0 {
-                let kind = if head.limit() == 0 { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
+                let kind = if head.limit() == 0 {
+                    io::ErrorKind::InvalidData
+                } else {
+                    io::ErrorKind::UnexpectedEof
+                };
                 return Err(io::Error::new(kind, "headers too large or cut short"));
             }
-            let Some(l) = line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) else {
-                let kind = if head.limit() == 0 { io::ErrorKind::InvalidData } else { io::ErrorKind::UnexpectedEof };
+            let Some(l) = line
+                .strip_suffix('\n')
+                .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            else {
+                let kind = if head.limit() == 0 {
+                    io::ErrorKind::InvalidData
+                } else {
+                    io::ErrorKind::UnexpectedEof
+                };
                 return Err(io::Error::new(kind, "headers too large or cut short"));
             };
             if l.is_empty() {
@@ -243,18 +308,33 @@ pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -
         (method, path, api_version, query, headers, http10)
     };
     let streamed = stream(&method, &path);
-    let mut req = Request { method, path, api_version, query, headers, body: Vec::new(), http10, needs_continue: Cell::new(false), streamed: Cell::new(Streamed::No) };
+    let mut req = Request {
+        method,
+        path,
+        api_version,
+        query,
+        headers,
+        body: Vec::new(),
+        http10,
+        needs_continue: Cell::new(false),
+        streamed: Cell::new(Streamed::No),
+    };
     let body_framing = framing(&req)?;
     if !streamed && matches!(body_framing, Framing::Length(len) if len > MAX_BODY as u64) {
         return Ok(Some(too_large(req)));
     }
-    let wants_continue = !req.http10 && req.expects_continue() && !matches!(body_framing, Framing::None);
+    let wants_continue =
+        !req.http10 && req.expects_continue() && !matches!(body_framing, Framing::None);
     if streamed {
         // Defer `100 Continue` until the handler actually reads the streamed
         // body (RFC 9110 §10.1.1), so early 4xx rejections close without
         // asking the client to upload a multi-GB archive.
         req.needs_continue.set(wants_continue);
-        req.streamed.set(if matches!(body_framing, Framing::None) { Streamed::Done } else { Streamed::Unread });
+        req.streamed.set(if matches!(body_framing, Framing::None) {
+            Streamed::Done
+        } else {
+            Streamed::Unread
+        });
         return Ok(Some(req));
     }
     // RFC 9110 §10.1.1: an HTTP/1.1 client sending `Expect: 100-continue`
@@ -277,14 +357,23 @@ pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -
                 read_trailers(r)?;
                 break;
             }
-            if n > MAX_BODY as u64 || req.body.len().checked_add(n as usize).is_none_or(|t| t > MAX_BODY) {
+            if n > MAX_BODY as u64
+                || req
+                    .body
+                    .len()
+                    .checked_add(n as usize)
+                    .is_none_or(|t| t > MAX_BODY)
+            {
                 return Ok(Some(too_large(req)));
             }
             let want = n as usize;
             req.body.reserve(want.min(INITIAL_BODY_CAP));
             let got = (&mut *r).take(n).read_to_end(&mut req.body)?;
             if got != want {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request body cut short"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body cut short",
+                ));
             }
             read_chunk_crlf(r)?;
         },
@@ -293,7 +382,10 @@ pub fn read_request(r: &mut BufReader<UnixStream>, stream: impl Fn(&str, &str) -
             req.body = Vec::with_capacity(want.min(INITIAL_BODY_CAP));
             let got = (&mut *r).take(len).read_to_end(&mut req.body)?;
             if got != want {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request body cut short"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "request body cut short",
+                ));
             }
         }
     }
@@ -314,7 +406,11 @@ enum Framing {
 fn framing(req: &Request) -> io::Result<Framing> {
     let mut has_te = false;
     let mut te = Vec::new();
-    for (_, raw) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")) {
+    for (_, raw) in req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+    {
         has_te = true;
         for part in raw.split(',') {
             let s = part.trim();
@@ -323,29 +419,55 @@ fn framing(req: &Request) -> io::Result<Framing> {
             }
         }
     }
-    let has_cl = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+    let has_cl = req
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
     if has_te {
         if has_cl {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "conflicting transfer-encoding and content-length"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "conflicting transfer-encoding and content-length",
+            ));
         }
         if req.http10 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "transfer-encoding is not valid in HTTP/1.0"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "transfer-encoding is not valid in HTTP/1.0",
+            ));
         }
         if te.len() == 1 && te[0].eq_ignore_ascii_case("chunked") {
             return Ok(Framing::Chunked);
         }
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported transfer-encoding"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported transfer-encoding",
+        ));
     }
     let mut len: Option<u64> = None;
-    for (_, raw) in req.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-length")) {
+    for (_, raw) in req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
         for part in raw.split(',') {
             let s = part.trim();
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad content-length"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad content-length",
+                ));
             }
-            let n = s.parse::<u64>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
-            if let Some(prev) = len && prev != n {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "conflicting content-length"));
+            let n = s
+                .parse::<u64>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
+            if let Some(prev) = len
+                && prev != n
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "conflicting content-length",
+                ));
             }
             len = Some(n);
         }
@@ -360,7 +482,10 @@ fn read_chunk_len(r: &mut BufReader<UnixStream>) -> io::Result<u64> {
     let mut line = Vec::new();
     let mut lim = (&mut *r).take(MAX_CHUNK_LINE);
     if lim.read_until(b'\n', &mut line)? == 0 {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request body cut short"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "request body cut short",
+        ));
     }
     let Some(raw) = line.strip_suffix(b"\n") else {
         let (kind, msg) = if lim.limit() == 0 {
@@ -371,7 +496,10 @@ fn read_chunk_len(r: &mut BufReader<UnixStream>) -> io::Result<u64> {
         return Err(io::Error::new(kind, msg));
     };
     let Some(raw) = raw.strip_suffix(b"\r") else {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk size line"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad chunk size line",
+        ));
     };
     // A chunk size may carry extensions after a semicolon (RFC 9112 §7.1.1);
     // reject control characters (including NUL and bare CR) in any extension.
@@ -379,29 +507,58 @@ fn read_chunk_len(r: &mut BufReader<UnixStream>) -> io::Result<u64> {
         Some(i) => (&raw[..i], Some(&raw[i + 1..])),
         None => (raw, None),
     };
-    if let Some(ext) = ext && ext.iter().any(|&b| is_ctl(b)) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk extension"));
+    if let Some(ext) = ext
+        && ext.iter().any(|&b| is_ctl(b))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad chunk extension",
+        ));
     }
-    let size = &size[..size.iter().rposition(|b| !matches!(b, b' ' | b'\t')).map_or(0, |i| i + 1)];
+    let size = &size[..size
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(0, |i| i + 1)];
     if size.is_empty() || !size.iter().all(|b| b.is_ascii_hexdigit()) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"));
     }
-    let s = std::str::from_utf8(size).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
-    u64::from_str_radix(s, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))
+    let s = std::str::from_utf8(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+    u64::from_str_radix(s, 16)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))
 }
 
 fn read_chunk_crlf(r: &mut BufReader<UnixStream>) -> io::Result<()> {
     let mut crlf = [0u8; 2];
     r.read_exact(&mut crlf)?;
     if crlf != *b"\r\n" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk delimiter"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad chunk delimiter",
+        ));
     }
     Ok(())
 }
 
 fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric()
-        || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~')
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 /// Control characters disallowed in HTTP field values and chunk extensions:
@@ -436,17 +593,30 @@ fn read_trailers(r: &mut BufReader<UnixStream>) -> io::Result<()> {
             return Err(io::Error::new(kind, msg));
         };
         let Some(raw) = raw.strip_suffix(b"\r") else {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad trailer line"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad trailer line",
+            ));
         };
         if raw.is_empty() {
             return Ok(());
         }
         count += 1;
         if count > MAX_TRAILER_LINES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many trailer headers"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "too many trailer headers",
+            ));
         }
-        if !raw.iter().position(|&b| b == b':').is_some_and(|i| i > 0 && raw[..i].iter().all(|&b| is_tchar(b)) && !raw[i + 1..].iter().any(|&b| is_ctl(b))) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad trailer header"));
+        if !raw.iter().position(|&b| b == b':').is_some_and(|i| {
+            i > 0
+                && raw[..i].iter().all(|&b| is_tchar(b))
+                && !raw[i + 1..].iter().any(|&b| is_ctl(b))
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "bad trailer header",
+            ));
         }
     }
 }
@@ -466,16 +636,31 @@ fn too_large(mut req: Request) -> Request {
 /// without it would run a handler on a body it never saw (a create with an
 /// empty config). So it is refused, in Docker's error shape, and the client,
 /// which may still be sending, gets the whole answer and a clean end.
-pub fn refuse_too_large(req: &Request, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<()> {
+pub fn refuse_too_large(
+    req: &Request,
+    w: &mut UnixStream,
+    r: &mut BufReader<UnixStream>,
+) -> io::Result<()> {
     serving(req);
-    let sent = error_closing(w, 413, &format!("request body too large: more than the {} MiB a request may send", MAX_BODY >> 20));
+    let sent = error_closing(
+        w,
+        413,
+        &format!(
+            "request body too large: more than the {} MiB a request may send",
+            MAX_BODY >> 20
+        ),
+    );
     close(w, r);
     sent
 }
 
 /// Answers a malformed request (bad request line, target, or chunk size)
 /// with `400 Bad Request` and ends the connection.
-pub fn refuse_bad_request(w: &mut UnixStream, r: &mut BufReader<UnixStream>, message: &str) -> io::Result<()> {
+pub fn refuse_bad_request(
+    w: &mut UnixStream,
+    r: &mut BufReader<UnixStream>,
+    message: &str,
+) -> io::Result<()> {
     SERVING.with(|s| *s.borrow_mut() = (String::new(), String::new()));
     let sent = error_closing(w, 400, message);
     close(w, r);
@@ -510,7 +695,8 @@ pub fn finish_body(req: &Request, r: &mut BufReader<UnixStream>) -> bool {
         Streamed::Unread if req.needs_continue.get() => false,
         Streamed::Unread => {
             let mut body = Body::new(req, r);
-            io::copy(&mut (&mut body).take(MAX_UNREAD), &mut io::sink()).is_ok() && body.read(&mut [0; 1]).is_ok_and(|n| n == 0)
+            io::copy(&mut (&mut body).take(MAX_UNREAD), &mut io::sink()).is_ok()
+                && body.read(&mut [0; 1]).is_ok_and(|n| n == 0)
         }
     }
 }
@@ -519,7 +705,10 @@ impl Request {
     /// A streamed body its handler did not read to its end: the client may
     /// still be sending it.
     pub fn body_left(&self) -> bool {
-        matches!(self.streamed.get(), Streamed::Unread | Streamed::Started | Streamed::TooLarge)
+        matches!(
+            self.streamed.get(),
+            Streamed::Unread | Streamed::Started | Streamed::TooLarge
+        )
     }
 
     /// A body past [`MAX_BODY`] on a route that reads it whole: the request
@@ -545,7 +734,12 @@ pub fn close(w: &UnixStream, r: &mut BufReader<UnixStream>) {
     let s = r.get_mut();
     let mut buf = vec![0u8; 64 << 10];
     while left > 0 {
-        let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()).filter(|d| !d.is_zero()) else { break };
+        let Some(wait) = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            break;
+        };
         if s.set_read_timeout(Some(wait)).is_err() {
             break;
         }
@@ -575,17 +769,45 @@ impl<'a> Body<'a> {
         match framing(req) {
             Ok(Framing::None) => {
                 req.streamed.set(Streamed::Done);
-                Body { r, chunked: false, left: 0, done: true, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body {
+                    r,
+                    chunked: false,
+                    left: 0,
+                    done: true,
+                    bad: None,
+                    progress: &req.streamed,
+                    needs_continue: &req.needs_continue,
+                }
             }
-            Ok(Framing::Chunked) => {
-                Body { r, chunked: true, left: 0, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
-            }
-            Ok(Framing::Length(n)) => {
-                Body { r, chunked: false, left: n, done: false, bad: None, progress: &req.streamed, needs_continue: &req.needs_continue }
-            }
+            Ok(Framing::Chunked) => Body {
+                r,
+                chunked: true,
+                left: 0,
+                done: false,
+                bad: None,
+                progress: &req.streamed,
+                needs_continue: &req.needs_continue,
+            },
+            Ok(Framing::Length(n)) => Body {
+                r,
+                chunked: false,
+                left: n,
+                done: false,
+                bad: None,
+                progress: &req.streamed,
+                needs_continue: &req.needs_continue,
+            },
             Err(e) => {
                 req.streamed.set(Streamed::Started);
-                Body { r, chunked: false, left: 0, done: false, bad: Some(e.kind()), progress: &req.streamed, needs_continue: &req.needs_continue }
+                Body {
+                    r,
+                    chunked: false,
+                    left: 0,
+                    done: false,
+                    bad: Some(e.kind()),
+                    progress: &req.streamed,
+                    needs_continue: &req.needs_continue,
+                }
             }
         }
     }
@@ -602,7 +824,10 @@ impl Read for Body<'_> {
         self.progress.set(Streamed::Started);
         if self.needs_continue.get() {
             let w = self.r.get_mut();
-            if let Err(e) = w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").and_then(|()| w.flush()) {
+            if let Err(e) = w
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .and_then(|()| w.flush())
+            {
                 self.bad = Some(e.kind());
                 return Err(e);
             }
@@ -631,7 +856,10 @@ impl Read for Body<'_> {
         let n = self.r.read(&mut buf[..want])?;
         if n == 0 {
             self.bad = Some(io::ErrorKind::UnexpectedEof);
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "request body cut short"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "request body cut short",
+            ));
         }
         self.left -= n as u64;
         if self.left == 0 {
@@ -679,17 +907,26 @@ fn parse_target(target: &str) -> Option<(&str, &str)> {
 }
 
 fn valid_authority(authority: &str) -> bool {
-    let valid_port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok_and(|n| n > 0);
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
     if let Some(rest) = authority.strip_prefix('[') {
-        let Some((v6, after)) = rest.split_once(']') else { return false };
-        return v6.parse::<std::net::Ipv6Addr>().is_ok() && (after.is_empty() || after.strip_prefix(':').is_some_and(valid_port));
+        let Some((v6, after)) = rest.split_once(']') else {
+            return false;
+        };
+        return v6.parse::<std::net::Ipv6Addr>().is_ok()
+            && (after.is_empty() || after.strip_prefix(':').is_some_and(valid_port));
     }
     let (host, port) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
     };
     !host.is_empty()
-        && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
         && port.is_none_or(valid_port)
 }
 
@@ -697,9 +934,10 @@ fn valid_authority(authority: &str) -> bool {
 fn strip_version(path: &str) -> &str {
     if let Some(rest) = path.strip_prefix("/v")
         && let Some(i) = rest.find('/')
-            && rest[..i].bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                return &rest[i..];
-            }
+        && rest[..i].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return &rest[i..];
+    }
     path
 }
 
@@ -792,9 +1030,24 @@ fn note_failure(status: u16) {
             }
         } else {
             match status {
-                404 => crate::diag::debug!("request failed", method = method, path = path, status = status),
-                400..=499 => crate::diag::warn!("request failed", method = method, path = path, status = status),
-                _ => crate::diag::error!("request failed", method = method, path = path, status = status),
+                404 => crate::diag::debug!(
+                    "request failed",
+                    method = method,
+                    path = path,
+                    status = status
+                ),
+                400..=499 => crate::diag::warn!(
+                    "request failed",
+                    method = method,
+                    path = path,
+                    status = status
+                ),
+                _ => crate::diag::error!(
+                    "request failed",
+                    method = method,
+                    path = path,
+                    status = status
+                ),
             }
         }
     });
@@ -810,7 +1063,14 @@ fn head(w: &mut impl Write, status: u16, extra: &str) -> io::Result<()> {
         note_failure(status);
     }
     // A response that names its own Connection (an upgrade, `CLOSE`) keeps it.
-    let closing = if (CLOSING.with(std::cell::Cell::get) || PENDING_CONTINUE.with(std::cell::Cell::get)) && !extra.contains("Connection:") { CLOSE } else { "" };
+    let closing = if (CLOSING.with(std::cell::Cell::get)
+        || PENDING_CONTINUE.with(std::cell::Cell::get))
+        && !extra.contains("Connection:")
+    {
+        CLOSE
+    } else {
+        ""
+    };
     write!(
         w,
         "HTTP/1.1 {status} {}\r\nApi-Version: {API_VERSION}\r\nDocker-Experimental: false\r\nOstype: linux\r\nServer: Kiri/{} (linux)\r\n{extra}{closing}\r\n",
@@ -823,7 +1083,10 @@ pub fn respond(w: &mut impl Write, status: u16, content_type: &str, body: &[u8])
     let extra = if status == 204 || status == 304 {
         String::new()
     } else {
-        format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", body.len())
+        format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n",
+            body.len()
+        )
     };
     head(w, status, &extra)?;
     w.write_all(body)?;
@@ -831,8 +1094,21 @@ pub fn respond(w: &mut impl Write, status: u16, content_type: &str, body: &[u8])
 }
 
 /// `respond` plus extra header lines, each ending in CRLF.
-pub fn respond_with(w: &mut impl Write, status: u16, content_type: &str, extra: &str, body: &[u8]) -> io::Result<()> {
-    head(w, status, &format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n{extra}", body.len()))?;
+pub fn respond_with(
+    w: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    extra: &str,
+    body: &[u8],
+) -> io::Result<()> {
+    head(
+        w,
+        status,
+        &format!(
+            "Content-Type: {content_type}\r\nContent-Length: {}\r\n{extra}",
+            body.len()
+        ),
+    )?;
     w.write_all(body)?;
     w.flush()
 }
@@ -848,7 +1124,11 @@ pub fn empty(w: &mut impl Write, status: u16) -> io::Result<()> {
 
 /// Docker's error shape: `{"message": "..."}`.
 pub fn error(w: &mut impl Write, status: u16, message: &str) -> io::Result<()> {
-    json(w, status, &serde_json::json!({ "message": message }).to_string())
+    json(
+        w,
+        status,
+        &serde_json::json!({ "message": message }).to_string(),
+    )
 }
 
 /// The header of a response after which the server closes the connection
@@ -860,7 +1140,15 @@ pub const CLOSE: &str = "Connection: close\r\n";
 
 /// `error` on a connection that closes after it (`CLOSE`).
 pub fn error_closing(w: &mut impl Write, status: u16, message: &str) -> io::Result<()> {
-    respond_with(w, status, "application/json", CLOSE, serde_json::json!({ "message": message }).to_string().as_bytes())
+    respond_with(
+        w,
+        status,
+        "application/json",
+        CLOSE,
+        serde_json::json!({ "message": message })
+            .to_string()
+            .as_bytes(),
+    )
 }
 
 /// Starts a streamed response; follow with [`chunk`] calls and [`end`].
@@ -869,8 +1157,17 @@ pub fn begin_stream(w: &mut impl Write, status: u16, content_type: &str) -> io::
 }
 
 /// `begin_stream` plus extra header lines, each ending in CRLF.
-pub fn begin_stream_with(w: &mut impl Write, status: u16, content_type: &str, extra: &str) -> io::Result<()> {
-    head(w, status, &format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n{extra}"))?;
+pub fn begin_stream_with(
+    w: &mut impl Write,
+    status: u16,
+    content_type: &str,
+    extra: &str,
+) -> io::Result<()> {
+    head(
+        w,
+        status,
+        &format!("Content-Type: {content_type}\r\nTransfer-Encoding: chunked\r\n{extra}"),
+    )?;
     w.flush()
 }
 
@@ -898,7 +1195,11 @@ pub fn end(w: &mut impl Write) -> io::Result<()> {
 /// Switches the connection to Docker's raw stream for `attach`. After this
 /// the connection carries multiplexed output frames until it closes.
 pub fn upgrade(w: &mut impl Write) -> io::Result<()> {
-    head(w, 101, "Content-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n")?;
+    head(
+        w,
+        101,
+        "Content-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n",
+    )?;
     w.flush()
 }
 
@@ -920,7 +1221,11 @@ pub fn upgrade_if_asked(req: &Request, w: &mut impl Write) -> io::Result<()> {
     if req.header("Upgrade").is_some() {
         return upgrade(w);
     }
-    head(w, 200, "Content-Type: application/vnd.docker.raw-stream\r\n")?;
+    head(
+        w,
+        200,
+        "Content-Type: application/vnd.docker.raw-stream\r\n",
+    )?;
     w.flush()
 }
 
@@ -939,8 +1244,20 @@ mod tests {
     use super::*;
 
     fn with_connection(value: Option<&str>) -> Request {
-        let headers = value.map(|v| vec![("connection".to_owned(), v.to_owned())]).unwrap_or_default();
-        Request { method: "POST".to_owned(), path: "/containers/x/start".to_owned(), api_version: None, query: Vec::new(), headers, body: Vec::new(), http10: false, needs_continue: Cell::new(false), streamed: Cell::new(Streamed::No) }
+        let headers = value
+            .map(|v| vec![("connection".to_owned(), v.to_owned())])
+            .unwrap_or_default();
+        Request {
+            method: "POST".to_owned(),
+            path: "/containers/x/start".to_owned(),
+            api_version: None,
+            query: Vec::new(),
+            headers,
+            body: Vec::new(),
+            http10: false,
+            needs_continue: Cell::new(false),
+            streamed: Cell::new(Streamed::No),
+        }
     }
 
     /// A request as `read_request` reads it off the wire.
@@ -949,7 +1266,9 @@ mod tests {
         let (mut a, b) = UnixStream::pair().unwrap();
         a.write_all(raw.as_bytes()).unwrap();
         drop(a);
-        read_request(&mut BufReader::new(b), |_, _| false).unwrap().unwrap()
+        read_request(&mut BufReader::new(b), |_, _| false)
+            .unwrap()
+            .unwrap()
     }
 
     /// Docker.DotNet sends `Connection: close` on every request and reads a
@@ -973,15 +1292,29 @@ mod tests {
     #[test]
     fn the_close_follows_the_http_version_and_header() {
         let closes = |raw: &str| parsed(raw).wants_close();
-        assert!(closes("POST /v1.44/containers/x/start HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n"));
-        assert!(closes("GET /_ping HTTP/1.1\r\nHost: d\r\nconnection: Upgrade, Close\r\n\r\n"));
-        assert!(closes("POST /containers/x/start HTTP/1.0\r\nHost: d\r\n\r\n"));
+        assert!(closes(
+            "POST /v1.44/containers/x/start HTTP/1.1\r\nHost: d\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(closes(
+            "GET /_ping HTTP/1.1\r\nHost: d\r\nconnection: Upgrade, Close\r\n\r\n"
+        ));
+        assert!(closes(
+            "POST /containers/x/start HTTP/1.0\r\nHost: d\r\n\r\n"
+        ));
         assert!(closes("GET /_ping HTTP/1.0\r\n\r\n"));
-        assert!(closes("GET /_ping HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n"));
-        assert!(!closes("GET /_ping HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"));
+        assert!(closes(
+            "GET /_ping HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n"
+        ));
+        assert!(!closes(
+            "GET /_ping HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\n"
+        ));
         assert!(!closes("GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n"));
-        assert!(!closes("GET /_ping HTTP/1.1\r\nHost: d\r\nConnection: keep-alive\r\n\r\n"));
-        assert!(!closes("POST /containers/x/attach HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"));
+        assert!(!closes(
+            "GET /_ping HTTP/1.1\r\nHost: d\r\nConnection: keep-alive\r\n\r\n"
+        ));
+        assert!(!closes(
+            "POST /containers/x/attach HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+        ));
         // The daemon's own requests keep nothing open, but never ask to close.
         assert!(!Request::internal("POST", "/containers/create", &[], Vec::new()).wants_close());
     }
@@ -1002,17 +1335,30 @@ mod tests {
         let kept = "POST /containers/x/start HTTP/1.1\r\nHost: d\r\n\r\n";
 
         let r = answer(close11, &|w| empty(w, 204));
-        assert!(r.starts_with("HTTP/1.1 204 No Content\r\n") && r.ends_with("Connection: close\r\n\r\n"), "{r}");
+        assert!(
+            r.starts_with("HTTP/1.1 204 No Content\r\n")
+                && r.ends_with("Connection: close\r\n\r\n"),
+            "{r}"
+        );
         let r = answer(start10, &|w| empty(w, 204));
         assert_eq!(r.matches("Connection: close\r\n").count(), 1, "{r}");
         let r = answer(close11, &|w| json(w, 200, "{}"));
-        assert!(r.contains("Content-Length: 2\r\nConnection: close\r\n\r\n{}"), "{r}");
+        assert!(
+            r.contains("Content-Length: 2\r\nConnection: close\r\n\r\n{}"),
+            "{r}"
+        );
         let r = answer(close11, &|w| begin_stream(w, 200, "application/json"));
-        assert!(r.contains("Transfer-Encoding: chunked\r\nConnection: close\r\n"), "{r}");
+        assert!(
+            r.contains("Transfer-Encoding: chunked\r\nConnection: close\r\n"),
+            "{r}"
+        );
         let r = answer(close11, &|w| error_closing(w, 409, "busy"));
         assert_eq!(r.matches("Connection:").count(), 1, "{r}");
         let r = answer(close11, &|w| upgrade(w));
-        assert!(r.contains("Connection: Upgrade\r\n") && !r.contains("Connection: close"), "{r}");
+        assert!(
+            r.contains("Connection: Upgrade\r\n") && !r.contains("Connection: close"),
+            "{r}"
+        );
 
         let r = answer(kept, &|w| empty(w, 204));
         assert!(!r.contains("Connection:"), "{r}");
@@ -1028,13 +1374,18 @@ mod tests {
         assert_eq!(version_of("/v1.12"), Some((1, 12)));
         assert_eq!(version_of(""), None);
         assert_eq!(version_of("/v2"), None);
-        assert!((1, 12) < MIN_API_VERSION && (1, 24) >= MIN_API_VERSION && (1, 99) > MIN_API_VERSION);
+        assert!(
+            (1, 12) < MIN_API_VERSION && (1, 24) >= MIN_API_VERSION && (1, 99) > MIN_API_VERSION
+        );
         assert_eq!(strip_version("/volumes"), "/volumes");
     }
 
     #[test]
     fn decodes_query_values() {
-        assert_eq!(percent_decode("docker.io%2Flibrary%2Falpine"), "docker.io/library/alpine");
+        assert_eq!(
+            percent_decode("docker.io%2Flibrary%2Falpine"),
+            "docker.io/library/alpine"
+        );
         assert_eq!(percent_decode("a+b"), "a b");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%7B%22a%22%3A1%7D"), "{\"a\":1}");
@@ -1084,18 +1435,24 @@ mod tests {
         use std::io::Write;
         let try_parse = |target: &str| {
             let (mut a, b) = UnixStream::pair().unwrap();
-            a.write_all(format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:2376\r\n\r\n").as_bytes())
-                .unwrap();
+            a.write_all(
+                format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:2376\r\n\r\n").as_bytes(),
+            )
+            .unwrap();
             drop(a);
             read_request(&mut BufReader::new(b), |_, _| false)
         };
 
-        let req = try_parse("http://127.0.0.1:2376/containers/json?all=1").unwrap().unwrap();
+        let req = try_parse("http://127.0.0.1:2376/containers/json?all=1")
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "/containers/json");
         assert_eq!(req.api_version, None);
         assert_eq!(req.query("all"), Some("1"));
 
-        let req = try_parse("HTTP://[::1]:2375/v1.47/version").unwrap().unwrap();
+        let req = try_parse("HTTP://[::1]:2375/v1.47/version")
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "/version");
         assert_eq!(req.api_version, Some((1, 47)));
 
@@ -1111,11 +1468,16 @@ mod tests {
         assert_eq!(req.path, "/");
         assert_eq!(req.query("foo"), Some("bar"));
 
-        let req = try_parse("http://127.0.0.1:2376//v1.47/containers/json").unwrap().unwrap();
+        let req = try_parse("http://127.0.0.1:2376//v1.47/containers/json")
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "//v1.47/containers/json");
         assert_eq!(req.api_version, None);
 
-        let req = try_parse("http://127.0.0.1:2376/v1.44/images/mongodb%2Fmongodb-atlas-local:8.0/json").unwrap().unwrap();
+        let req =
+            try_parse("http://127.0.0.1:2376/v1.44/images/mongodb%2Fmongodb-atlas-local:8.0/json")
+                .unwrap()
+                .unwrap();
         assert_eq!(req.path, "/images/mongodb/mongodb-atlas-local:8.0/json");
         assert_eq!(req.api_version, Some((1, 44)));
 
@@ -1159,7 +1521,10 @@ mod tests {
             "GET  HTTP/1.1\r\nHost: d\r\n\r\n",
             "GET /_ping HTTP/2.0\r\nHost: d\r\n\r\n",
         ] {
-            assert!(try_raw(bad_line).is_err(), "accepted malformed request line: {bad_line:?}");
+            assert!(
+                try_raw(bad_line).is_err(),
+                "accepted malformed request line: {bad_line:?}"
+            );
         }
     }
 
@@ -1169,19 +1534,35 @@ mod tests {
     #[test]
     fn upgrades_only_when_asked() {
         let reply = |headers: Vec<(String, String)>| {
-            let req = Request { method: "POST".into(), path: "/exec/x/start".into(), api_version: None, query: Vec::new(), headers, body: Vec::new(), http10: false, needs_continue: Cell::new(false), streamed: Cell::new(Streamed::No) };
+            let req = Request {
+                method: "POST".into(),
+                path: "/exec/x/start".into(),
+                api_version: None,
+                query: Vec::new(),
+                headers,
+                body: Vec::new(),
+                http10: false,
+                needs_continue: Cell::new(false),
+                streamed: Cell::new(Streamed::No),
+            };
             let mut out = Vec::new();
             upgrade_if_asked(&req, &mut out).unwrap();
             String::from_utf8(out).unwrap()
         };
-        let asked = reply(vec![("Upgrade".into(), "tcp".into()), ("Connection".into(), "Upgrade".into())]);
+        let asked = reply(vec![
+            ("Upgrade".into(), "tcp".into()),
+            ("Connection".into(), "Upgrade".into()),
+        ]);
         assert!(asked.starts_with("HTTP/1.1 101 "), "{asked}");
         assert!(asked.contains("Upgrade: tcp\r\n"), "{asked}");
         let other = reply(vec![("upgrade".into(), "h2c".into())]);
         assert!(other.starts_with("HTTP/1.1 101 "), "{other}");
         let plain = reply(Vec::new());
         assert!(plain.starts_with("HTTP/1.1 200 OK\r\n"), "{plain}");
-        assert!(plain.contains("Content-Type: application/vnd.docker.raw-stream\r\n"), "{plain}");
+        assert!(
+            plain.contains("Content-Type: application/vnd.docker.raw-stream\r\n"),
+            "{plain}"
+        );
         assert!(!plain.contains("Upgrade"), "{plain}");
     }
 
@@ -1213,7 +1594,11 @@ mod tests {
             let first = read_request(&mut r, |_, _| false).unwrap().unwrap();
             assert_eq!(first.body, b"{}", "{tail:?}");
             let second = read_request(&mut r, |_, _| false).unwrap().unwrap();
-            assert_eq!((second.method.as_str(), second.path.as_str()), ("GET", "/_ping"), "{tail:?}");
+            assert_eq!(
+                (second.method.as_str(), second.path.as_str()),
+                ("GET", "/_ping"),
+                "{tail:?}"
+            );
         }
 
         // Chunk extensions + multiple chunks + multi-line trailers on both
@@ -1229,23 +1614,33 @@ mod tests {
             "GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n",
         );
         let mut r = sock(streamed_raw.as_bytes());
-        let first = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive")).unwrap().unwrap();
+        let first = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive"))
+            .unwrap()
+            .unwrap();
         let mut data = Vec::new();
         Body::new(&first, &mut r).read_to_end(&mut data).unwrap();
         assert_eq!(data, b"hello world");
         assert!(finish_body(&first, &mut r));
         let second = read_request(&mut r, |_, _| false).unwrap().unwrap();
-        assert_eq!((second.method.as_str(), second.path.as_str()), ("GET", "/_ping"));
+        assert_eq!(
+            (second.method.as_str(), second.path.as_str()),
+            ("GET", "/_ping")
+        );
 
         let empty_chunked = "POST /images/load HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Empty: 1\r\n\r\nGET /_ping HTTP/1.1\r\nHost: d\r\n\r\n";
         let mut r = sock(empty_chunked.as_bytes());
-        let first = read_request(&mut r, |_, p| p == "/images/load").unwrap().unwrap();
+        let first = read_request(&mut r, |_, p| p == "/images/load")
+            .unwrap()
+            .unwrap();
         let mut data = Vec::new();
         Body::new(&first, &mut r).read_to_end(&mut data).unwrap();
         assert!(data.is_empty());
         assert!(finish_body(&first, &mut r));
         let second = read_request(&mut r, |_, _| false).unwrap().unwrap();
-        assert_eq!((second.method.as_str(), second.path.as_str()), ("GET", "/_ping"));
+        assert_eq!(
+            (second.method.as_str(), second.path.as_str()),
+            ("GET", "/_ping")
+        );
     }
 
     /// Trailer sections and chunk framing are bounded and validated in both
@@ -1256,8 +1651,16 @@ mod tests {
         let prefix = "POST /containers/create HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n";
 
         // Single giant trailer line past MAX_TRAILERS -> InvalidData.
-        let giant = format!("{prefix}X-Big: {}\r\n\r\n", "a".repeat(MAX_TRAILERS as usize + 64));
-        assert_eq!(read_request(&mut sock(giant.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let giant = format!(
+            "{prefix}X-Big: {}\r\n\r\n",
+            "a".repeat(MAX_TRAILERS as usize + 64)
+        );
+        assert_eq!(
+            read_request(&mut sock(giant.as_bytes()), |_, _| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Many trailer lines summing past MAX_TRAILERS -> InvalidData.
         let mut many_bytes = String::from(prefix);
@@ -1265,7 +1668,12 @@ mod tests {
             many_bytes.push_str(&format!("X-Pad-{i:03}: {}\r\n", "b".repeat(100)));
         }
         many_bytes.push_str("\r\n");
-        assert_eq!(read_request(&mut sock(many_bytes.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_request(&mut sock(many_bytes.as_bytes()), |_, _| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Exceeding MAX_TRAILER_LINES even while well under MAX_TRAILERS -> InvalidData.
         let mut many_lines = String::from(prefix);
@@ -1274,7 +1682,12 @@ mod tests {
         }
         many_lines.push_str("\r\n");
         assert!(many_lines.len() < MAX_TRAILERS as usize + prefix.len());
-        assert_eq!(read_request(&mut sock(many_lines.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_request(&mut sock(many_lines.as_bytes()), |_, _| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Same oversized-trailer rejection on the streamed Body path.
         let streamed_big = format!(
@@ -1282,8 +1695,16 @@ mod tests {
             "z".repeat(MAX_TRAILERS as usize + 16),
         );
         let mut r = sock(streamed_big.as_bytes());
-        let req = read_request(&mut r, |_, p| p == "/images/load").unwrap().unwrap();
-        assert_eq!(Body::new(&req, &mut r).read_to_end(&mut Vec::new()).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        let req = read_request(&mut r, |_, p| p == "/images/load")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            Body::new(&req, &mut r)
+                .read_to_end(&mut Vec::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(!finish_body(&req, &mut r));
 
         // Truncated trailers hit UnexpectedEof and prevent keep-alive reuse.
@@ -1293,8 +1714,17 @@ mod tests {
             "POST /images/load HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
         ] {
             let mut r = sock(cut_raw.as_bytes());
-            let req = read_request(&mut r, |_, p| p == "/images/load").unwrap().unwrap();
-            assert_eq!(Body::new(&req, &mut r).read_to_end(&mut Vec::new()).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{cut_raw:?}");
+            let req = read_request(&mut r, |_, p| p == "/images/load")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                Body::new(&req, &mut r)
+                    .read_to_end(&mut Vec::new())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof,
+                "{cut_raw:?}"
+            );
             assert!(!finish_body(&req, &mut r));
         }
 
@@ -1333,7 +1763,9 @@ mod tests {
 
         // HTAB in chunk extensions remains valid per RFC 9112 §7.1.1.
         let htab_ext = "POST /x HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=\t1\r\nhello\r\n0\r\n\r\n";
-        let req = read_request(&mut sock(htab_ext.as_bytes()), |_, _| false).unwrap().unwrap();
+        let req = read_request(&mut sock(htab_ext.as_bytes()), |_, _| false)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.body, b"hello");
 
         // Truncated buffered Content-Length and chunked bodies return UnexpectedEof.
@@ -1342,7 +1774,13 @@ mod tests {
             "POST /x HTTP/1.1\r\nHost: d\r\nContent-Length: 8388608\r\n\r\n",
             "POST /x HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhel",
         ] {
-            assert_eq!(read_request(&mut sock(short.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::UnexpectedEof, "{short:?}");
+            assert_eq!(
+                read_request(&mut sock(short.as_bytes()), |_, _| false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof,
+                "{short:?}"
+            );
         }
     }
 
@@ -1366,8 +1804,20 @@ mod tests {
             "GET /_ping HTTP/1.1\r\nHost: d\r\nX-Foo: a\0b\r\n\r\n",
             "GET /_ping HTTP/1.1\r\nHost: d\r\nX-Foo: a\x7fb\r\n\r\n",
         ] {
-            assert_eq!(read_request(&mut sock(bad.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData, "buffered: {bad:?}");
-            assert_eq!(read_request(&mut sock(bad.as_bytes()), |_, _| true).unwrap_err().kind(), io::ErrorKind::InvalidData, "streamed: {bad:?}");
+            assert_eq!(
+                read_request(&mut sock(bad.as_bytes()), |_, _| false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "buffered: {bad:?}"
+            );
+            assert_eq!(
+                read_request(&mut sock(bad.as_bytes()), |_, _| true)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "streamed: {bad:?}"
+            );
         }
 
         // Valid headers with OWS tabs/spaces around values and empty values pass.
@@ -1388,7 +1838,9 @@ mod tests {
         // 1. Buffered Content-Length: client waits for 100 Continue before writing body.
         {
             let (mut client, server) = UnixStream::pair().unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let t = std::thread::spawn(move || {
                 let mut r = BufReader::new(server);
                 let first = read_request(&mut r, |_, _| false).unwrap().unwrap();
@@ -1399,7 +1851,9 @@ mod tests {
             let mut interim = [0u8; 25];
             client.read_exact(&mut interim).unwrap();
             assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
-            client.write_all(b"{\"a\":12345}GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n").unwrap();
+            client
+                .write_all(b"{\"a\":12345}GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n")
+                .unwrap();
             drop(client);
             let (body, m, p) = t.join().unwrap();
             assert_eq!(body, b"{\"a\":12345}");
@@ -1410,12 +1864,16 @@ mod tests {
         //    read_request does NOT emit 100 Continue; Body::read emits it lazily.
         {
             let (mut client, server) = UnixStream::pair().unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let (head_done_tx, head_done_rx) = mpsc::channel();
             let (go_read_tx, go_read_rx) = mpsc::channel();
             let t = std::thread::spawn(move || {
                 let mut r = BufReader::new(server);
-                let req = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive")).unwrap().unwrap();
+                let req = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive"))
+                    .unwrap()
+                    .unwrap();
                 assert!(req.needs_continue());
                 head_done_tx.send(()).unwrap();
                 go_read_rx.recv().unwrap();
@@ -1431,9 +1889,14 @@ mod tests {
             // Confirm nothing was written before the handler reads Body.
             client.set_nonblocking(true).unwrap();
             let mut peek = [0u8; 1];
-            assert_eq!(client.read(&mut peek).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(
+                client.read(&mut peek).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
             client.set_nonblocking(false).unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             go_read_tx.send(()).unwrap();
             let mut interim = [0u8; 25];
             client.read_exact(&mut interim).unwrap();
@@ -1449,11 +1912,15 @@ mod tests {
         //    answering adds Connection: close and finish_body closes the connection.
         {
             let (mut client, server) = UnixStream::pair().unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let t = std::thread::spawn(move || {
                 let mut w = server.try_clone().unwrap();
                 let mut r = BufReader::new(server);
-                let req = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive")).unwrap().unwrap();
+                let req = read_request(&mut r, |m, p| m == "PUT" && p.ends_with("/archive"))
+                    .unwrap()
+                    .unwrap();
                 assert!(req.needs_continue());
                 serving(&req);
                 error(&mut w, 404, "No such container").unwrap();
@@ -1473,19 +1940,42 @@ mod tests {
 
         // 4. Oversized buffered body, HTTP/1.0, and bodiless requests must NOT send 100 Continue.
         for (raw, check_too_large) in [
-            (format!("POST /x HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", MAX_BODY + 1), true),
-            ("POST /x HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}".to_owned(), false),
-            ("GET /_ping HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\n\r\n".to_owned(), false),
-            ("POST /x HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n".to_owned(), false),
+            (
+                format!(
+                    "POST /x HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n",
+                    MAX_BODY + 1
+                ),
+                true,
+            ),
+            (
+                "POST /x HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}"
+                    .to_owned(),
+                false,
+            ),
+            (
+                "GET /_ping HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\n\r\n".to_owned(),
+                false,
+            ),
+            (
+                "POST /x HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\nContent-Length: 0\r\n\r\n"
+                    .to_owned(),
+                false,
+            ),
         ] {
             let (mut client, server) = UnixStream::pair().unwrap();
             client.write_all(raw.as_bytes()).unwrap();
             client.shutdown(std::net::Shutdown::Write).unwrap();
-            let req = read_request(&mut BufReader::new(server), |_, _| false).unwrap().unwrap();
+            let req = read_request(&mut BufReader::new(server), |_, _| false)
+                .unwrap()
+                .unwrap();
             assert_eq!(req.too_large(), check_too_large, "{raw:?}");
             let mut reply = Vec::new();
             client.read_to_end(&mut reply).unwrap();
-            assert!(reply.is_empty(), "unexpected 100 Continue for {raw:?}: {:?}", String::from_utf8_lossy(&reply));
+            assert!(
+                reply.is_empty(),
+                "unexpected 100 Continue for {raw:?}: {:?}",
+                String::from_utf8_lossy(&reply)
+            );
         }
     }
 
@@ -1511,15 +2001,32 @@ mod tests {
             "POST /x HTTP/1.1\r\nHost: d\r\nContent-Length: abc\r\n\r\n",
             "POST /x HTTP/1.1\r\nHost: d\r\nContent-Length: \r\n\r\n",
         ] {
-            assert_eq!(read_request(&mut sock(bad.as_bytes()), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData, "buffered accepted: {bad:?}");
-            assert_eq!(read_request(&mut sock(bad.as_bytes()), |_, _| true).unwrap_err().kind(), io::ErrorKind::InvalidData, "streamed accepted: {bad:?}");
+            assert_eq!(
+                read_request(&mut sock(bad.as_bytes()), |_, _| false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "buffered accepted: {bad:?}"
+            );
+            assert_eq!(
+                read_request(&mut sock(bad.as_bytes()), |_, _| true)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData,
+                "streamed accepted: {bad:?}"
+            );
         }
 
         // TE+CL with Expect: 100-continue must reject without sending 100 Continue.
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(b"POST /x HTTP/1.1\r\nHost: d\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n").unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(read_request(&mut BufReader::new(server), |_, _| false).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_request(&mut BufReader::new(server), |_, _| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).unwrap();
         assert!(reply.is_empty());
@@ -1529,7 +2036,9 @@ mod tests {
             "POST /x HTTP/1.1\r\nHost: d\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nabcd",
             "POST /x HTTP/1.1\r\nHost: d\r\nContent-Length: 4, 4\r\n\r\nabcd",
         ] {
-            let req = read_request(&mut sock(dup.as_bytes()), |_, _| false).unwrap().unwrap();
+            let req = read_request(&mut sock(dup.as_bytes()), |_, _| false)
+                .unwrap()
+                .unwrap();
             assert_eq!(req.body, b"abcd", "{dup:?}");
         }
     }
@@ -1547,18 +2056,30 @@ mod tests {
         let t0 = Instant::now();
         let err = read_request_with_timeout(&mut r, timeout, |_, _| false).unwrap_err();
         assert!(
-            matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
             "expected timeout error, got {err:?}"
         );
-        assert!(t0.elapsed() < Duration::from_secs(2), "idle read took {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "idle read took {:?}",
+            t0.elapsed()
+        );
 
         // 2. Partial header that never finishes also times out.
         let (mut client_slow, server_slow) = UnixStream::pair().unwrap();
-        client_slow.write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n").unwrap();
+        client_slow
+            .write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n")
+            .unwrap();
         let mut r = BufReader::new(server_slow);
         let err = read_request_with_timeout(&mut r, timeout, |_, _| false).unwrap_err();
         assert!(
-            matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
             "expected timeout error on partial header, got {err:?}"
         );
     }
@@ -1576,20 +2097,31 @@ mod tests {
         let writer_handle = server.try_clone().unwrap();
         let mut r = BufReader::new(server);
         let peer = std::thread::spawn(move || {
-            client.write_all(b"POST /build HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            client
+                .write_all(b"POST /build HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .unwrap();
             // Sleep well past the 60 ms header timeout before sending the streamed body.
             std::thread::sleep(Duration::from_millis(160));
             client.write_all(b"5\r\nhello\r\n0\r\n\r\n").unwrap();
             client
         });
 
-        let req = read_request_with_timeout(&mut r, header_timeout, |m, p| m == "POST" && p == "/build")
-            .unwrap()
-            .unwrap();
+        let req =
+            read_request_with_timeout(&mut r, header_timeout, |m, p| m == "POST" && p == "/build")
+                .unwrap()
+                .unwrap();
         assert_eq!(req.path, "/build");
         // Clearing SO_RCVTIMEO clears it on the underlying Unix socket for both `r` and clones.
-        assert_eq!(r.get_ref().read_timeout().unwrap(), None, "reader timeout must be cleared");
-        assert_eq!(writer_handle.read_timeout().unwrap(), None, "cloned handle must also have no read timeout");
+        assert_eq!(
+            r.get_ref().read_timeout().unwrap(),
+            None,
+            "reader timeout must be cleared"
+        );
+        assert_eq!(
+            writer_handle.read_timeout().unwrap(),
+            None,
+            "cloned handle must also have no read timeout"
+        );
 
         let mut body = Body::new(&req, &mut r);
         let mut payload = String::new();
@@ -1610,10 +2142,16 @@ mod tests {
             client
         });
 
-        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false).unwrap().unwrap();
+        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "/containers/x/attach");
         let mut stdin = r.get_ref().try_clone().unwrap();
-        assert_eq!(stdin.read_timeout().unwrap(), None, "hijacked clone must have no read timeout");
+        assert_eq!(
+            stdin.read_timeout().unwrap(),
+            None,
+            "hijacked clone must have no read timeout"
+        );
         let mut line = [0u8; 18];
         stdin.read_exact(&mut line).unwrap();
         assert_eq!(&line, b"interactive-input\n");
@@ -1623,21 +2161,35 @@ mod tests {
         // wait re-arms `header_timeout` and times out cleanly.
         let (mut client, server) = UnixStream::pair().unwrap();
         let mut r = BufReader::new(server);
-        client.write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n").unwrap();
-        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false).unwrap().unwrap();
+        client
+            .write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n")
+            .unwrap();
+        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "/_ping");
         assert_eq!(r.get_ref().read_timeout().unwrap(), None);
         // Second read on the idle keep-alive socket must re-arm and time out.
         let err = read_request_with_timeout(&mut r, header_timeout, |_, _| false).unwrap_err();
-        assert!(matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut), "expected idle keep-alive timeout, got {err:?}");
+        assert!(
+            matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "expected idle keep-alive timeout, got {err:?}"
+        );
         drop(client);
 
         // 4. Clearing timeout also succeeds when the peer half-closes right after sending headers.
         let (mut client, server) = UnixStream::pair().unwrap();
-        client.write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n").unwrap();
+        client
+            .write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n")
+            .unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut r = BufReader::new(server);
-        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false).unwrap().unwrap();
+        let req = read_request_with_timeout(&mut r, header_timeout, |_, _| false)
+            .unwrap()
+            .unwrap();
         assert_eq!(req.path, "/_ping");
         assert_eq!(r.get_ref().read_timeout().unwrap(), None);
     }

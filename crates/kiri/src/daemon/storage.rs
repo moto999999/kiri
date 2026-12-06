@@ -57,7 +57,8 @@ const IGNORED: &[&str] = &[".DS_Store", "lost+found", MOVING, REPLACED, MARKER];
 const RESTART_ENV: &str = "KIRI_STORAGE_RESTART";
 
 /// What other requests get while the data moves.
-const MOVING_TEXT: &str = "Kiri is moving its data to another folder: try again when Settings → Storage says it's done";
+const MOVING_TEXT: &str =
+    "Kiri is moving its data to another folder: try again when Settings → Storage says it's done";
 
 /// The agent's folder on this system, if it has one apart from the data
 /// folder.
@@ -72,7 +73,13 @@ fn agent_default() -> Option<&'static Path> {
 /// /var/lib/kiri for the default folder, else `<root>/agent`. None
 /// elsewhere. `guest.rs` hands a chosen one to the agent.
 pub fn agent_dir(root: &Path, default: &Path) -> Option<PathBuf> {
-    agent_default().map(|agent| if root == default { agent.to_owned() } else { root.join("agent") })
+    agent_default().map(|agent| {
+        if root == default {
+            agent.to_owned()
+        } else {
+            root.join("agent")
+        }
+    })
 }
 
 /// One folder a move copies: `from` into `to`, leaving out `skip` (names
@@ -89,12 +96,30 @@ pub struct Part {
 /// folder for it (a Linux host's /var/lib/kiri).
 pub fn parts(current: &Path, target: &Path, default: &Path, agent: Option<&Path>) -> Vec<Part> {
     let Some(agent) = agent else {
-        return vec![Part { from: current.to_owned(), to: target.to_owned(), skip: Vec::new() }];
+        return vec![Part {
+            from: current.to_owned(),
+            to: target.to_owned(),
+            skip: Vec::new(),
+        }];
     };
-    let agent_of = |root: &Path| if root == default { agent.to_owned() } else { root.join("agent") };
+    let agent_of = |root: &Path| {
+        if root == default {
+            agent.to_owned()
+        } else {
+            root.join("agent")
+        }
+    };
     vec![
-        Part { from: current.to_owned(), to: target.to_owned(), skip: vec!["agent"] },
-        Part { from: agent_of(current), to: agent_of(target), skip: Vec::new() },
+        Part {
+            from: current.to_owned(),
+            to: target.to_owned(),
+            skip: vec!["agent"],
+        },
+        Part {
+            from: agent_of(current),
+            to: agent_of(target),
+            skip: Vec::new(),
+        },
     ]
 }
 
@@ -109,9 +134,13 @@ pub struct Checked {
 
 /// `path` with its links resolved as far as it exists.
 fn real(path: &Path) -> PathBuf {
-    let Some(near) = treecopy::existing_ancestor(path) else { return path.to_owned() };
+    let Some(near) = treecopy::existing_ancestor(path) else {
+        return path.to_owned();
+    };
     let rest = path.strip_prefix(near).unwrap_or(Path::new(""));
-    near.canonicalize().unwrap_or_else(|_| near.to_owned()).join(rest)
+    near.canonicalize()
+        .unwrap_or_else(|_| near.to_owned())
+        .join(rest)
 }
 
 /// "12.3 GB".
@@ -142,7 +171,10 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
     for p in parts {
         let to = &p.to;
         if !to.is_absolute() || to.components().any(|c| matches!(c, Component::ParentDir)) {
-            return Err(format!("{} isn't a full path: choose a folder", to.display()));
+            return Err(format!(
+                "{} isn't a full path: choose a folder",
+                to.display()
+            ));
         }
         for q in parts {
             let (from, dest) = (real(&q.from), real(to));
@@ -150,10 +182,18 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
                 return Err(format!("Kiri's data is already in {}", to.display()));
             }
             if dest.starts_with(&from) {
-                return Err(format!("{} is inside Kiri's data folder {}: choose a folder outside it", to.display(), q.from.display()));
+                return Err(format!(
+                    "{} is inside Kiri's data folder {}: choose a folder outside it",
+                    to.display(),
+                    q.from.display()
+                ));
             }
             if from.starts_with(&dest) {
-                return Err(format!("Kiri's data folder {} is inside {}: choose another folder", q.from.display(), to.display()));
+                return Err(format!(
+                    "Kiri's data folder {} is inside {}: choose another folder",
+                    q.from.display(),
+                    to.display()
+                ));
             }
         }
         if to.symlink_metadata().is_ok() {
@@ -163,21 +203,36 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
             let others = std::fs::read_dir(to)
                 .map_err(|e| format!("{}: {e}", to.display()))?
                 .flatten()
-                .any(|e| !IGNORED.iter().any(|n| e.file_name() == *n) && !p.skip.iter().any(|n| e.file_name() == *n));
+                .any(|e| {
+                    !IGNORED.iter().any(|n| e.file_name() == *n)
+                        && !p.skip.iter().any(|n| e.file_name() == *n)
+                });
             if chosen::has_marker(to) {
                 replaces |= others;
             } else if others {
-                return Err(format!("{} isn't empty and doesn't hold Kiri's data: choose an empty folder, or make a new one", to.display()));
+                return Err(format!(
+                    "{} isn't empty and doesn't hold Kiri's data: choose an empty folder, or make a new one",
+                    to.display()
+                ));
             }
         }
-        let near = treecopy::existing_ancestor(to).ok_or_else(|| format!("{} isn't on any disk", to.display()))?;
+        let near = treecopy::existing_ancestor(to)
+            .ok_or_else(|| format!("{} isn't on any disk", to.display()))?;
         let fs = treecopy::fs_name(near).map_err(|e| format!("{}: {e}", near.display()))?;
         if treecopy::refused_fs(&fs) {
             let name = if fs == "exfat" { "exFAT" } else { "FAT" };
-            return Err(format!("{} is on a {name} drive, which can't hold Kiri's data (no sparse files, owners or links): choose a folder on another drive", to.display()));
+            return Err(format!(
+                "{} is on a {name} drive, which can't hold Kiri's data (no sparse files, owners or links): choose a folder on another drive",
+                to.display()
+            ));
         }
-        treecopy::probe_writable(near).map_err(|e| format!("Kiri can't write in {}: {e}", near.display()))?;
-        let bytes = if copy { treecopy::allocated(&p.from, &p.skip) } else { 0 };
+        treecopy::probe_writable(near)
+            .map_err(|e| format!("Kiri can't write in {}: {e}", near.display()))?;
+        let bytes = if copy {
+            treecopy::allocated(&p.from, &p.skip)
+        } else {
+            0
+        };
         let dev = treecopy::device(near).map_err(|e| format!("{}: {e}", near.display()))?;
         match needs.iter_mut().find(|(d, _, _)| *d == dev) {
             Some(n) => n.2 += bytes,
@@ -189,12 +244,21 @@ pub fn check_with(parts: &[Part], copy: bool) -> Result<Checked, String> {
         let want = bytes + headroom(*bytes);
         let have = treecopy::free_space(near).map_err(|e| format!("{}: {e}", near.display()))?;
         if have < want {
-            return Err(format!("{} has {} free, and Kiri's data needs {} there", near.display(), size(have), size(want)));
+            return Err(format!(
+                "{} has {} free, and Kiri's data needs {} there",
+                near.display(),
+                size(have),
+                size(want)
+            ));
         }
         needed += want;
         free = free.min(have);
     }
-    Ok(Checked { needed, free, replaces })
+    Ok(Checked {
+        needed,
+        free,
+        replaces,
+    })
 }
 
 /// The steps of [`migrate`] the progress callback is told about.
@@ -217,7 +281,12 @@ struct Placed {
 /// the folders the data is in now are as they were (apart from the marker,
 /// which says they hold Kiri data). `step` hears each step's bytes; an
 /// error from it stops the move.
-pub fn migrate(parts: &[Part], config: &Path, choice: &Choice, step: &mut dyn FnMut(&'static str, u64) -> io::Result<()>) -> io::Result<()> {
+pub fn migrate(
+    parts: &[Part],
+    config: &Path,
+    choice: &Choice,
+    step: &mut dyn FnMut(&'static str, u64) -> io::Result<()>,
+) -> io::Result<()> {
     let parts: Vec<&Part> = parts.iter().filter(|p| p.from.is_dir()).collect();
     let made: Vec<bool> = parts.iter().map(|p| !p.to.exists()).collect();
     let mut placed: Vec<Placed> = Vec::new();
@@ -232,7 +301,9 @@ pub fn migrate(parts: &[Part], config: &Path, choice: &Choice, step: &mut dyn Fn
             treecopy::copy_tree(&p.from, &staging, &p.skip, &mut |n| step(COPYING, n))?;
         }
         for p in &parts {
-            treecopy::verify_tree(&p.from, &p.to.join(MOVING), &p.skip, &mut |n| step(VERIFYING, n))?;
+            treecopy::verify_tree(&p.from, &p.to.join(MOVING), &p.skip, &mut |n| {
+                step(VERIFYING, n)
+            })?;
         }
         step(SWITCHING, 0)?;
         for p in &parts {
@@ -267,7 +338,12 @@ pub fn migrate(parts: &[Part], config: &Path, choice: &Choice, step: &mut dyn Fn
 /// the old folders so Remove old data works, prepares empty target folders
 /// with the marker (setting aside any prior Kiri data until commit), and
 /// commits `choice` atomically. A failure before commit restores everything.
-pub fn migrate_fresh(parts: &[Part], config: &Path, choice: &Choice, step: &mut dyn FnMut(&'static str, u64) -> io::Result<()>) -> io::Result<()> {
+pub fn migrate_fresh(
+    parts: &[Part],
+    config: &Path,
+    choice: &Choice,
+    step: &mut dyn FnMut(&'static str, u64) -> io::Result<()>,
+) -> io::Result<()> {
     let made: Vec<bool> = parts.iter().map(|p| !p.to.exists()).collect();
     let mut placed: Vec<Placed> = Vec::new();
     let result = (|| -> io::Result<()> {
@@ -279,7 +355,12 @@ pub fn migrate_fresh(parts: &[Part], config: &Path, choice: &Choice, step: &mut 
             std::fs::create_dir_all(&p.to)?;
             // Recorded before anything is set aside, so a failure partway
             // through this folder is undone along with the ones before it.
-            placed.push(Placed { to: p.to.clone(), moved_in: Vec::new(), set_aside: Vec::new(), had_marker: chosen::has_marker(&p.to) });
+            placed.push(Placed {
+                to: p.to.clone(),
+                moved_in: Vec::new(),
+                set_aside: Vec::new(),
+                had_marker: chosen::has_marker(&p.to),
+            });
             let done = placed.last_mut().expect("just pushed");
             for e in std::fs::read_dir(&p.to)? {
                 let name = e?.file_name();
@@ -320,7 +401,12 @@ pub fn migrate_fresh(parts: &[Part], config: &Path, choice: &Choice, step: &mut 
 /// before) into `.kiri-replaced`, then the copy, then the marker.
 fn place(p: &Part) -> io::Result<Placed> {
     let staging = p.to.join(MOVING);
-    let mut done = Placed { to: p.to.clone(), moved_in: Vec::new(), set_aside: Vec::new(), had_marker: chosen::has_marker(&p.to) };
+    let mut done = Placed {
+        to: p.to.clone(),
+        moved_in: Vec::new(),
+        set_aside: Vec::new(),
+        had_marker: chosen::has_marker(&p.to),
+    };
     let mut step = || -> io::Result<()> {
         for e in std::fs::read_dir(&p.to)? {
             let name = e?.file_name();
@@ -378,7 +464,13 @@ struct Moving {
     error: Option<String>,
 }
 
-static MOVE: Mutex<Moving> = Mutex::new(Moving { to: None, phase: "", done: 0, total: 0, error: None });
+static MOVE: Mutex<Moving> = Mutex::new(Moving {
+    to: None,
+    phase: "",
+    done: 0,
+    total: 0,
+    error: None,
+});
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static USED_CACHE: Mutex<Option<(PathBuf, Instant, u64)>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
@@ -493,14 +585,19 @@ fn effective_vm_in_use(
             }
         }
     };
-    let clamped_update = recorded_overhead.filter(|&saved| overhead < saved).map(|_| overhead);
+    let clamped_update = recorded_overhead
+        .filter(|&saved| overhead < saved)
+        .map(|_| overhead);
     (Some(raw.saturating_add(overhead)), clamped_update)
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn statvfs_bytes_from_counts(blocks: u64, bfree: u64, frsize: u64, bsize: u64) -> (u64, u64) {
     let unit = if frsize > 0 { frsize } else { bsize };
-    (blocks.saturating_sub(bfree).saturating_mul(unit), blocks.saturating_mul(unit))
+    (
+        blocks.saturating_sub(bfree).saturating_mul(unit),
+        blocks.saturating_mul(unit),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -512,7 +609,12 @@ fn statvfs_usage(path: &Path) -> Option<(u64, u64)> {
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
         return None;
     }
-    Some(statvfs_bytes_from_counts(s.f_blocks as u64, s.f_bfree as u64, s.f_frsize as u64, s.f_bsize as u64))
+    Some(statvfs_bytes_from_counts(
+        s.f_blocks as u64,
+        s.f_bfree as u64,
+        s.f_frsize as u64,
+        s.f_bsize as u64,
+    ))
 }
 
 #[derive(Default)]
@@ -557,7 +659,8 @@ fn used(root: &Path) -> u64 {
         return *n;
     }
     let default = kiri_image::Store::os_default_root().unwrap_or_default();
-    let n = treecopy::allocated(root, &["agent"]) + agent_dir(root, &default).map_or(0, |a| treecopy::allocated(&a, &[]));
+    let n = treecopy::allocated(root, &["agent"])
+        + agent_dir(root, &default).map_or(0, |a| treecopy::allocated(&a, &[]));
     *cached = Some((root.to_owned(), Instant::now(), n));
     n
 }
@@ -571,8 +674,12 @@ fn status(root: &Path, missing: bool) -> Value {
 fn status_with(root: &Path, missing: bool, disk: DiskInfo) -> Value {
     let default = kiri_image::Store::os_default_root().ok();
     let choice = chosen::read().ok().flatten();
-    let custom = choice.as_ref().is_some_and(|c| Some(&c.path) != default.as_ref());
-    let old = choice.and_then(|c| c.previous).filter(|p| p != root && p.is_dir());
+    let custom = choice
+        .as_ref()
+        .is_some_and(|c| Some(&c.path) != default.as_ref());
+    let old = choice
+        .and_then(|c| c.previous)
+        .filter(|p| p != root && p.is_dir());
     let active = moving();
     let m = moving_state();
     let near = treecopy::existing_ancestor(root);
@@ -624,13 +731,19 @@ pub fn report(engine: &Engine) -> Value {
             ),
         };
         let recorded = read_disk_overhead(root);
-        let (disk_in_use, clamped) = effective_vm_in_use(disk_host, logical_len, raw_in_use, capacity, recorded);
+        let (disk_in_use, clamped) =
+            effective_vm_in_use(disk_host, logical_len, raw_in_use, capacity, recorded);
         if let Some(updated) = clamped {
             write_disk_overhead(root, updated);
         }
         let disk_limit = Some(super::engine::vm_disk_gb().saturating_mul(1 << 30));
         let reclaimable = reclaimable_bytes(disk_host, disk_in_use);
-        DiskInfo { disk_host, disk_in_use, disk_limit, reclaimable }
+        DiskInfo {
+            disk_host,
+            disk_in_use,
+            disk_limit,
+            reclaimable,
+        }
     };
     #[cfg(target_os = "linux")]
     let disk = {
@@ -640,7 +753,14 @@ pub fn report(engine: &Engine) -> Value {
             Some((u, c)) => (Some(u), Some(c)),
             None => (None, None),
         };
-        DiskInfo { disk_host: None, disk_in_use: None, disk_limit: None, reclaimable: None, fs_in_use, fs_capacity }
+        DiskInfo {
+            disk_host: None,
+            disk_in_use: None,
+            disk_limit: None,
+            reclaimable: None,
+            fs_in_use,
+            fs_capacity,
+        }
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let disk = DiskInfo::default();
@@ -711,7 +831,8 @@ pub fn reclaim(_engine: &Engine) -> Result<Value, Error> {
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
-const WSL_RECLAIM_CONFLICT: &str = "To reclaim disk space on Windows, open Kiri and choose Settings -> Storage -> Compact disk.";
+const WSL_RECLAIM_CONFLICT: &str =
+    "To reclaim disk space on Windows, open Kiri and choose Settings -> Storage -> Compact disk.";
 
 #[cfg(any(test, not(target_os = "macos")))]
 fn native_reclaim(wsl: bool) -> Result<Value, Error> {
@@ -733,7 +854,10 @@ fn native_reclaim(wsl: bool) -> Result<Value, Error> {
 /// parts moving there would copy.
 fn plan(root: &Path, requested: Option<&str>) -> Result<(PathBuf, Vec<Part>), Error> {
     if let Some(dir) = std::env::var_os("KIRI_DATA_DIR") {
-        return Err(Error::Conflict(format!("KIRI_DATA_DIR sets Kiri's data folder ({}): change it there", Path::new(&dir).display())));
+        return Err(Error::Conflict(format!(
+            "KIRI_DATA_DIR sets Kiri's data folder ({}): change it there",
+            Path::new(&dir).display()
+        )));
     }
     let default = kiri_image::Store::os_default_root()?;
     let target: PathBuf = match requested.map(str::trim).filter(|s| !s.is_empty()) {
@@ -741,7 +865,10 @@ fn plan(root: &Path, requested: Option<&str>) -> Result<(PathBuf, Vec<Part>), Er
         None => default.clone(),
     };
     if target == root {
-        return Err(Error::BadRequest(format!("Kiri's data is already in {}", root.display())));
+        return Err(Error::BadRequest(format!(
+            "Kiri's data is already in {}",
+            root.display()
+        )));
     }
     let parts = parts(root, &target, &default, agent_default());
     Ok((target, parts))
@@ -751,8 +878,12 @@ fn requested(req: &Request) -> Result<(Option<String>, bool), Error> {
     if req.body.is_empty() {
         return Ok((None, false));
     }
-    let body: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
-    Ok((body["path"].as_str().map(str::to_owned), body["fresh"].as_bool().unwrap_or(false)))
+    let body: Value = serde_json::from_slice(&req.body)
+        .map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    Ok((
+        body["path"].as_str().map(str::to_owned),
+        body["fresh"].as_bool().unwrap_or(false),
+    ))
 }
 
 /// `POST /kiri/storage/check {"path": …, "fresh": …}`: whether the data can move there.
@@ -783,18 +914,42 @@ fn start_to(requested: Option<&str>, fresh: bool, engine: &Arc<Engine>) -> Resul
     if ACTIVE.swap(true, Ordering::SeqCst) {
         return Err(Error::Conflict("Kiri's data is moving already".into()));
     }
-    let total = if fresh { 0 } else { parts.iter().map(|p| treecopy::allocated(&p.from, &p.skip)).sum() };
-    *moving_state() = Moving { to: Some(target.clone()), phase: "stopping", done: 0, total, error: None };
+    let total = if fresh {
+        0
+    } else {
+        parts
+            .iter()
+            .map(|p| treecopy::allocated(&p.from, &p.skip))
+            .sum()
+    };
+    *moving_state() = Moving {
+        to: Some(target.clone()),
+        phase: "stopping",
+        done: 0,
+        total,
+        error: None,
+    };
     let answer = status(&root, false);
     let engine = engine.clone();
-    std::thread::Builder::new().name("kiri-storage-move".into()).spawn(move || run_move(&engine, &root, &target, &parts, fresh))?;
+    std::thread::Builder::new()
+        .name("kiri-storage-move".into())
+        .spawn(move || run_move(&engine, &root, &target, &parts, fresh))?;
     Ok(answer)
 }
 
 fn run_move(engine: &Engine, root: &Path, target: &Path, parts: &[Part], fresh: bool) {
-    crate::diag::info!("moving Kiri's data", from = root.display(), to = target.display(), fresh = fresh);
+    crate::diag::info!(
+        "moving Kiri's data",
+        from = root.display(),
+        to = target.display(),
+        fresh = fresh
+    );
     let fail = |e: String, resume: Option<(Vec<String>, bool)>| {
-        crate::diag::error!("Kiri's data did not move; it stays where it was", to = target.display(), error = &e);
+        crate::diag::error!(
+            "Kiri's data did not move; it stays where it was",
+            to = target.display(),
+            error = &e
+        );
         {
             let mut m = moving_state();
             m.to = None;
@@ -820,7 +975,10 @@ fn run_move(engine: &Engine, root: &Path, target: &Path, parts: &[Part], fresh: 
         Ok(c) => c,
         Err(e) => return fail(e.to_string(), Some((running, was_stopped))),
     };
-    let choice = Choice { path: target.to_owned(), previous: Some(root.to_owned()) };
+    let choice = Choice {
+        path: target.to_owned(),
+        previous: Some(root.to_owned()),
+    };
     let mut on_step = |phase: &'static str, n: u64| {
         let mut m = moving_state();
         if m.phase != phase {
@@ -840,10 +998,17 @@ fn run_move(engine: &Engine, root: &Path, target: &Path, parts: &[Part], fresh: 
     }
     moving_state().phase = "restarting";
     let restart_ids = if fresh { Vec::new() } else { running };
-    crate::diag::info!("Kiri's data moved; the engine starts again on it", to = target.display(), containers = restart_ids.len());
+    crate::diag::info!(
+        "Kiri's data moved; the engine starts again on it",
+        to = target.display(),
+        containers = restart_ids.len()
+    );
     after_commit(root);
     let e = restart(&restart_ids);
-    crate::diag::error!("the engine did not start again after the move; it exits for launchd or systemd to start it", error = e);
+    crate::diag::error!(
+        "the engine did not start again after the move; it exits for launchd or systemd to start it",
+        error = e
+    );
     std::process::exit(1);
 }
 
@@ -853,7 +1018,10 @@ fn after_commit(old: &Path) {
     // Kiri Lite's docker link and plugin folder are in the data folder.
     #[cfg(target_os = "macos")]
     if let Err(e) = crate::setup::relink_cli(old) {
-        crate::diag::warn!("docker's links into the data folder were not updated", error = e);
+        crate::diag::warn!(
+            "docker's links into the data folder were not updated",
+            error = e
+        );
     }
     // The old agent data comes out from under the new folder's mount,
     // into the old folder, so Remove old data finds it there.
@@ -929,9 +1097,19 @@ fn restart(running: &[String]) -> io::Error {
 /// On the daemon a move started again: the containers that ran before it
 /// start again.
 pub fn after_restart(engine: &Arc<Engine>) {
-    let Ok(list) = std::env::var(RESTART_ENV) else { return };
-    let ids: Vec<String> = list.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    crate::diag::info!("Kiri's data is in its new folder", folder = engine.store.root().display(), containers = ids.len());
+    let Ok(list) = std::env::var(RESTART_ENV) else {
+        return;
+    };
+    let ids: Vec<String> = list
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    crate::diag::info!(
+        "Kiri's data is in its new folder",
+        folder = engine.store.root().display(),
+        containers = ids.len()
+    );
     if !ids.is_empty() {
         let engine = engine.clone();
         std::thread::spawn(move || engine.start_again(&ids));
@@ -944,8 +1122,12 @@ pub fn remove_old(engine: &Engine) -> Result<Value, Error> {
         return Err(Error::Conflict(MOVING_TEXT.into()));
     }
     let root = engine.store.root();
-    let mut choice = chosen::read()?.ok_or_else(|| Error::Conflict("there is no old data to remove".into()))?;
-    let old = choice.previous.clone().ok_or_else(|| Error::Conflict("there is no old data to remove".into()))?;
+    let mut choice =
+        chosen::read()?.ok_or_else(|| Error::Conflict("there is no old data to remove".into()))?;
+    let old = choice
+        .previous
+        .clone()
+        .ok_or_else(|| Error::Conflict("there is no old data to remove".into()))?;
     remove_old_folder(&old, root).map_err(Error::Conflict)?;
     choice.previous = None;
     if kiri_image::Store::os_default_root().is_ok_and(|d| d == choice.path) {
@@ -968,7 +1150,10 @@ fn remove_old_folder(old: &Path, root: &Path) -> Result<(), String> {
         return Ok(());
     }
     if !chosen::has_marker(old) {
-        return Err(format!("{} doesn't look like Kiri's old data; remove it yourself if you're sure", old.display()));
+        return Err(format!(
+            "{} doesn't look like Kiri's old data; remove it yourself if you're sure",
+            old.display()
+        ));
     }
     std::fs::remove_dir_all(old).map_err(|e| format!("{}: {e}", old.display()))
 }
@@ -985,7 +1170,8 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
     let mut r = BufReader::new(stream);
     let unavailable = chosen::Unavailable(missing.to_owned()).to_string();
     loop {
-        let req = match http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false) {
+        let req = match http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false)
+        {
             Ok(Some(req)) => req,
             Ok(None) => break,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
@@ -998,9 +1184,16 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
         }
         http::serving(&req);
         match (req.method.as_str(), req.path.as_str()) {
-            ("GET" | "HEAD", "/_ping") => http::respond(&mut w, 200, "text/plain; charset=utf-8", if req.method == "HEAD" { b"" } else { b"OK" })?,
+            ("GET" | "HEAD", "/_ping") => http::respond(
+                &mut w,
+                200,
+                "text/plain; charset=utf-8",
+                if req.method == "HEAD" { b"" } else { b"OK" },
+            )?,
             ("GET", "/version") => http::json(&mut w, 200, &super::api::version().to_string())?,
-            ("GET", "/kiri/storage") => http::json(&mut w, 200, &status(missing, true).to_string())?,
+            ("GET", "/kiri/storage") => {
+                http::json(&mut w, 200, &status(missing, true).to_string())?
+            }
             ("POST", "/kiri/storage/check") => match check_unavailable(&req, missing) {
                 Ok(v) => http::json(&mut w, 200, &v.to_string())?,
                 Err(e) => http::error(&mut w, 400, &e)?,
@@ -1021,7 +1214,10 @@ pub fn serve_unavailable(stream: UnixStream, missing: &Path) -> io::Result<()> {
             ("POST", "/kiri/storage/retry") => http::error(&mut w, 409, &unavailable)?,
             ("POST", "/kiri/storage/reset") => {
                 chosen::clear()?;
-                crate::diag::info!("storage choice forgotten: the engine starts on the default folder", was = missing.display());
+                crate::diag::info!(
+                    "storage choice forgotten: the engine starts on the default folder",
+                    was = missing.display()
+                );
                 http::empty(&mut w, 204)?;
                 let _ = w.flush();
                 restart_soon();
@@ -1071,7 +1267,11 @@ fn switch_unavailable(req: &Request, missing: &Path) -> Result<Value, String> {
     if kiri_image::Store::os_default_root().is_ok_and(|d| d == target) {
         chosen::clear().map_err(|e| e.to_string())?;
     } else {
-        chosen::write(&Choice { path: target.clone(), previous: None }).map_err(|e| e.to_string())?;
+        chosen::write(&Choice {
+            path: target.clone(),
+            previous: None,
+        })
+        .map_err(|e| e.to_string())?;
     }
     Ok(status(&target, false))
 }
@@ -1081,7 +1281,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("kiri-storage-move-{name}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("kiri-storage-move-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.canonicalize().unwrap()
@@ -1094,14 +1295,24 @@ mod tests {
         std::fs::create_dir_all(root.join("blobs/sha256")).unwrap();
         std::fs::create_dir_all(root.join("vm")).unwrap();
         std::fs::write(root.join("images.json"), b"[]").unwrap();
-        let hex: String = sha2::Sha256::digest(b"x").iter().map(|b| format!("{b:02x}")).collect();
+        let hex: String = sha2::Sha256::digest(b"x")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         std::fs::write(root.join("blobs/sha256").join(hex), b"x").unwrap();
-        std::fs::File::create(root.join("vm/data.img")).unwrap().set_len(64 << 20).unwrap();
+        std::fs::File::create(root.join("vm/data.img"))
+            .unwrap()
+            .set_len(64 << 20)
+            .unwrap();
         std::fs::write(root.join("vm/mac"), b"02:00:00:00:00:01").unwrap();
     }
 
     fn one(from: &Path, to: &Path) -> Vec<Part> {
-        vec![Part { from: from.to_owned(), to: to.to_owned(), skip: Vec::new() }]
+        vec![Part {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            skip: Vec::new(),
+        }]
     }
 
     #[test]
@@ -1158,9 +1369,16 @@ mod tests {
     #[test]
     fn a_move_copies_marks_and_commits() {
         let d = scratch("move");
-        let (root, target, config) = (d.join("kiri"), d.join("external/kiri"), d.join("state/storage.json"));
+        let (root, target, config) = (
+            d.join("kiri"),
+            d.join("external/kiri"),
+            d.join("state/storage.json"),
+        );
         data(&root);
-        let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
+        let choice = Choice {
+            path: target.clone(),
+            previous: Some(root.clone()),
+        };
         let mut copied = 0;
         migrate(&one(&root, &target), &config, &choice, &mut |phase, n| {
             if phase == COPYING {
@@ -1170,12 +1388,28 @@ mod tests {
         })
         .unwrap();
         assert_eq!(chosen::read_at(&config).unwrap(), Some(choice));
-        assert!(chosen::has_marker(&target) && !target.join(MOVING).exists() && !target.join(REPLACED).exists());
-        assert_eq!(std::fs::read(target.join("vm/mac")).unwrap(), b"02:00:00:00:00:01");
-        assert!(std::os::unix::fs::MetadataExt::blocks(&std::fs::metadata(target.join("vm/data.img")).unwrap()) * 512 < 1 << 20, "the VM's disk stays sparse");
+        assert!(
+            chosen::has_marker(&target)
+                && !target.join(MOVING).exists()
+                && !target.join(REPLACED).exists()
+        );
+        assert_eq!(
+            std::fs::read(target.join("vm/mac")).unwrap(),
+            b"02:00:00:00:00:01"
+        );
+        assert!(
+            std::os::unix::fs::MetadataExt::blocks(
+                &std::fs::metadata(target.join("vm/data.img")).unwrap()
+            ) * 512
+                < 1 << 20,
+            "the VM's disk stays sparse"
+        );
         assert!(copied < 1 << 20, "only data was copied: {copied}");
         assert!(root.join("images.json").is_file(), "the old folder is kept");
-        assert!(remove_old_folder(&target, &target).is_err(), "never the data folder itself");
+        assert!(
+            remove_old_folder(&target, &target).is_err(),
+            "never the data folder itself"
+        );
         remove_old_folder(&root, &target).unwrap();
         assert!(!root.exists());
         let _ = std::fs::remove_dir_all(&d);
@@ -1186,16 +1420,37 @@ mod tests {
     #[test]
     fn a_failed_copy_leaves_the_store_where_it_was() {
         let d = scratch("fail");
-        let (root, target, config) = (d.join("kiri"), d.join("external/kiri"), d.join("state/storage.json"));
+        let (root, target, config) = (
+            d.join("kiri"),
+            d.join("external/kiri"),
+            d.join("state/storage.json"),
+        );
         data(&root);
         let before = treecopy::sha256(&root.join("vm/mac")).unwrap();
-        let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
-        let e = migrate(&one(&root, &target), &config, &choice, &mut |_, _| Err(io::Error::other("the drive went away"))).unwrap_err();
+        let choice = Choice {
+            path: target.clone(),
+            previous: Some(root.clone()),
+        };
+        let e = migrate(&one(&root, &target), &config, &choice, &mut |_, _| {
+            Err(io::Error::other("the drive went away"))
+        })
+        .unwrap_err();
         assert!(e.to_string().contains("went away"));
-        assert!(!target.join(MOVING).exists() && !target.exists(), "the staging folder and the folder made for it are gone");
+        assert!(
+            !target.join(MOVING).exists() && !target.exists(),
+            "the staging folder and the folder made for it are gone"
+        );
         assert_eq!(chosen::read_at(&config).unwrap(), None, "no commit");
         assert_eq!(treecopy::sha256(&root.join("vm/mac")).unwrap(), before);
-        assert!(root.join("images.json").is_file() && root.join("blobs/sha256").read_dir().unwrap().next().is_some());
+        assert!(
+            root.join("images.json").is_file()
+                && root
+                    .join("blobs/sha256")
+                    .read_dir()
+                    .unwrap()
+                    .next()
+                    .is_some()
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1212,11 +1467,24 @@ mod tests {
         // A file where storage.json's folder would be.
         std::fs::write(d.join("state"), b"").unwrap();
         let config = d.join("state/storage.json");
-        let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
+        let choice = Choice {
+            path: target.clone(),
+            previous: Some(root.clone()),
+        };
         assert!(migrate(&one(&root, &target), &config, &choice, &mut |_, _| Ok(())).is_err());
-        assert_eq!(std::fs::read(target.join("images.json")).unwrap(), b"[\"old\"]");
-        assert!(!target.join("vm").exists() && !target.join(REPLACED).exists() && !target.join(MOVING).exists());
-        assert!(chosen::has_marker(&target), "it held Kiri data before, and still does");
+        assert_eq!(
+            std::fs::read(target.join("images.json")).unwrap(),
+            b"[\"old\"]"
+        );
+        assert!(
+            !target.join("vm").exists()
+                && !target.join(REPLACED).exists()
+                && !target.join(MOVING).exists()
+        );
+        assert!(
+            chosen::has_marker(&target),
+            "it held Kiri data before, and still does"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1224,13 +1492,45 @@ mod tests {
     /// default data folder, `<folder>/agent` for a chosen one.
     #[test]
     fn a_linux_host_moves_the_agent_folder_too() {
-        let (def, ext, agent) = (Path::new("/var/lib/kiri-daemon/.local/share/kiri"), Path::new("/media/ssd/kiri"), Path::new("/var/lib/kiri"));
+        let (def, ext, agent) = (
+            Path::new("/var/lib/kiri-daemon/.local/share/kiri"),
+            Path::new("/media/ssd/kiri"),
+            Path::new("/var/lib/kiri"),
+        );
         let p = parts(def, ext, def, Some(agent));
-        assert_eq!(p[0], Part { from: def.into(), to: ext.into(), skip: vec!["agent"] });
-        assert_eq!(p[1], Part { from: agent.into(), to: ext.join("agent"), skip: vec![] });
+        assert_eq!(
+            p[0],
+            Part {
+                from: def.into(),
+                to: ext.into(),
+                skip: vec!["agent"]
+            }
+        );
+        assert_eq!(
+            p[1],
+            Part {
+                from: agent.into(),
+                to: ext.join("agent"),
+                skip: vec![]
+            }
+        );
         let back = parts(ext, def, def, Some(agent));
-        assert_eq!(back[1], Part { from: ext.join("agent"), to: agent.into(), skip: vec![] });
-        assert_eq!(parts(def, ext, def, None), vec![Part { from: def.into(), to: ext.into(), skip: vec![] }]);
+        assert_eq!(
+            back[1],
+            Part {
+                from: ext.join("agent"),
+                to: agent.into(),
+                skip: vec![]
+            }
+        );
+        assert_eq!(
+            parts(def, ext, def, None),
+            vec![Part {
+                from: def.into(),
+                to: ext.into(),
+                skip: vec![]
+            }]
+        );
     }
 
     /// Starting fresh writes the marker and commits without copying old
@@ -1239,23 +1539,47 @@ mod tests {
     #[test]
     fn start_fresh_switches_without_copying_and_rolls_back_on_error() {
         let d = scratch("fresh");
-        let (root, target, config) = (d.join("kiri"), d.join("external/kiri"), d.join("state/storage.json"));
+        let (root, target, config) = (
+            d.join("kiri"),
+            d.join("external/kiri"),
+            d.join("state/storage.json"),
+        );
         data(&root);
-        let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
+        let choice = Choice {
+            path: target.clone(),
+            previous: Some(root.clone()),
+        };
         migrate_fresh(&one(&root, &target), &config, &choice, &mut |_, _| Ok(())).unwrap();
         assert_eq!(chosen::read_at(&config).unwrap(), Some(choice));
         assert!(chosen::has_marker(&target));
-        assert!(!target.join("images.json").exists(), "fresh target has no copied data");
-        assert!(chosen::has_marker(&root) && root.join("images.json").is_file(), "old folder kept and marked");
+        assert!(
+            !target.join("images.json").exists(),
+            "fresh target has no copied data"
+        );
+        assert!(
+            chosen::has_marker(&root) && root.join("images.json").is_file(),
+            "old folder kept and marked"
+        );
         remove_old_folder(&root, &target).unwrap();
         assert!(!root.exists());
         // Failed commit on an existing fresh target rolls back cleanly.
         let target2 = d.join("fresh2");
         std::fs::write(d.join("blocked"), b"").unwrap();
         let bad_cfg = d.join("blocked/storage.json");
-        let choice2 = Choice { path: target2.clone(), previous: Some(target.clone()) };
-        assert!(migrate_fresh(&one(&target, &target2), &bad_cfg, &choice2, &mut |_, _| Ok(())).is_err());
-        assert!(!target2.exists(), "newly made fresh folder is removed on rollback");
+        let choice2 = Choice {
+            path: target2.clone(),
+            previous: Some(target.clone()),
+        };
+        assert!(
+            migrate_fresh(&one(&target, &target2), &bad_cfg, &choice2, &mut |_, _| Ok(
+                ()
+            ))
+            .is_err()
+        );
+        assert!(
+            !target2.exists(),
+            "newly made fresh folder is removed on rollback"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1265,15 +1589,25 @@ mod tests {
     #[test]
     fn start_fresh_failing_partway_brings_back_what_it_set_aside() {
         let d = scratch("fresh-partial");
-        let (root, target, config) = (d.join("kiri"), d.join("external/kiri"), d.join("state/storage.json"));
+        let (root, target, config) = (
+            d.join("kiri"),
+            d.join("external/kiri"),
+            d.join("state/storage.json"),
+        );
         data(&root);
         data(&target);
         // In the order migrate_fresh will meet them.
-        let names: Vec<_> = std::fs::read_dir(&target).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let names: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         let last = names.last().unwrap();
         // What an interrupted earlier move left set aside under that name.
         std::fs::create_dir_all(target.join(REPLACED).join(last).join("left")).unwrap();
-        let choice = Choice { path: target.clone(), previous: Some(root.clone()) };
+        let choice = Choice {
+            path: target.clone(),
+            previous: Some(root.clone()),
+        };
         assert!(migrate_fresh(&one(&root, &target), &config, &choice, &mut |_, _| Ok(())).is_err());
         for n in &names {
             assert!(target.join(n).exists(), "{n:?} not brought back");
@@ -1290,10 +1624,18 @@ mod tests {
         data(&root);
         let file = d.join("afile");
         std::fs::write(&file, b"hi").unwrap();
-        assert!(check(&one(&root, &file)).unwrap_err().contains("isn't a folder"));
+        assert!(
+            check(&one(&root, &file))
+                .unwrap_err()
+                .contains("isn't a folder")
+        );
         let broken = d.join("broken");
         std::os::unix::fs::symlink(d.join("missing"), &broken).unwrap();
-        assert!(check(&one(&root, &broken)).unwrap_err().contains("isn't a folder"));
+        assert!(
+            check(&one(&root, &broken))
+                .unwrap_err()
+                .contains("isn't a folder")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1303,7 +1645,14 @@ mod tests {
     fn a_missing_marker_reports_storage_unavailable() {
         let d = scratch("unavailable");
         let gone = d.join("Volumes/External/kiri");
-        let e = chosen::resolve(Some(Choice { path: gone.clone(), previous: None }), d.join("default")).unwrap_err();
+        let e = chosen::resolve(
+            Some(Choice {
+                path: gone.clone(),
+                previous: None,
+            }),
+            d.join("default"),
+        )
+        .unwrap_err();
         assert_eq!(chosen::unavailable(&e), Some(gone.as_path()));
         let s = status(&gone, true);
         assert_eq!(s["state"], "unavailable");
@@ -1323,10 +1672,15 @@ mod tests {
         let gone = d.join("Volumes/External/kiri");
         let (mut client, server) = UnixStream::pair().unwrap();
         client
-            .write_all(b"GET /v1.47/containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"GET /v1.47/containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n",
+            )
             .unwrap();
         serve_unavailable(server, &gone).unwrap();
-        assert_eq!(http::current_serving(), ("GET".to_owned(), "/containers/json".to_owned()));
+        assert_eq!(
+            http::current_serving(),
+            ("GET".to_owned(), "/containers/json".to_owned())
+        );
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.starts_with("HTTP/1.1 503 "), "{resp}");
@@ -1339,7 +1693,10 @@ mod tests {
         assert_eq!(reclaimable_bytes(None, Some(100)), None);
         assert_eq!(reclaimable_bytes(Some(100), None), None);
         assert_eq!(reclaimable_bytes(Some(100), Some(200)), Some(0));
-        assert_eq!(reclaimable_bytes(Some(100 + RECLAIM_THRESHOLD), Some(100)), Some(0));
+        assert_eq!(
+            reclaimable_bytes(Some(100 + RECLAIM_THRESHOLD), Some(100)),
+            Some(0)
+        );
         assert_eq!(
             reclaimable_bytes(Some(100 + RECLAIM_THRESHOLD + 1), Some(100)),
             Some(RECLAIM_THRESHOLD + 1)
@@ -1348,7 +1705,10 @@ mod tests {
         assert_eq!(data_img_allocated(&d), None);
         data(&d);
         let alloc = data_img_allocated(&d).unwrap();
-        assert!(alloc < 1 << 20, "sparse data.img should allocate < 1 MiB, got {alloc}");
+        assert!(
+            alloc < 1 << 20,
+            "sparse data.img should allocate < 1 MiB, got {alloc}"
+        );
         let s = status_with(
             &d,
             false,
@@ -1388,7 +1748,10 @@ mod tests {
         );
         assert_eq!(clamped, None);
         assert_eq!(in_use_before, Some(101_690_000_000));
-        assert_eq!(reclaimable_bytes(Some(104_000_000_000), in_use_before), Some(2_310_000_000));
+        assert_eq!(
+            reclaimable_bytes(Some(104_000_000_000), in_use_before),
+            Some(2_310_000_000)
+        );
 
         // After FITRIM leaves `101.69 GB` on host, recorded overhead is `3.29 GB` and reclaimable is 0.
         let d = scratch("reclaim-overhead");
@@ -1402,7 +1765,10 @@ mod tests {
             Some(capacity),
             read_disk_overhead(&d),
         );
-        assert_eq!(reclaimable_bytes(Some(101_690_000_000), in_use_after), Some(0));
+        assert_eq!(
+            reclaimable_bytes(Some(101_690_000_000), in_use_after),
+            Some(0)
+        );
 
         // Fresh sparse disk (< 1 GiB of files) before first trim does not over-subtract lazy overhead.
         let (fresh_used, _) = effective_vm_in_use(
@@ -1413,7 +1779,10 @@ mod tests {
             None,
         );
         assert_eq!(fresh_used, Some(20_000_000));
-        assert_eq!(reclaimable_bytes(Some(2_020_000_000), fresh_used), Some(2_000_000_000));
+        assert_eq!(
+            reclaimable_bytes(Some(2_020_000_000), fresh_used),
+            Some(2_000_000_000)
+        );
 
         // Online-grown un-resized disk (`logical >> capacity`) caps static overhead safely.
         assert!(max_ext4_overhead(256 << 30, 64 << 30) <= (4 << 30) + (512 << 20));
@@ -1433,7 +1802,10 @@ mod tests {
         assert_eq!(in_use, 4 << 30);
         assert_eq!(capacity, 1 << 40);
         // Falls back to f_bsize when f_frsize is 0.
-        assert_eq!(statvfs_bytes_from_counts(1000, 750, 0, 4096), (250 * 4096, 1000 * 4096));
+        assert_eq!(
+            statvfs_bytes_from_counts(1000, 750, 0, 4096),
+            (250 * 4096, 1000 * 4096)
+        );
     }
 }
 
@@ -1487,28 +1859,37 @@ mod reclaim_regression_1139 {
                 let (stream, _) = listener.accept().unwrap();
                 let mut w = stream.try_clone().unwrap();
                 let mut r = BufReader::new(stream);
-                let req = http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!((req.method.as_str(), req.path.as_str()), ("POST", "/kiri/storage/reclaim"));
+                let req =
+                    http::read_request_with_timeout(&mut r, http::HEADER_TIMEOUT, |_, _| false)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(
+                    (req.method.as_str(), req.path.as_str()),
+                    ("POST", "/kiri/storage/reclaim")
+                );
                 crate::daemon::api::reply(&mut w, expected, 200).unwrap();
                 let _ = w.flush();
             }
         });
 
-        let wsl_http = crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
+        let wsl_http =
+            crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
         assert_eq!(wsl_http.status, 409);
         assert_eq!(wsl_http.error(), WSL_RECLAIM_CONFLICT);
 
         let wsl_cli = crate::storage_cli::reclaim_at(&sock, "host").unwrap_err();
         assert_eq!(wsl_cli.to_string(), WSL_RECLAIM_CONFLICT);
 
-        let linux_http = crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
+        let linux_http =
+            crate::client::request_to(&sock, "POST", "/kiri/storage/reclaim", None).unwrap();
         assert_eq!(linux_http.status, 200);
         assert_eq!(linux_http.json()["native"], true);
 
         let linux_cli = crate::storage_cli::reclaim_at(&sock, "host").unwrap();
-        assert!(linux_cli.contains("Native Linux uses the host filesystem directly"), "{linux_cli}");
+        assert!(
+            linux_cli.contains("Native Linux uses the host filesystem directly"),
+            "{linux_cli}"
+        );
 
         let mac_cli = crate::storage_cli::reclaim_at(&sock, "macOS").unwrap();
         assert!(mac_cli.contains("Reclaimed 12.1 GB in 0.8 s"), "{mac_cli}");

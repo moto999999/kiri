@@ -65,7 +65,8 @@ struct Ask {
 }
 
 fn parse(body: &[u8]) -> Result<Ask, Error> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let v: Value = serde_json::from_slice(body)
+        .map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let context = v["context"]
         .as_str()
         .filter(|c| c.starts_with('/'))
@@ -91,9 +92,12 @@ fn parse(body: &[u8]) -> Result<Ask, Error> {
         .to_owned();
     let mut tags = Vec::new();
     for t in strings("tags") {
-        let r = kiri_image::Reference::parse(&t).map_err(|_| Error::BadRequest(format!("invalid reference format: {t}")))?;
+        let r = kiri_image::Reference::parse(&t)
+            .map_err(|_| Error::BadRequest(format!("invalid reference format: {t}")))?;
         if r.is_digest() {
-            return Err(Error::BadRequest("build tag cannot contain a digest".into()));
+            return Err(Error::BadRequest(
+                "build tag cannot contain a digest".into(),
+            ));
         }
         tags.push(format!("{}/{}:{}", r.registry, r.repository, r.reference));
     }
@@ -112,7 +116,11 @@ fn parse(body: &[u8]) -> Result<Ask, Error> {
     let secrets = secrets(&v)?;
     let named_contexts = named_contexts(&v)?;
     let ulimits = ulimits(&v)?;
-    let dockerfile_name = if v["dockerfile_text"].is_string() { "Dockerfile".into() } else { name };
+    let dockerfile_name = if v["dockerfile_text"].is_string() {
+        "Dockerfile".into()
+    } else {
+        name
+    };
     Ok(Ask {
         raw: v.clone(),
         context: PathBuf::from(context),
@@ -127,18 +135,28 @@ fn parse(body: &[u8]) -> Result<Ask, Error> {
         tags,
         no_cache: v["no_cache"].as_bool().unwrap_or(false),
         no_cache_filter: strings("no_cache_filter"),
-        platform: v["platform"].as_str().filter(|p| !p.is_empty()).map(str::to_owned),
+        platform: v["platform"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned),
         dockerfile_name,
         secrets,
         named_contexts,
         rewrite_timestamp: v["rewrite_timestamp"].as_bool().unwrap_or(false),
         exporter_epoch: v["exporter_epoch"].as_str().map(str::to_owned),
-        verify_layers: matches!(std::env::var("KIRI_BUILD_VERIFY").as_deref(), Ok("1" | "true")),
+        verify_layers: matches!(
+            std::env::var("KIRI_BUILD_VERIFY").as_deref(),
+            Ok("1" | "true")
+        ),
         network,
         entitlements,
         shm_size: v["shm_size"].as_i64().unwrap_or(0),
         ulimits,
-        copy_context_binds: !hard_links_protected(std::fs::read_to_string("/proc/sys/fs/protected_hardlinks").ok().as_deref()),
+        copy_context_binds: !hard_links_protected(
+            std::fs::read_to_string("/proc/sys/fs/protected_hardlinks")
+                .ok()
+                .as_deref(),
+        ),
         timing: v["timing"].as_bool().unwrap_or(false),
         ssh_session: v["ssh"]["session"].as_str().map(str::to_owned),
         dockerfile,
@@ -155,7 +173,12 @@ fn hard_links_protected(sysctl: Option<&str>) -> bool {
 fn engine_entitlements() -> Vec<String> {
     let mut out = vec!["network.host".to_owned()];
     match std::env::var("KIRI_BUILD_ENTITLEMENTS") {
-        Ok(v) => out.extend(v.split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned)),
+        Ok(v) => out.extend(
+            v.split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(str::to_owned),
+        ),
         Err(_) => out.extend(super::builder::entitlements_setting()),
     }
     out
@@ -168,7 +191,9 @@ fn granted(asked: &[String], allowed: &[String]) -> Result<BTreeSet<String>, Err
             return Err(Error::BadRequest(format!("invalid entitlement: {e}")));
         }
         if !allowed.contains(e) {
-            return Err(Error::BadRequest(format!("granting entitlement {e} is not allowed by build daemon configuration")));
+            return Err(Error::BadRequest(format!(
+                "granting entitlement {e} is not allowed by build daemon configuration"
+            )));
         }
         out.insert(e.clone());
     }
@@ -183,7 +208,9 @@ fn secrets(v: &Value) -> Result<BTreeMap<String, Vec<u8>>, Error> {
             .and_then(kiri_image::b64::decode)
             .ok_or_else(|| Error::BadRequest(format!("secret {id}: not base64")))?;
         if bytes.len() > 256 << 10 {
-            return Err(Error::BadRequest(format!("secret {id}: larger than 256 KiB")));
+            return Err(Error::BadRequest(format!(
+                "secret {id}: larger than 256 KiB"
+            )));
         }
         out.insert(id.clone(), bytes);
     }
@@ -194,7 +221,11 @@ fn ulimits(v: &Value) -> Result<Vec<Ulimit>, Error> {
     let mut out = Vec::new();
     for u in v["ulimits"].as_array().into_iter().flatten() {
         match (u["name"].as_str(), u["soft"].as_i64(), u["hard"].as_i64()) {
-            (Some(name), Some(soft), Some(hard)) => out.push(Ulimit { name: name.to_owned(), soft, hard }),
+            (Some(name), Some(soft), Some(hard)) => out.push(Ulimit {
+                name: name.to_owned(),
+                soft,
+                hard,
+            }),
             _ => return Err(Error::BadRequest(format!("invalid ulimit {u}"))),
         }
     }
@@ -207,10 +238,17 @@ fn named_contexts(v: &Value) -> Result<BTreeMap<String, NamedContext>, Error> {
         let nc = match (c["image"].as_str(), c["local"].as_str(), c["url"].as_str()) {
             (Some(r), None, None) => NamedContext::Image(r.to_owned()),
             (None, Some(p), None) if p.starts_with('/') => NamedContext::Local(PathBuf::from(p)),
-            (None, None, Some(u)) if forge_rpc::is_http_source(u) && matches!(forge_rpc::parse_git_ref(u), Ok(None)) => {
+            (None, None, Some(u))
+                if forge_rpc::is_http_source(u)
+                    && matches!(forge_rpc::parse_git_ref(u), Ok(None)) =>
+            {
                 NamedContext::Url(u.to_owned())
             }
-            _ => return Err(Error::BadRequest(format!("build context {name}: an image, a URL or an absolute path"))),
+            _ => {
+                return Err(Error::BadRequest(format!(
+                    "build context {name}: an image, a URL or an absolute path"
+                )));
+            }
         };
         out.insert(name.clone(), nc);
     }
@@ -226,7 +264,11 @@ fn host_platform() -> Platform {
     Platform {
         os: "linux".into(),
         architecture: arch.into(),
-        variant: if arch == "arm64" { "v8".into() } else { String::new() },
+        variant: if arch == "arm64" {
+            "v8".into()
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -244,7 +286,11 @@ fn check_context_root(root: &Path, refused: &[PathBuf]) -> Option<PathBuf> {
 
 /// Whether the native builder takes a build.
 pub fn enabled(asked: Option<bool>) -> bool {
-    choose(asked, std::env::var("KIRI_NATIVE_BUILD").ok().as_deref(), super::builder::native_setting)
+    choose(
+        asked,
+        std::env::var("KIRI_NATIVE_BUILD").ok().as_deref(),
+        super::builder::native_setting,
+    )
 }
 
 fn choose(asked: Option<bool>, env: Option<&str>, setting: impl FnOnce() -> bool) -> bool {
@@ -316,7 +362,12 @@ fn build_on_thread(body: &[u8], engine: &Arc<Engine>, w: &mut UnixStream) -> io:
     build_on_thread_in(body, &state, engine, w)
 }
 
-fn build_on_thread_in(body: &[u8], state: &Path, engine: &Arc<Engine>, w: &mut UnixStream) -> io::Result<Next> {
+fn build_on_thread_in(
+    body: &[u8],
+    state: &Path,
+    engine: &Arc<Engine>,
+    w: &mut UnixStream,
+) -> io::Result<Next> {
     let _awake = engine.hold_awake();
     let client_asked = asked(body);
     if !enabled(client_asked) {
@@ -343,7 +394,9 @@ fn private_dir(base: &Path, prefix: &str) -> io::Result<PathBuf> {
 }
 
 pub(super) fn sweep_at_start() {
-    let _ = std::thread::Builder::new().name("kiri-build-sweep".into()).spawn(sweep_once);
+    let _ = std::thread::Builder::new()
+        .name("kiri-build-sweep".into())
+        .spawn(sweep_once);
 }
 
 fn sweep_once() {
@@ -362,14 +415,20 @@ fn sweep_build_folders(build: &Path) {
         if let (Ok(top), Ok(rd)) = (std::fs::symlink_metadata(&dir), std::fs::read_dir(&dir)) {
             for e in rd.flatten() {
                 let p = e.path();
-                let Ok(m) = p.symlink_metadata() else { continue };
+                let Ok(m) = p.symlink_metadata() else {
+                    continue;
+                };
                 if m.is_dir() && m.dev() != top.dev() {
                     detach(&p);
                     if p.symlink_metadata().is_ok_and(|n| n.dev() != top.dev()) {
                         continue;
                     }
                 }
-                let _ = if m.is_dir() { remove_tree_on(&p, top.dev()) } else { std::fs::remove_file(&p) };
+                let _ = if m.is_dir() {
+                    remove_tree_on(&p, top.dev())
+                } else {
+                    std::fs::remove_file(&p)
+                };
             }
         }
     }
@@ -408,7 +467,9 @@ fn remove_tree_on(dir: &Path, dev: u64) -> io::Result<()> {
             continue;
         }
         todo.push((d.clone(), true));
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             match p.symlink_metadata() {
@@ -421,10 +482,17 @@ fn remove_tree_on(dir: &Path, dev: u64) -> io::Result<()> {
             }
         }
     }
-    if dir.exists() { Err(io::Error::other("not all removed")) } else { Ok(()) }
+    if dir.exists() {
+        Err(io::Error::other("not all removed"))
+    } else {
+        Ok(())
+    }
 }
 
-fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<UnixStream, Result<Value, Error>> {
+fn connect_or_auto_install(
+    state: &Path,
+    client_asked: Option<bool>,
+) -> Result<UnixStream, Result<Value, Error>> {
     match forge_mgr::connect_worker(state) {
         Ok(s) => Ok(s),
         Err(ConnectError::NotInstalled) => {
@@ -470,22 +538,37 @@ fn connect_or_auto_install(state: &Path, client_asked: Option<bool>) -> Result<U
     }
 }
 
-fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<Engine>, w: &mut UnixStream) -> io::Result<Next> {
+fn build_in(
+    ask: &Ask,
+    client_asked: Option<bool>,
+    state: &Path,
+    engine: &Arc<Engine>,
+    w: &mut UnixStream,
+) -> io::Result<Next> {
     let state_buf = state.to_path_buf();
     if ask.context_url.is_none()
         && let Some(p) = check_context_root(&ask.context, std::slice::from_ref(&state_buf))
     {
-        return api::reply(w, Err(Error::BadRequest(format!("{} cannot be a build context", p.display()))), 200);
+        return api::reply(
+            w,
+            Err(Error::BadRequest(format!(
+                "{} cannot be a build context",
+                p.display()
+            ))),
+            200,
+        );
     }
     let caller = match known_caller(peer_cred(w)) {
         Ok(c) => c,
         Err(e) => return api::reply(w, Err(e), 200),
     };
     let ssh_ids = match &ask.ssh_session {
-        Some(session) => match super::buildssh::session_ids(session, caller.as_ref().map(|c| c.uid)) {
-            Ok(ids) => Some(ids),
-            Err(m) => return api::reply(w, Err(Error::BadRequest(m)), 200),
-        },
+        Some(session) => {
+            match super::buildssh::session_ids(session, caller.as_ref().map(|c| c.uid)) {
+                Ok(ids) => Some(ids),
+                Err(m) => return api::reply(w, Err(Error::BadRequest(m)), 200),
+            }
+        }
         None => None,
     };
 
@@ -503,7 +586,16 @@ fn build_in(ask: &Ask, client_asked: Option<bool>, state: &Path, engine: &Arc<En
 
     let _watch = ClientWatch::start(w, ports.cancel.clone(), Some(cancel_w));
     let mut out = Lines { w, broken: false };
-    match run_on_worker(ask, state, caller, ssh_ids, &ports, worker_sock, cancel_r, &mut out) {
+    match run_on_worker(
+        ask,
+        state,
+        caller,
+        ssh_ids,
+        &ports,
+        worker_sock,
+        cancel_r,
+        &mut out,
+    ) {
         Ok(Done::Built(id)) => out.line(json!({"aux": {"ID": id}})),
         Ok(Done::Fallback(reason)) => {
             crate::diag::info!("build handed to BuildKit", reason = reason);
@@ -593,10 +685,15 @@ fn run_on_worker(
             done["reason"].as_str().unwrap_or("unsupported").to_owned(),
         )),
         Some("error") => Err(Failed {
-            message: done["message"].as_str().unwrap_or("build failed").to_owned(),
+            message: done["message"]
+                .as_str()
+                .unwrap_or("build failed")
+                .to_owned(),
             source: done["source"].as_str().unwrap_or_default().to_owned(),
         }),
-        other => Err(Failed::from(format!("unexpected worker completion {other:?}"))),
+        other => Err(Failed::from(format!(
+            "unexpected worker completion {other:?}"
+        ))),
     }
 }
 
@@ -607,7 +704,10 @@ struct Failed {
 
 impl From<String> for Failed {
     fn from(message: String) -> Failed {
-        Failed { message, source: String::new() }
+        Failed {
+            message,
+            source: String::new(),
+        }
     }
 }
 
@@ -625,7 +725,11 @@ struct ClientWatch {
 }
 
 impl ClientWatch {
-    fn start(w: &UnixStream, cancel: Cancel, cancel_pipe: Option<UnixStream>) -> Option<ClientWatch> {
+    fn start(
+        w: &UnixStream,
+        cancel: Cancel,
+        cancel_pipe: Option<UnixStream>,
+    ) -> Option<ClientWatch> {
         let sock = w.try_clone().ok()?;
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::clone(&done);
@@ -635,7 +739,11 @@ impl ClientWatch {
             .name("build-client-watch".into())
             .spawn(move || {
                 while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    let mut p = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    let mut p = libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
                     // SAFETY: one valid pollfd for a descriptor this thread holds.
                     let n = unsafe { libc::poll(&mut p, 1, 200) };
                     if n <= 0 {
@@ -643,7 +751,14 @@ impl ClientWatch {
                     }
                     let mut b = 0u8;
                     // SAFETY: peeks at most one byte into a local.
-                    let got = unsafe { libc::recv(sock.as_raw_fd(), (&raw mut b).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+                    let got = unsafe {
+                        libc::recv(
+                            sock.as_raw_fd(),
+                            (&raw mut b).cast(),
+                            1,
+                            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                        )
+                    };
                     if got == 0 || p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                         crate::diag::info!("build client went away: cancelling the build");
                         cancel.cancel();
@@ -654,7 +769,11 @@ impl ClientWatch {
                 }
             })
             .ok()?;
-        Some(ClientWatch { done, cancel_pipe: pipe, thread: Some(thread) })
+        Some(ClientWatch {
+            done,
+            cancel_pipe: pipe,
+            thread: Some(thread),
+        })
     }
 }
 
@@ -664,7 +783,11 @@ impl Drop for ClientWatch {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let _ = self.cancel_pipe.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self
+            .cancel_pipe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
     }
 }
 
@@ -709,14 +832,31 @@ pub fn get_path(req: &Request, engine: &Engine, w: &mut UnixStream) -> io::Resul
     get_path_in(req, engine, &build_dir()?, w)
 }
 
-fn get_path_in(req: &Request, engine: &Engine, bdir: &Path, w: &mut UnixStream) -> io::Result<Next> {
+fn get_path_in(
+    req: &Request,
+    engine: &Engine,
+    bdir: &Path,
+    w: &mut UnixStream,
+) -> io::Result<Next> {
     let asked = req.query("image").unwrap_or_default();
     let images = engine.store.images().unwrap_or_default();
     let ids: Vec<&str> = images.iter().map(|i| i.config_digest.as_str()).collect();
-    let by_name = engine.store.find(asked).ok().flatten().map(|i| i.config_digest);
-    match resolve_id(asked, &ids, by_name.as_deref()).and_then(|id| record_file_in(bdir, &id).and_then(std::fs::read_to_string).ok()) {
+    let by_name = engine
+        .store
+        .find(asked)
+        .ok()
+        .flatten()
+        .map(|i| i.config_digest);
+    match resolve_id(asked, &ids, by_name.as_deref()).and_then(|id| {
+        record_file_in(bdir, &id)
+            .and_then(std::fs::read_to_string)
+            .ok()
+    }) {
         Some(text) => http::respond(w, 200, "text/plain; charset=utf-8", text.as_bytes())?,
-        None => api::error(w, Error::NotFound(format!("no build-path record for {asked}")))?,
+        None => api::error(
+            w,
+            Error::NotFound(format!("no build-path record for {asked}")),
+        )?,
     }
     Ok(Next::KeepAlive)
 }
@@ -724,7 +864,13 @@ fn get_path_in(req: &Request, engine: &Engine, bdir: &Path, w: &mut UnixStream) 
 fn resolve_id(asked: &str, ids: &[&str], by_name: Option<&str>) -> Option<String> {
     let hex = asked.strip_prefix("sha256:").unwrap_or(asked);
     if !hex.is_empty() && hex.len() <= 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        let found: Vec<&&str> = ids.iter().filter(|i| i.strip_prefix("sha256:").is_some_and(|h| h.starts_with(hex))).collect();
+        let found: Vec<&&str> = ids
+            .iter()
+            .filter(|i| {
+                i.strip_prefix("sha256:")
+                    .is_some_and(|h| h.starts_with(hex))
+            })
+            .collect();
         if let [one] = found.as_slice() {
             return Some((**one).to_owned());
         }
@@ -733,12 +879,15 @@ fn resolve_id(asked: &str, ids: &[&str], by_name: Option<&str>) -> Option<String
 }
 
 pub fn post_path(req: &Request) -> Result<Value, Error> {
-    let v: Value = serde_json::from_slice(&req.body).map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
+    let v: Value = serde_json::from_slice(&req.body)
+        .map_err(|e| Error::BadRequest(format!("invalid JSON: {e}")))?;
     let (Some(id), Some(path)) = (v["image"].as_str(), v["path"].as_str()) else {
         return Err(Error::BadRequest("image and path are required".into()));
     };
     if !path.starts_with("fallback ") || path.contains('\n') {
-        return Err(Error::BadRequest("path must be one line starting with \"fallback \"".into()));
+        return Err(Error::BadRequest(
+            "path must be one line starting with \"fallback \"".into(),
+        ));
     }
     record_path(id, path).map_err(Error::Io)?;
     Ok(Value::Null)
@@ -752,17 +901,33 @@ pub(super) fn peer_cred(conn: &UnixStream) -> Option<Caller> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     // SAFETY: the pointers are valid and the buffer is the stated size.
-    let r = unsafe { libc::getsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    let r = unsafe {
+        libc::getsockopt(
+            conn.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
     if r != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
         return None;
     }
-    let groups = peer_groups(conn).or_else(|| proc_groups(cred.pid, cred.uid, cred.gid)).unwrap_or_default();
-    Some(Caller { uid: cred.uid, gid: cred.gid, groups })
+    let groups = peer_groups(conn)
+        .or_else(|| proc_groups(cred.pid, cred.uid, cred.gid))
+        .unwrap_or_default();
+    Some(Caller {
+        uid: cred.uid,
+        gid: cred.gid,
+        groups,
+    })
 }
 
 fn known_caller(cred: Option<Caller>) -> Result<Option<Caller>, Error> {
     if cfg!(target_os = "linux") && cred.is_none() {
-        return Err(Error::Unauthorized("the engine cannot tell which user asked for this build".into()));
+        return Err(Error::Unauthorized(
+            "the engine cannot tell which user asked for this build".into(),
+        ));
     }
     Ok(cred)
 }
@@ -774,7 +939,15 @@ fn peer_groups(conn: &UnixStream) -> Option<Vec<u32>> {
     loop {
         let mut len = (g.len() * std::mem::size_of::<libc::gid_t>()) as libc::socklen_t;
         // SAFETY: g is valid for len bytes; the kernel writes at most that.
-        let r = unsafe { libc::getsockopt(conn.as_raw_fd(), libc::SOL_SOCKET, SO_PEERGROUPS, g.as_mut_ptr().cast(), &mut len) };
+        let r = unsafe {
+            libc::getsockopt(
+                conn.as_raw_fd(),
+                libc::SOL_SOCKET,
+                SO_PEERGROUPS,
+                g.as_mut_ptr().cast(),
+                &mut len,
+            )
+        };
         let n = len as usize / std::mem::size_of::<libc::gid_t>();
         if r == 0 {
             g.truncate(n);
@@ -791,9 +964,11 @@ fn peer_groups(conn: &UnixStream) -> Option<Vec<u32>> {
 fn proc_groups(pid: libc::pid_t, uid: u32, gid: u32) -> Option<Vec<u32>> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let field = |k: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(k))
-            .map(|v| v.split_whitespace().filter_map(|n| n.parse::<u32>().ok()).collect::<Vec<_>>())
+        text.lines().find_map(|l| l.strip_prefix(k)).map(|v| {
+            v.split_whitespace()
+                .filter_map(|n| n.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        })
     };
     if field("Uid:")?.get(1) != Some(&uid) || field("Gid:")?.get(1) != Some(&gid) {
         return None;
@@ -812,7 +987,11 @@ mod tests {
 
     #[test]
     fn an_unknown_caller_is_refused_on_linux() {
-        let c = Caller { uid: 1000, gid: 1000, groups: vec![] };
+        let c = Caller {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![],
+        };
         assert_eq!(known_caller(Some(c)).unwrap().map(|c| c.uid), Some(1000));
         assert_eq!(known_caller(None).is_err(), cfg!(target_os = "linux"));
     }
@@ -863,12 +1042,24 @@ mod tests {
             let gone = Instant::now();
             drop(client);
             let what = format!("URL context stalled at {stall:?}");
-            let end = s.ended().unwrap_or_else(|| panic!("{what}: the fetch's connection was still open after the client went"));
+            let end = s.ended().unwrap_or_else(|| {
+                panic!("{what}: the fetch's connection was still open after the client went")
+            });
             let after = end.at.saturating_duration_since(gone);
-            assert!(end.reset, "{what}: the engine's end of the connection was left half open");
-            assert!(after < std::time::Duration::from_secs(1), "{what}: closed {after:?} after the client went");
+            assert!(
+                end.reset,
+                "{what}: the engine's end of the connection was left half open"
+            );
+            assert!(
+                after < std::time::Duration::from_secs(1),
+                "{what}: closed {after:?} after the client went"
+            );
             let r = fetch.join().unwrap();
-            assert!(r.as_ref().is_err_and(|e| e.to_string().ends_with("context canceled")), "{what}: {r:?}");
+            assert!(
+                r.as_ref()
+                    .is_err_and(|e| e.to_string().ends_with("context canceled")),
+                "{what}: {r:?}"
+            );
             drop(watch);
             let _ = std::fs::remove_dir_all(&outer);
         }
@@ -876,7 +1067,10 @@ mod tests {
 
     #[test]
     fn a_tag_with_a_digest_is_refused_as_moby_does() {
-        let body = format!(r#"{{"context":"/","tags":["x@sha256:{}"]}}"#, "0".repeat(64));
+        let body = format!(
+            r#"{{"context":"/","tags":["x@sha256:{}"]}}"#,
+            "0".repeat(64)
+        );
         match parse(body.as_bytes()) {
             Err(Error::BadRequest(m)) => assert_eq!(m, "build tag cannot contain a digest"),
             Err(e) => panic!("{e:?}"),
@@ -888,11 +1082,18 @@ mod tests {
     fn an_entitlement_is_granted_only_when_the_engine_allows_it() {
         let asked = |e: &[&str]| e.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let engine = asked(&["network.host"]);
-        assert_eq!(granted(&asked(&["network.host"]), &engine).unwrap().len(), 1);
+        assert_eq!(
+            granted(&asked(&["network.host"]), &engine).unwrap().len(),
+            1
+        );
         let e = granted(&asked(&["security.insecure"]), &engine).unwrap_err();
         assert!(format!("{e:?}").contains("granting entitlement security.insecure is not allowed by build daemon configuration"), "{e:?}");
         let engine = asked(&["network.host", "security.insecure"]);
-        assert!(granted(&asked(&["security.insecure"]), &engine).unwrap().contains("security.insecure"));
+        assert!(
+            granted(&asked(&["security.insecure"]), &engine)
+                .unwrap()
+                .contains("security.insecure")
+        );
         assert!(granted(&[], &engine).unwrap().is_empty());
     }
 
@@ -912,8 +1113,14 @@ mod tests {
         let ids = [a.as_str(), b.as_str()];
         assert_eq!(resolve_id(&b, &ids, None).as_deref(), Some(b.as_str()));
         assert_eq!(resolve_id("5ecd", &ids, None).as_deref(), Some(b.as_str()));
-        assert_eq!(resolve_id("sha256:aaaa", &ids, None).as_deref(), Some(a.as_str()));
-        assert_eq!(resolve_id("hello:native", &ids, Some(&b)).as_deref(), Some(b.as_str()));
+        assert_eq!(
+            resolve_id("sha256:aaaa", &ids, None).as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(
+            resolve_id("hello:native", &ids, Some(&b)).as_deref(),
+            Some(b.as_str())
+        );
         assert_eq!(resolve_id("gone:1", &ids, None), None);
         assert_eq!(resolve_id("hello:native", &ids, Some("sha256:other")), None);
     }
@@ -931,8 +1138,15 @@ mod tests {
         assert!(!choose(None, None, || false));
         assert_eq!(asked(br#"{"context":"/w","builder":"kiri"}"#), Some(true));
         assert_eq!(asked(br#"{"context":"/w","builder":"forge"}"#), Some(true));
-        assert_eq!(asked(br#"{"context":"/w","builder":"buildkit"}"#), Some(false));
-        assert_eq!(asked(br#"{"context":"/w"}"#), None, "an older kiri build asks nothing");
+        assert_eq!(
+            asked(br#"{"context":"/w","builder":"buildkit"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            asked(br#"{"context":"/w"}"#),
+            None,
+            "an older kiri build asks nothing"
+        );
         assert_eq!(asked(br#"{"context":"/w","builder":"other"}"#), None);
         assert_eq!(asked(b"not json"), None);
     }
@@ -950,7 +1164,15 @@ mod tests {
         let f = parse(br#"{"context":"/w","no_cache_filter":["a","B"]}"#).unwrap();
         assert_eq!(f.no_cache_filter, ["a", "B"]);
         assert!(parse(br#"{"context":"rel"}"#).is_err());
-        let _ = (&a.dockerfile, &a.dockerfile_text, &a.platform, a.rewrite_timestamp, &a.exporter_epoch, a.timing, &a.secrets);
+        let _ = (
+            &a.dockerfile,
+            &a.dockerfile_text,
+            &a.platform,
+            a.rewrite_timestamp,
+            &a.exporter_epoch,
+            a.timing,
+            &a.secrets,
+        );
     }
 
     #[test]
@@ -959,14 +1181,35 @@ mod tests {
         assert_eq!(a.network, Network::Host);
         assert!(a.entitlements.contains("network.host"));
         assert_eq!(a.shm_size, 134_217_728);
-        assert_eq!(a.ulimits, [Ulimit { name: "nofile".into(), soft: 1062, hard: -1 }]);
-        assert_eq!(parse(br#"{"context":"/w","network":"none"}"#).unwrap().network, Network::None);
-        assert_eq!(parse(br#"{"context":"/w"}"#).unwrap().network, Network::Default);
+        assert_eq!(
+            a.ulimits,
+            [Ulimit {
+                name: "nofile".into(),
+                soft: 1062,
+                hard: -1
+            }]
+        );
+        assert_eq!(
+            parse(br#"{"context":"/w","network":"none"}"#)
+                .unwrap()
+                .network,
+            Network::None
+        );
+        assert_eq!(
+            parse(br#"{"context":"/w"}"#).unwrap().network,
+            Network::Default
+        );
         assert!(parse(br#"{"context":"/w","network":"bridge"}"#).is_err());
         assert!(parse(br#"{"context":"/w","ulimits":[{"name":"nofile"}]}"#).is_err());
-        let a = parse(br#"{"context":"/w","build_contexts":{"s":{"url":"http://h/s.tar"}}}"#).unwrap();
-        assert_eq!(a.named_contexts["s"], NamedContext::Url("http://h/s.tar".into()));
-        assert!(parse(br#"{"context":"/w","build_contexts":{"s":{"url":"file:///etc"}}}"#).is_err());
+        let a =
+            parse(br#"{"context":"/w","build_contexts":{"s":{"url":"http://h/s.tar"}}}"#).unwrap();
+        assert_eq!(
+            a.named_contexts["s"],
+            NamedContext::Url("http://h/s.tar".into())
+        );
+        assert!(
+            parse(br#"{"context":"/w","build_contexts":{"s":{"url":"file:///etc"}}}"#).is_err()
+        );
     }
 
     #[test]
@@ -985,15 +1228,29 @@ mod tests {
         ];
         for u in gits {
             for args in [json!({}), json!({"SOURCE_DATE_EPOCH": "context"})] {
-                let body = json!({"context": "/", "context_url": u, "build_args": args}).to_string();
-                assert_eq!(git_fallback(body.as_bytes()), Some("a remote context"), "{u}");
+                let body =
+                    json!({"context": "/", "context_url": u, "build_args": args}).to_string();
+                assert_eq!(
+                    git_fallback(body.as_bytes()),
+                    Some("a remote context"),
+                    "{u}"
+                );
             }
             let body = json!({"context": "/w", "build_contexts": {"n": {"url": u}}}).to_string();
-            assert_eq!(git_fallback(body.as_bytes()), Some("--build-context"), "{u}");
-            assert!(parse(body.as_bytes()).is_err(), "never a URL to download: {u}");
+            assert_eq!(
+                git_fallback(body.as_bytes()),
+                Some("--build-context"),
+                "{u}"
+            );
+            assert!(
+                parse(body.as_bytes()).is_err(),
+                "never a URL to download: {u}"
+            );
         }
         for u in ["http://h/ctx.tar", "https://h/Dockerfile"] {
-            let body = json!({"context": "/", "context_url": u, "build_contexts": {"n": {"url": u}}}).to_string();
+            let body =
+                json!({"context": "/", "context_url": u, "build_contexts": {"n": {"url": u}}})
+                    .to_string();
             assert_eq!(git_fallback(body.as_bytes()), None, "{u}");
         }
     }
@@ -1002,8 +1259,18 @@ mod tests {
     fn the_sweep_removes_everything_a_killed_build_left() {
         let base = std::env::temp_dir().join(format!("kiri-sweep-all-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let (mine, other, outside) = (base.join("a/build"), base.join("b/build"), base.join("outside"));
-        for d in [mine.join("tmp"), mine.join("ephemeral"), mine.join("binds"), other.join("tmp"), outside.clone()] {
+        let (mine, other, outside) = (
+            base.join("a/build"),
+            base.join("b/build"),
+            base.join("outside"),
+        );
+        for d in [
+            mine.join("tmp"),
+            mine.join("ephemeral"),
+            mine.join("binds"),
+            other.join("tmp"),
+            outside.clone(),
+        ] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::write(outside.join("keep"), b"x").unwrap();
@@ -1028,8 +1295,19 @@ mod tests {
         #[cfg(target_os = "linux")]
         // SAFETY: plain calls with NUL-terminated paths.
         let mounted = unsafe { libc::geteuid() } == 0 && {
-            let (from, to) = (std::ffi::CString::new(outside.to_str().unwrap()).unwrap(), std::ffi::CString::new(bind.to_str().unwrap()).unwrap());
-            unsafe { libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) == 0 }
+            let (from, to) = (
+                std::ffi::CString::new(outside.to_str().unwrap()).unwrap(),
+                std::ffi::CString::new(bind.to_str().unwrap()).unwrap(),
+            );
+            unsafe {
+                libc::mount(
+                    from.as_ptr(),
+                    to.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ) == 0
+            }
         };
         #[cfg(not(target_os = "linux"))]
         let mounted = false;
@@ -1042,8 +1320,15 @@ mod tests {
             .flatten()
             .map(|e| e.path())
             .collect();
-        assert!(left.is_empty(), "left behind: {left:?} (bind mounted: {mounted})");
-        assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"x", "a link or a bind was followed");
+        assert!(
+            left.is_empty(),
+            "left behind: {left:?} (bind mounted: {mounted})"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("keep")).unwrap(),
+            b"x",
+            "a link or a bind was followed"
+        );
         assert!(theirs.exists(), "another engine's folder was swept");
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1067,24 +1352,36 @@ mod tests {
     #[test]
     fn live_worker_builds_from_scratch_caches_and_prunes() {
         use std::io::Read as _;
-        let _env_guard = crate::forge_mgr::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::forge_mgr::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let fallback_bin = Path::new("/private/tmp/kiri-target-forge-bin/release/kiri-forge");
-        let forge_bin = match std::env::var("KIRI_FORGE_BIN").ok().filter(|s| !s.is_empty()) {
+        let forge_bin = match std::env::var("KIRI_FORGE_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+        {
             Some(p) if Path::new(&p).is_file() => PathBuf::from(p),
             _ if fallback_bin.is_file() => fallback_bin.to_path_buf(),
             _ => return,
         };
-        let base = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir()).join(format!(
-            "kiri-live-forge-e2e-{}",
-            super::super::engine::random_hex(8)
-        ));
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "kiri-live-forge-e2e-{}",
+                super::super::engine::random_hex(8)
+            ));
         let state_dir = base.join("state");
         let engine_root = base.join("engine");
         let ctx = base.join("ctx");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::create_dir_all(&ctx).unwrap();
         std::fs::write(ctx.join("stage.txt"), b"intermediate stage bytes\n").unwrap();
-        std::fs::write(ctx.join("hello.txt"), b"hello from standalone kiri-forge!\n").unwrap();
+        std::fs::write(
+            ctx.join("hello.txt"),
+            b"hello from standalone kiri-forge!\n",
+        )
+        .unwrap();
         std::fs::write(
             ctx.join("Dockerfile"),
             b"FROM scratch AS stage1\nCOPY stage.txt /stage.txt\nFROM scratch\nCOPY --from=stage1 /stage.txt /from_stage1.txt\nCOPY hello.txt /hello.txt\nLABEL org.example.test=ok\n",
@@ -1124,7 +1421,11 @@ mod tests {
         let second = do_build();
         assert!(second.contains("CACHED"), "{second}");
 
-        let img = engine.store.find("forge-e2e:1").unwrap().expect("built image recorded in store");
+        let img = engine
+            .store
+            .find("forge-e2e:1")
+            .unwrap()
+            .expect("built image recorded in store");
         assert_eq!(img.layers.len(), 2);
         let layer_path = engine.store.blob_path(&img.layers[1].digest).unwrap();
         let mut archive = tar::Archive::new(std::fs::File::open(layer_path).unwrap());
@@ -1142,7 +1443,12 @@ mod tests {
 
         // Verify GET /kiri/build-path?image=forge-e2e:1 reports `native\n`.
         let (mut pc, mut ps) = UnixStream::pair().unwrap();
-        let path_req = Request::internal("GET", "/kiri/build-path", &[("image", "forge-e2e:1")], Vec::new());
+        let path_req = Request::internal(
+            "GET",
+            "/kiri/build-path",
+            &[("image", "forge-e2e:1")],
+            Vec::new(),
+        );
         get_path_in(&path_req, &engine, &state_dir.join("build"), &mut ps).unwrap();
         drop(ps);
         let mut path_resp = String::new();
@@ -1152,17 +1458,37 @@ mod tests {
         // Verify step-cache records & prune over RPC (`buildcache::WorkerSteps`).
         // Stage 1's COPY layer is not in `forge-e2e:1`'s final manifest, so it is
         // unshared (`Shared == false`) and pruning reclaims its blob bytes!
-        let steps = super::super::buildcache::WorkerSteps { state_dir: state_dir.clone() };
-        let caches = super::super::buildcache::Caches { steps: &steps, store: &engine.store, mounts: None };
+        let steps = super::super::buildcache::WorkerSteps {
+            state_dir: state_dir.clone(),
+        };
+        let caches = super::super::buildcache::Caches {
+            steps: &steps,
+            store: &engine.store,
+            mounts: None,
+        };
         let rows = super::super::buildcache::rows(&caches);
         assert_eq!(rows.len(), 3, "expected 3 cached COPY steps: {rows:?}");
-        assert!(rows.iter().any(|r| r["Shared"] == false && r["Size"].as_u64().unwrap_or(0) > 0), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r["Shared"] == false && r["Size"].as_u64().unwrap_or(0) > 0),
+            "{rows:?}"
+        );
         let (deleted, reclaimed) = super::super::buildcache::prune(
             &caches,
-            &super::super::buildcache::Selection { all: true, ..Default::default() },
+            &super::super::buildcache::Selection {
+                all: true,
+                ..Default::default()
+            },
         );
-        assert_eq!(deleted.len(), 3, "expected cache prune to delete all 3 step records");
-        assert!(reclaimed > 0, "expected cache prune to reclaim unshared stage1 layer bytes");
+        assert_eq!(
+            deleted.len(),
+            3,
+            "expected cache prune to delete all 3 step records"
+        );
+        assert!(
+            reclaimed > 0,
+            "expected cache prune to reclaim unshared stage1 layer bytes"
+        );
 
         forge_mgr::shutdown_worker_in(&state_dir);
         drop(engine);
@@ -1178,7 +1504,9 @@ mod tests {
 
     #[test]
     fn not_installed_respects_no_auto_install_and_returns_fallback() {
-        let _env_guard = crate::forge_mgr::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guard = crate::forge_mgr::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev_bin = std::env::var_os("KIRI_FORGE_BIN");
         let prev_no = std::env::var_os("KIRI_FORGE_NO_AUTO_INSTALL");
         let base = std::env::temp_dir().join(format!(
@@ -1228,7 +1556,10 @@ mod tests {
         let (worker_client, worker_server) = UnixStream::pair().unwrap();
         let (cancel_r, _cancel_w) = UnixStream::pair().unwrap();
         let (mut http_w, _http_r) = UnixStream::pair().unwrap();
-        let mut out = Lines { w: &mut http_w, broken: true };
+        let mut out = Lines {
+            w: &mut http_w,
+            broken: true,
+        };
         let want_id = format!("sha256:{}", "cd".repeat(32));
         let reply_id = want_id.clone();
 
@@ -1237,11 +1568,25 @@ mod tests {
             assert_eq!(fds.len(), 1);
             assert_eq!(frame["op"].as_str(), Some("build"));
             assert_eq!(frame["ephemeral_layer_files"].as_bool(), Some(true));
-            forge_rpc::send_frame(&worker_server, &json!({"done": "built", "id": reply_id}), &[]).unwrap();
+            forge_rpc::send_frame(
+                &worker_server,
+                &json!({"done": "built", "id": reply_id}),
+                &[],
+            )
+            .unwrap();
         });
 
-        let done = run_on_worker(&ask, &state_dir, None, None, &ports, worker_client, cancel_r, &mut out)
-            .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message));
+        let done = run_on_worker(
+            &ask,
+            &state_dir,
+            None,
+            None,
+            &ports,
+            worker_client,
+            cancel_r,
+            &mut out,
+        )
+        .unwrap_or_else(|e| panic!("run_on_worker failed: {}", e.message));
         peer.join().unwrap();
         match done {
             Done::Built(id) => assert_eq!(id, want_id),

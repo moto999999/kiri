@@ -33,7 +33,11 @@ pub type Progress<'a> = dyn FnMut(u64) -> io::Result<()> + 'a;
 pub fn copy_sparse(src: &Path, dst: &Path, progress: &mut Progress<'_>) -> io::Result<()> {
     let from = File::open(src)?;
     let len = from.metadata()?.len();
-    let to = OpenOptions::new().write(true).create_new(true).mode(0o600).open(dst)?;
+    let to = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
     let written = match copy_extents(&from, &to, len, progress) {
         // No SEEK_DATA here (an older filesystem): every byte is read, and
         // the zeros are left out.
@@ -68,11 +72,18 @@ fn finish_sparse(to: &File, len: u64, written: &[(u64, u64)]) -> io::Result<()> 
 /// Best-effort: filesystems that do not support `F_PUNCHHOLE` ignore it.
 #[cfg(target_os = "macos")]
 fn punch_hole(f: &File, offset: u64, len: u64) {
-    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else { return };
+    let (Ok(offset), Ok(len)) = (libc::off_t::try_from(offset), libc::off_t::try_from(len)) else {
+        return;
+    };
     if len <= 0 {
         return;
     }
-    let hole = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset: offset, fp_length: len };
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: offset,
+        fp_length: len,
+    };
     // SAFETY: `f` is an open writable file descriptor and `hole` matches F_PUNCHHOLE's struct.
     unsafe { libc::fcntl(f.as_raw_fd(), libc::F_PUNCHHOLE, &hole) };
 }
@@ -86,7 +97,12 @@ fn unsupported(e: &io::Error) -> bool {
 }
 
 /// Copies each run of data `SEEK_DATA` finds. Returns sorted written ranges.
-fn copy_extents(from: &File, to: &File, len: u64, progress: &mut Progress<'_>) -> io::Result<Vec<(u64, u64)>> {
+fn copy_extents(
+    from: &File,
+    to: &File,
+    len: u64,
+    progress: &mut Progress<'_>,
+) -> io::Result<Vec<(u64, u64)>> {
     let mut pos = 0;
     let mut written = Vec::new();
     while pos < len {
@@ -111,12 +127,22 @@ fn seek(f: &File, at: u64, whence: libc::c_int) -> io::Result<u64> {
     let at = libc::off_t::try_from(at).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: lseek on a descriptor `f` owns; it only moves its offset.
     let r = unsafe { libc::lseek(f.as_raw_fd(), at, whence) };
-    if r < 0 { Err(io::Error::last_os_error()) } else { Ok(r as u64) }
+    if r < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(r as u64)
+    }
 }
 
 /// Copies bytes `start..end`, leaving out blocks that are all zeros (the
 /// new file reads zeros there anyway). Returns coalesced written ranges.
-fn copy_range(from: &File, to: &File, start: u64, end: u64, progress: &mut Progress<'_>) -> io::Result<Vec<(u64, u64)>> {
+fn copy_range(
+    from: &File,
+    to: &File,
+    start: u64,
+    end: u64,
+    progress: &mut Progress<'_>,
+) -> io::Result<Vec<(u64, u64)>> {
     let mut buf = vec![0u8; CHUNK];
     let mut at = start;
     let mut written: Vec<(u64, u64)> = Vec::new();
@@ -124,7 +150,10 @@ fn copy_range(from: &File, to: &File, start: u64, end: u64, progress: &mut Progr
         let want = usize::try_from(end - at).unwrap_or(CHUNK).min(CHUNK);
         let n = from.read_at(&mut buf[..want], at)?;
         if n == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the file got shorter while it was copied"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the file got shorter while it was copied",
+            ));
         }
         let mut off = 0;
         while off < n {
@@ -152,11 +181,21 @@ fn copy_range(from: &File, to: &File, start: u64, end: u64, progress: &mut Progr
 /// entries of `src` named in `skip`. Sockets are left out (whoever listens
 /// makes them again). A folder on another filesystem than `src` (something
 /// still mounted) stops the copy rather than copying what is mounted there.
-pub fn copy_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progress<'_>) -> io::Result<()> {
+pub fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    skip: &[&str],
+    progress: &mut Progress<'_>,
+) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
     // SAFETY: geteuid cannot fail.
     let as_root = unsafe { libc::geteuid() } == 0;
-    let mut c = Copier { progress, links: HashMap::new(), dev: meta.dev(), as_root };
+    let mut c = Copier {
+        progress,
+        links: HashMap::new(),
+        dev: meta.dev(),
+        as_root,
+    };
     fs::create_dir(dst)?;
     c.contents(src, dst, skip)?;
     c.finish(&meta, src, dst)
@@ -189,7 +228,10 @@ impl Copier<'_, '_> {
         let kind = m.file_type();
         if kind.is_dir() {
             if m.dev() != self.dev {
-                return Err(io::Error::other(format!("{} is a mount point: stop what uses it and try again", src.display())));
+                return Err(io::Error::other(format!(
+                    "{} is a mount point: stop what uses it and try again",
+                    src.display()
+                )));
             }
             fs::create_dir(dst)?;
             self.contents(src, dst, &[])?;
@@ -209,7 +251,14 @@ impl Copier<'_, '_> {
             // A FIFO or a device node: an overlay whiteout is a 0/0 one.
             let path = c_path(dst)?;
             // SAFETY: a valid NUL-terminated path; mode and device as stat gave them.
-            if unsafe { libc::mknod(path.as_ptr(), m.mode() as libc::mode_t, m.rdev() as libc::dev_t) } != 0 {
+            if unsafe {
+                libc::mknod(
+                    path.as_ptr(),
+                    m.mode() as libc::mode_t,
+                    m.rdev() as libc::dev_t,
+                )
+            } != 0
+            {
                 return Err(io::Error::last_os_error());
             }
         }
@@ -229,12 +278,26 @@ impl Copier<'_, '_> {
             fs::set_permissions(dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
         }
         let times = [
-            libc::timespec { tv_sec: m.atime() as _, tv_nsec: m.atime_nsec() as _ },
-            libc::timespec { tv_sec: m.mtime() as _, tv_nsec: m.mtime_nsec() as _ },
+            libc::timespec {
+                tv_sec: m.atime() as _,
+                tv_nsec: m.atime_nsec() as _,
+            },
+            libc::timespec {
+                tv_sec: m.mtime() as _,
+                tv_nsec: m.mtime_nsec() as _,
+            },
         ];
         let path = c_path(dst)?;
         // SAFETY: a valid NUL-terminated path and two timespecs.
-        if unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        if unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -266,7 +329,10 @@ fn copy_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
     if size < 0 {
         return Err(io::Error::last_os_error());
     }
-    for name in names[..size as usize].split(|&b| b == 0).filter(|n| !n.is_empty() && *n != b"security.selinux") {
+    for name in names[..size as usize]
+        .split(|&b| b == 0)
+        .filter(|n| !n.is_empty() && *n != b"security.selinux")
+    {
         let key = CString::new(name).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
         // SAFETY: a null buffer asks for the value's size.
         let len = unsafe { libc::lgetxattr(s.as_ptr(), key.as_ptr(), std::ptr::null_mut(), 0) };
@@ -275,13 +341,34 @@ fn copy_xattrs(src: &Path, dst: &Path) -> io::Result<()> {
         }
         let mut value = vec![0u8; len as usize];
         // SAFETY: the buffer is `value.len()` bytes.
-        let len = unsafe { libc::lgetxattr(s.as_ptr(), key.as_ptr(), value.as_mut_ptr().cast(), value.len()) };
+        let len = unsafe {
+            libc::lgetxattr(
+                s.as_ptr(),
+                key.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+            )
+        };
         if len < 0 {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: valid strings and a buffer of `len` bytes.
-        if unsafe { libc::lsetxattr(d.as_ptr(), key.as_ptr(), value.as_ptr().cast(), len as usize, 0) } != 0 {
-            return Err(io::Error::other(format!("{}: {}: {}", dst.display(), String::from_utf8_lossy(name), io::Error::last_os_error())));
+        if unsafe {
+            libc::lsetxattr(
+                d.as_ptr(),
+                key.as_ptr(),
+                value.as_ptr().cast(),
+                len as usize,
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::other(format!(
+                "{}: {}: {}",
+                dst.display(),
+                String::from_utf8_lossy(name),
+                io::Error::last_os_error()
+            )));
         }
     }
     Ok(())
@@ -297,7 +384,12 @@ fn copy_xattrs(_src: &Path, _dst: &Path) -> io::Result<()> {
 /// Checks that `dst` holds what `src` does (leaving out `skip` at the top):
 /// every file there with the same size, small files with the same bytes,
 /// and every blob (`blobs/sha256/<hex>`) matching its digest.
-pub fn verify_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progress<'_>) -> io::Result<()> {
+pub fn verify_tree(
+    src: &Path,
+    dst: &Path,
+    skip: &[&str],
+    progress: &mut Progress<'_>,
+) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -322,7 +414,9 @@ pub fn verify_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progres
                 return Err(differs("has another size"));
             }
             let blob = s.parent().is_some_and(|p| p.ends_with("blobs/sha256"));
-            let hex = name.to_str().filter(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+            let hex = name
+                .to_str()
+                .filter(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()));
             if let (true, Some(hex)) = (blob, hex) {
                 if sha256(&d)? != hex {
                     return Err(differs("doesn't match its digest"));
@@ -331,7 +425,9 @@ pub fn verify_tree(src: &Path, dst: &Path, skip: &[&str], progress: &mut Progres
             } else if m.len() <= CHUNK as u64 && fs::read(&s)? != fs::read(&d)? {
                 return Err(differs("has other contents"));
             }
-        } else if m.file_type().is_symlink() && fs::read_link(&s)? != fs::read_link(&d).map_err(|_| differs("isn't a link"))? {
+        } else if m.file_type().is_symlink()
+            && fs::read_link(&s)? != fs::read_link(&d).map_err(|_| differs("isn't a link"))?
+        {
             return Err(differs("points elsewhere"));
         }
     }
@@ -358,8 +454,15 @@ pub fn sha256(path: &Path) -> io::Result<String> {
 /// file once), leaving out `skip` at the top. What can't be read counts as
 /// nothing.
 pub fn allocated(dir: &Path, skip: &[&str]) -> u64 {
-    fn walk(dir: &Path, skip: &[&str], dev: u64, seen: &mut std::collections::HashSet<(u64, u64)>) -> u64 {
-        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+    fn walk(
+        dir: &Path,
+        skip: &[&str],
+        dev: u64,
+        seen: &mut std::collections::HashSet<(u64, u64)>,
+    ) -> u64 {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
         let mut total = 0;
         for entry in entries.flatten() {
             if skip.iter().any(|s| entry.file_name() == *s) {
@@ -376,7 +479,9 @@ pub fn allocated(dir: &Path, skip: &[&str]) -> u64 {
         }
         total
     }
-    let Ok(m) = fs::symlink_metadata(dir) else { return 0 };
+    let Ok(m) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
     walk(dir, skip, m.dev(), &mut std::collections::HashSet::new())
 }
 
@@ -399,7 +504,9 @@ pub fn fs_name(path: &Path) -> io::Result<String> {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: f_fstypename is a NUL-terminated C string the call filled.
-        Ok(unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) }.to_string_lossy().into_owned())
+        Ok(unsafe { std::ffi::CStr::from_ptr(s.f_fstypename.as_ptr()) }
+            .to_string_lossy()
+            .into_owned())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -454,7 +561,10 @@ pub fn device(path: &Path) -> io::Result<u64> {
 pub fn probe_writable(dir: &Path) -> io::Result<()> {
     let probe = dir.join(format!(".kiri-probe-{}", std::process::id()));
     let result = (|| {
-        let f = OpenOptions::new().write(true).create_new(true).open(&probe)?;
+        let f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)?;
         f.write_all_at(b"kiri", 0)?;
         f.sync_all()
     })();
@@ -497,10 +607,18 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(sha256(&src).unwrap(), sha256(&dst).unwrap(), "the copy has the same bytes");
+        assert_eq!(
+            sha256(&src).unwrap(),
+            sha256(&dst).unwrap(),
+            "the copy has the same bytes"
+        );
         let m = fs::metadata(&dst).unwrap();
         assert_eq!(m.len(), 128 << 20);
-        assert!(m.blocks() * 512 < 2 << 20, "the copy takes {} bytes on disk, not under 2 MiB", m.blocks() * 512);
+        assert!(
+            m.blocks() * 512 < 2 << 20,
+            "the copy takes {} bytes on disk, not under 2 MiB",
+            m.blocks() * 512
+        );
         assert!(copied < 128 << 20, "only the data was read: {copied} bytes");
         let _ = fs::remove_dir_all(&d);
     }
@@ -513,7 +631,14 @@ mod tests {
         let mut bytes = vec![0u8; 8 << 20];
         bytes[3 << 20] = 7;
         fs::write(&src, &bytes).unwrap();
-        let (from, to) = (File::open(&src).unwrap(), OpenOptions::new().write(true).create_new(true).open(&dst).unwrap());
+        let (from, to) = (
+            File::open(&src).unwrap(),
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dst)
+                .unwrap(),
+        );
         let written = copy_range(&from, &to, 0, bytes.len() as u64, &mut none).unwrap();
         finish_sparse(&to, bytes.len() as u64, &written).unwrap();
         assert_eq!(fs::read(&dst).unwrap(), bytes);
@@ -540,14 +665,35 @@ mod tests {
         fs::create_dir_all(src.join(".kiri-moving")).unwrap();
         let dst = d.join("dst");
         copy_tree(&src, &dst, &[".kiri-moving"], &mut none).unwrap();
-        assert_eq!(fs::read(dst.join("blobs/sha256").join(&hex)).unwrap(), b"layer");
-        assert_eq!(fs::metadata(dst.join("vm/mac")).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(fs::metadata(dst.join("images.json")).unwrap().ino(), fs::metadata(dst.join("images.link")).unwrap().ino());
-        assert_eq!(fs::read_link(dst.join("current")).unwrap(), Path::new("images.json"));
+        assert_eq!(
+            fs::read(dst.join("blobs/sha256").join(&hex)).unwrap(),
+            b"layer"
+        );
+        assert_eq!(
+            fs::metadata(dst.join("vm/mac"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(dst.join("images.json")).unwrap().ino(),
+            fs::metadata(dst.join("images.link")).unwrap().ino()
+        );
+        assert_eq!(
+            fs::read_link(dst.join("current")).unwrap(),
+            Path::new("images.json")
+        );
         assert!(!dst.join(".kiri-moving").exists());
         verify_tree(&src, &dst, &[".kiri-moving"], &mut none).unwrap();
         fs::write(dst.join("blobs/sha256").join(&hex), b"LAYER").unwrap();
-        assert!(verify_tree(&src, &dst, &[".kiri-moving"], &mut none).unwrap_err().to_string().contains("digest"));
+        assert!(
+            verify_tree(&src, &dst, &[".kiri-moving"], &mut none)
+                .unwrap_err()
+                .to_string()
+                .contains("digest")
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -563,13 +709,21 @@ mod tests {
         assert!(fs::symlink_metadata(dst.join("run/app.sock")).is_err());
         verify_tree(&src, &dst, &[], &mut none).unwrap();
         fs::remove_file(dst.join("images.json")).unwrap();
-        assert!(verify_tree(&src, &dst, &[], &mut none).unwrap_err().to_string().contains("missing"));
+        assert!(
+            verify_tree(&src, &dst, &[], &mut none)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
         let _ = fs::remove_dir_all(&d);
     }
 
     fn sha256_of(b: &[u8]) -> String {
         use sha2::Digest as _;
-        sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
+        sha2::Sha256::digest(b)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
     }
 
     #[test]
@@ -577,6 +731,9 @@ mod tests {
         assert!(refused_fs("msdos") && refused_fs("exfat") && refused_fs("vfat"));
         assert!(!refused_fs("apfs") && !refused_fs("ext4"));
         #[cfg(not(target_os = "macos"))]
-        assert_eq!((linux_fs_name(0x4d44), linux_fs_name(0x2011_BAB0)), ("msdos".to_owned(), "exfat".to_owned()));
+        assert_eq!(
+            (linux_fs_name(0x4d44), linux_fs_name(0x2011_BAB0)),
+            ("msdos".to_owned(), "exfat".to_owned())
+        );
     }
 }

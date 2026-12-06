@@ -40,7 +40,12 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
         .timeout_per_read(bounds.per_read)
         .user_agent(concat!("kiri/", env!("CARGO_PKG_VERSION")))
         .tls_config(kiri_image::tls_config(&kiri_image::roots::trusted()));
-    if url.parse::<ureq::http::Uri>().ok().and_then(|u| host_name_addr(&u)).is_some() {
+    if url
+        .parse::<ureq::http::Uri>()
+        .ok()
+        .and_then(|u| host_name_addr(&u))
+        .is_some()
+    {
         cfg = cfg.proxy(None);
     } else if let Some(p) = kiri_image::configured_proxy_for_url(url) {
         cfg = cfg.proxy(p);
@@ -49,13 +54,21 @@ fn agent_with(url: &str, bounds: Bounds, cancel: &Cancel) -> ureq::Agent {
     // ureq's own chain (a CONNECT or SOCKS5 proxy, TCP, TLS), with the TCP step ours.
     let connector = ()
         .chain(ConnectProxyConnector::default())
-        .chain(Socks5 { cancel: cancel.clone() })
-        .chain(Tcp { cancel: cancel.clone() })
+        .chain(Socks5 {
+            cancel: cancel.clone(),
+        })
+        .chain(Tcp {
+            cancel: cancel.clone(),
+        })
         .chain(RustlsConnector::default());
     if cfg!(target_os = "macos") {
         return ureq::Agent::with_parts(config, connector, HostNames);
     }
-    ureq::Agent::with_parts(config, connector, ureq::unversioned::resolver::DefaultResolver::default())
+    ureq::Agent::with_parts(
+        config,
+        connector,
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    )
 }
 
 fn canceled() -> io::Error {
@@ -78,7 +91,11 @@ fn dial_addrs(
     let mut weight = 1.0_f64;
     let mut last = None;
     for addr in addrs {
-        let deadline = total.map(|t| std::time::Instant::now() + t.mul_f64(weight / total_weight).max(Duration::from_millis(10)));
+        let deadline = total.map(|t| {
+            std::time::Instant::now()
+                + t.mul_f64(weight / total_weight)
+                    .max(Duration::from_millis(10))
+        });
         weight /= 2.0;
         match connect(addr, deadline, cancel) {
             Ok(stream) => {
@@ -86,10 +103,20 @@ fn dial_addrs(
                     stream.set_nodelay(true)?;
                 }
                 let stream = std::sync::Arc::new(Abortable(stream));
-                let handle: std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle> = std::sync::Arc::downgrade(&stream) as _;
+                let handle: std::sync::Weak<dyn ureq::unversioned::transport::ShutdownHandle> =
+                    std::sync::Arc::downgrade(&stream) as _;
                 (details.register_shutdown)(handle)?;
-                let buffers = ureq::unversioned::transport::LazyBuffers::new(details.config.input_buffer_size(), details.config.output_buffer_size());
-                return Ok(Conn { stream, buffers, cancel: cancel.clone(), read: None, write: None });
+                let buffers = ureq::unversioned::transport::LazyBuffers::new(
+                    details.config.input_buffer_size(),
+                    details.config.output_buffer_size(),
+                );
+                return Ok(Conn {
+                    stream,
+                    buffers,
+                    cancel: cancel.clone(),
+                    read: None,
+                    write: None,
+                });
             }
             Err(e) if cancel.is_cancelled() => return Err(e.into()),
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
@@ -99,11 +126,23 @@ fn dial_addrs(
                 last = Some(ureq::Error::Timeout(timeout.reason));
             }
             // Refused or unreachable: the next address, as ureq does.
-            Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionRefused | io::ErrorKind::HostUnreachable | io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable) => last = Some(e.into()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                        | io::ErrorKind::AddrNotAvailable
+                ) =>
+            {
+                last = Some(e.into())
+            }
             Err(e) => return Err(e.into()),
         }
     }
-    Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::ConnectionRefused, "Connection refused").into()))
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::ConnectionRefused, "Connection refused").into()
+    }))
 }
 
 #[derive(Debug)]
@@ -111,12 +150,20 @@ struct Socks5 {
     cancel: Cancel,
 }
 
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for Socks5 {
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for Socks5
+{
     type Out = ureq::unversioned::transport::Either<In, Conn>;
 
-    fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
         let cancel = &self.cancel;
-        kiri_image::socks5_connect_with(details, chained, |addrs, timeout| dial_addrs(details, addrs, timeout, cancel))
+        kiri_image::socks5_connect_with(details, chained, |addrs, timeout| {
+            dial_addrs(details, addrs, timeout, cancel)
+        })
     }
 }
 
@@ -129,26 +176,45 @@ struct Tcp {
     cancel: Cancel,
 }
 
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In> for Tcp {
+impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
+    for Tcp
+{
     type Out = ureq::unversioned::transport::Either<In, Conn>;
 
-    fn connect(&self, details: &ureq::unversioned::transport::ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, ureq::Error> {
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
         use ureq::unversioned::transport::Either;
         if let Some(t) = chained {
             return Ok(Some(Either::A(t)));
         }
-        Ok(Some(Either::B(dial_addrs(details, &details.addrs, details.timeout, &self.cancel)?)))
+        Ok(Some(Either::B(dial_addrs(
+            details,
+            &details.addrs,
+            details.timeout,
+            &self.cancel,
+        )?)))
     }
 }
 
 /// A connect to `addr` that ends at `deadline` (TimedOut) or when `cancel`
 /// is set (`context canceled`), the socket then closed.
-fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, cancel: &Cancel) -> io::Result<std::net::TcpStream> {
+fn connect(
+    addr: &std::net::SocketAddr,
+    deadline: Option<std::time::Instant>,
+    cancel: &Cancel,
+) -> io::Result<std::net::TcpStream> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     if cancel.is_cancelled() {
         return Err(canceled());
     }
-    let family = if addr.is_ipv4() { libc::AF_INET } else { libc::AF_INET6 };
+    let family = if addr.is_ipv4() {
+        libc::AF_INET
+    } else {
+        libc::AF_INET6
+    };
     #[cfg(target_os = "linux")]
     let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
     #[cfg(not(target_os = "linux"))]
@@ -171,7 +237,15 @@ fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, ca
         // MSG_NOSIGNAL in std's writes; the Mac needs the socket option).
         let on: libc::c_int = 1;
         // SAFETY: an int option of a socket this function owns.
-        unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&raw const on).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
     }
     let (sa, len) = sockaddr(addr);
     // SAFETY: `sa` holds a sockaddr of `len` bytes for this family.
@@ -192,7 +266,11 @@ fn connect(addr: &std::net::SocketAddr, deadline: Option<std::time::Instant>, ca
                 }
                 wait = wait.min(left.as_millis().max(1) as libc::c_int);
             }
-            let mut p = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            let mut p = libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
             // SAFETY: one valid pollfd for a descriptor this function owns.
             let n = unsafe { libc::poll(&mut p, 1, wait) };
             if n < 0 {
@@ -224,7 +302,9 @@ fn sockaddr(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::sockl
             let sin = unsafe { &mut *(&raw mut ss).cast::<libc::sockaddr_in>() };
             sin.sin_family = libc::AF_INET as libc::sa_family_t;
             sin.sin_port = a.port().to_be();
-            sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes(a.ip().octets()) };
+            sin.sin_addr = libc::in_addr {
+                s_addr: u32::from_ne_bytes(a.ip().octets()),
+            };
             #[cfg(not(target_os = "linux"))]
             {
                 sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
@@ -236,7 +316,9 @@ fn sockaddr(addr: &std::net::SocketAddr) -> (libc::sockaddr_storage, libc::sockl
             let sin6 = unsafe { &mut *(&raw mut ss).cast::<libc::sockaddr_in6>() };
             sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sin6.sin6_port = a.port().to_be();
-            sin6.sin6_addr = libc::in6_addr { s6_addr: a.ip().octets() };
+            sin6.sin6_addr = libc::in6_addr {
+                s6_addr: a.ip().octets(),
+            };
             sin6.sin6_flowinfo = a.flowinfo();
             sin6.sin6_scope_id = a.scope_id();
             #[cfg(not(target_os = "linux"))]
@@ -257,9 +339,20 @@ struct Abortable(std::net::TcpStream);
 impl Abortable {
     fn reset_on_close(&self) {
         use std::os::fd::AsRawFd as _;
-        let l = libc::linger { l_onoff: 1, l_linger: 0 };
+        let l = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
         // SAFETY: a linger option of a socket this value owns.
-        unsafe { libc::setsockopt(self.0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const l).cast(), std::mem::size_of::<libc::linger>() as libc::socklen_t) };
+        unsafe {
+            libc::setsockopt(
+                self.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&raw const l).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
     }
 }
 
@@ -285,7 +378,9 @@ struct Conn {
 
 /// The limit of one read or write: None for none; a spent one is ureq's
 /// timeout error.
-fn io_limit(t: &ureq::unversioned::transport::NextTimeout) -> Result<Option<Duration>, ureq::Error> {
+fn io_limit(
+    t: &ureq::unversioned::transport::NextTimeout,
+) -> Result<Option<Duration>, ureq::Error> {
     if !t.after.is_not_happening() && t.after.is_zero() {
         return Err(ureq::Error::Timeout(t.reason));
     }
@@ -304,7 +399,11 @@ impl ureq::unversioned::transport::Transport for Conn {
         &mut self.buffers
     }
 
-    fn transmit_output(&mut self, amount: usize, timeout: ureq::unversioned::transport::NextTimeout) -> Result<(), ureq::Error> {
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
         let t = timeout.for_write();
         let limit = io_limit(&t)?;
         if limit != self.write {
@@ -312,10 +411,15 @@ impl ureq::unversioned::transport::Transport for Conn {
             self.write = limit;
         }
         let out = &ureq::unversioned::transport::Buffers::output(&mut self.buffers)[..amount];
-        (&self.stream.0).write_all(out).map_err(|e| io_error(e, t.reason))
+        (&self.stream.0)
+            .write_all(out)
+            .map_err(|e| io_error(e, t.reason))
     }
 
-    fn await_input(&mut self, timeout: ureq::unversioned::transport::NextTimeout) -> Result<bool, ureq::Error> {
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
         use std::io::Read as _;
         let t = timeout.for_read();
         let limit = io_limit(&t)?;
@@ -359,7 +463,11 @@ impl Drop for Conn {
 
 /// The names containers reach the Mac by (engine.rs writes them in every
 /// container's /etc/hosts, the guest's DNS answers them for build steps).
-const HOST_NAMES: [&str; 3] = ["host.docker.internal", "host.kiri.internal", "gateway.docker.internal"];
+const HOST_NAMES: [&str; 3] = [
+    "host.docker.internal",
+    "host.kiri.internal",
+    "gateway.docker.internal",
+];
 
 /// On a Mac those names lead to the Mac's own loopback, through the VM's
 /// relay (ports.rs host_bound), and this daemon runs on the Mac: it reaches
@@ -371,7 +479,12 @@ const HOST_NAMES: [&str; 3] = ["host.docker.internal", "host.kiri.internal", "ga
 struct HostNames;
 
 impl ureq::unversioned::resolver::Resolver for HostNames {
-    fn resolve(&self, uri: &ureq::http::Uri, config: &ureq::config::Config, timeout: ureq::unversioned::transport::NextTimeout) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
         if let Some(addr) = host_name_addr(uri) {
             let mut out = self.empty();
             out.push(addr);
@@ -387,7 +500,13 @@ fn host_name_addr(uri: &ureq::http::Uri) -> Option<std::net::SocketAddr> {
     if !HOST_NAMES.iter().any(|n| a.host().eq_ignore_ascii_case(n)) {
         return None;
     }
-    let port = a.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let port = a
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
     Some(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
 }
 
@@ -398,21 +517,54 @@ fn host_name_addr(uri: &ureq::http::Uri) -> Option<std::net::SocketAddr> {
 /// and the build's cancel ending it, whatever the server does. The core
 /// adds the build's own, smaller bounds (`kiri_forge::fetch::Limits`).
 pub(super) fn get(url: &str, out: &mut dyn Write, cancel: &Cancel) -> Result<HttpReply, Error> {
-    fetch(url, out, ADD_MAX_BODY, Bounds { global: Some(ADD_MAX_TIME), per_read: Some(FETCH_MAX_READ) }, cancel)
+    fetch(
+        url,
+        out,
+        ADD_MAX_BODY,
+        Bounds {
+            global: Some(ADD_MAX_TIME),
+            per_read: Some(FETCH_MAX_READ),
+        },
+        cancel,
+    )
 }
 
 /// GET `url` for a URL build context: as [`get`] (redirects followed, the
 /// same errors), with the build's bounds: at most `max` body bytes, the
 /// whole request within `total`, each read within `per_read`, and the
 /// build's cancel ending it. The body goes to `out` for a 2xx answer only.
-pub(super) fn get_bounded(url: &str, out: &mut dyn Write, max: u64, total: Duration, per_read: Duration, cancel: &Cancel) -> Result<HttpReply, Error> {
-    fetch(url, out, max.min(FETCH_MAX_BODY), Bounds { global: Some(total.min(FETCH_MAX_TIME)), per_read: Some(per_read.min(FETCH_MAX_READ)) }, cancel)
+pub(super) fn get_bounded(
+    url: &str,
+    out: &mut dyn Write,
+    max: u64,
+    total: Duration,
+    per_read: Duration,
+    cancel: &Cancel,
+) -> Result<HttpReply, Error> {
+    fetch(
+        url,
+        out,
+        max.min(FETCH_MAX_BODY),
+        Bounds {
+            global: Some(total.min(FETCH_MAX_TIME)),
+            per_read: Some(per_read.min(FETCH_MAX_READ)),
+        },
+        cancel,
+    )
 }
 
 /// One GET within `bounds`, at most `limit` body bytes, ended by `cancel`.
-fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Cancel) -> Result<HttpReply, Error> {
+fn fetch(
+    url: &str,
+    out: &mut dyn Write,
+    limit: u64,
+    bounds: Bounds,
+    cancel: &Cancel,
+) -> Result<HttpReply, Error> {
     // Go names the request in a transport error: `Get "url": ...`.
-    let failed = |e: &dyn std::fmt::Display| Error::Io(io::Error::other(format!("Get {:?}: {e}", redact(url))));
+    let failed = |e: &dyn std::fmt::Display| {
+        Error::Io(io::Error::other(format!("Get {:?}: {e}", redact(url))))
+    };
     if cancel.is_cancelled() {
         return Err(Error::Io(canceled()));
     }
@@ -420,12 +572,28 @@ fn fetch(url: &str, out: &mut dyn Write, limit: u64, bounds: Bounds, cancel: &Ca
     let got = while_not_cancelled(&agent, cancel, || -> Result<HttpReply, Error> {
         let mut resp = agent.get(url).call().map_err(|e| failed(&e))?;
         let status = resp.status().as_u16();
-        let last_modified = resp.headers().get("last-modified").and_then(|v| v.to_str().ok()).map(str::to_owned);
+        let last_modified = resp
+            .headers()
+            .get("last-modified")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         if (200..300).contains(&status) {
-            let mut w = Bounded { out: &mut *out, left: limit, limit, cancel };
-            io::copy(&mut resp.body_mut().with_config().limit(u64::MAX).reader(), &mut w).map_err(|e| failed(&e))?;
+            let mut w = Bounded {
+                out: &mut *out,
+                left: limit,
+                limit,
+                cancel,
+            };
+            io::copy(
+                &mut resp.body_mut().with_config().limit(u64::MAX).reader(),
+                &mut w,
+            )
+            .map_err(|e| failed(&e))?;
         }
-        Ok(HttpReply { status, last_modified })
+        Ok(HttpReply {
+            status,
+            last_modified,
+        })
     });
     if cancel.is_cancelled() {
         return Err(Error::Io(canceled()));
@@ -460,7 +628,10 @@ impl Write for Bounded<'_> {
             return Err(io::Error::other(CANCELED));
         }
         if b.len() as u64 > self.left {
-            return Err(io::Error::other(format!("the answer is larger than the limit of {} bytes", self.limit)));
+            return Err(io::Error::other(format!(
+                "the answer is larger than the limit of {} bytes",
+                self.limit
+            )));
         }
         let n = self.out.write(b)?;
         self.left -= n as u64;
@@ -497,7 +668,9 @@ fn while_not_cancelled<T>(agent: &ureq::Agent, cancel: &Cancel, f: impl FnOnce()
 
 /// A password in the URL shown as `xxxxx`, as Go's `url.Redacted` does.
 fn redact(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_owned() };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..end].rsplit_once('@') {
         Some((user, host)) if user.contains(':') => {
@@ -553,7 +726,9 @@ pub(super) mod hostile {
     impl Server {
         /// When the stalled connection reached its stall.
         pub fn stalling(&self) -> Instant {
-            self.stalling.recv_timeout(GUARD).expect("the request never reached the stall")
+            self.stalling
+                .recv_timeout(GUARD)
+                .expect("the request never reached the stall")
         }
 
         /// How the stalled connection ended (None: it did not).
@@ -573,7 +748,14 @@ pub(super) mod hostile {
             }
         }
         let text = String::from_utf8_lossy(&head).into_owned();
-        let len = text.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+        let len = text
+            .lines()
+            .find_map(|l| {
+                l.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
         let mut body = vec![0; len];
         let _ = c.read_exact(&mut body);
         text
@@ -620,16 +802,26 @@ pub(super) mod hostile {
                         break;
                     }
                     Ok(_) => {}
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
                     Err(_) => {
-                        let _ = end.send(End { at: Instant::now(), reset: true });
+                        let _ = end.send(End {
+                            at: Instant::now(),
+                            reset: true,
+                        });
                         return;
                     }
                 }
                 if stall == Stall::Trickle && last.elapsed() >= Duration::from_millis(200) {
                     last = Instant::now();
                     if c.write_all(b"1").is_err() {
-                        let _ = end.send(End { at: Instant::now(), reset: true });
+                        let _ = end.send(End {
+                            at: Instant::now(),
+                            reset: true,
+                        });
                         return;
                     }
                 }
@@ -651,7 +843,11 @@ pub(super) mod hostile {
             // The server keeps its end until the test is over.
             std::thread::sleep(GUARD);
         });
-        Server { port, stalling, ended }
+        Server {
+            port,
+            stalling,
+            ended,
+        }
     }
 
     /// The connection is closed at this end: the other end reset it (after
@@ -664,7 +860,15 @@ pub(super) mod hostile {
         let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
         let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
         // SAFETY: reads TCP_INFO of a socket this server holds into `info`.
-        let r = unsafe { libc::getsockopt(c.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_INFO, (&raw mut info).cast(), &mut len) };
+        let r = unsafe {
+            libc::getsockopt(
+                c.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast(),
+                &mut len,
+            )
+        };
         // TCP_CLOSE is 7.
         r == 0 && info.tcpi_state == 7
     }
@@ -701,10 +905,13 @@ pub(super) mod hostile {
     pub fn connecting(port: u16) -> usize {
         let t = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
         let want = format!(":{port:04X}");
-        t.lines().skip(1).filter(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            f.len() > 3 && f[2].ends_with(&want) && f[3] == "02"
-        }).count()
+        t.lines()
+            .skip(1)
+            .filter(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                f.len() > 3 && f[2].ends_with(&want) && f[3] == "02"
+            })
+            .count()
     }
 }
 
@@ -715,9 +922,18 @@ mod tests {
     #[test]
     fn the_names_for_the_mac_are_its_loopback() {
         let at = |u: &str| host_name_addr(&u.parse().unwrap()).map(|a| a.to_string());
-        assert_eq!(at("http://host.docker.internal:8999/x").as_deref(), Some("127.0.0.1:8999"));
-        assert_eq!(at("https://Host.Kiri.Internal/x").as_deref(), Some("127.0.0.1:443"));
-        assert_eq!(at("http://gateway.docker.internal/").as_deref(), Some("127.0.0.1:80"));
+        assert_eq!(
+            at("http://host.docker.internal:8999/x").as_deref(),
+            Some("127.0.0.1:8999")
+        );
+        assert_eq!(
+            at("https://Host.Kiri.Internal/x").as_deref(),
+            Some("127.0.0.1:443")
+        );
+        assert_eq!(
+            at("http://gateway.docker.internal/").as_deref(),
+            Some("127.0.0.1:80")
+        );
         assert_eq!(at("http://example.com:8999/x"), None);
         assert_eq!(at("http://host.docker.internal.example.com/x"), None);
     }
@@ -735,7 +951,16 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
-            for (path_ok, answer) in [(true, "HTTP/1.1 200 OK\r\nConnection: close\r\nLast-Modified: Thu, 02 Jan 2020 03:04:05 GMT\r\nContent-Length: 5\r\n\r\nhello"), (true, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4\r\n\r\ngone")] {
+            for (path_ok, answer) in [
+                (
+                    true,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nLast-Modified: Thu, 02 Jan 2020 03:04:05 GMT\r\nContent-Length: 5\r\n\r\nhello",
+                ),
+                (
+                    true,
+                    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4\r\n\r\ngone",
+                ),
+            ] {
                 let (mut c, _) = l.accept().unwrap();
                 let mut r = BufReader::new(c.try_clone().unwrap());
                 let mut line = String::new();
@@ -754,9 +979,15 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/f");
         let mut body = Vec::new();
         let r = get(&url, &mut body, &Default::default()).unwrap();
-        assert_eq!((r.status, r.last_modified.as_deref(), body.as_slice()), (200, Some("Thu, 02 Jan 2020 03:04:05 GMT"), &b"hello"[..]));
+        assert_eq!(
+            (r.status, r.last_modified.as_deref(), body.as_slice()),
+            (200, Some("Thu, 02 Jan 2020 03:04:05 GMT"), &b"hello"[..])
+        );
         let mut body = Vec::new();
-        assert_eq!(get(&url, &mut body, &Default::default()).unwrap().status, 404);
+        assert_eq!(
+            get(&url, &mut body, &Default::default()).unwrap().status,
+            404
+        );
         assert!(body.is_empty());
         srv.join().unwrap();
     }
@@ -766,11 +997,17 @@ mod tests {
 
     /// A server on two ports that redirects as asked and records, per
     /// request, the request line and whether credentials came with it.
-    fn redirect_server(hops: usize, answer: impl Fn(&str, u16, u16) -> String + Send + 'static) -> (u16, u16, Seen) {
+    fn redirect_server(
+        hops: usize,
+        answer: impl Fn(&str, u16, u16) -> String + Send + 'static,
+    ) -> (u16, u16, Seen) {
         use std::io::{BufRead as _, BufReader};
         let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let (pa, pb) = (
+            a.local_addr().unwrap().port(),
+            b.local_addr().unwrap().port(),
+        );
         a.set_nonblocking(true).unwrap();
         b.set_nonblocking(true).unwrap();
         let h = std::thread::spawn(move || {
@@ -804,7 +1041,9 @@ mod tests {
     }
 
     fn moved(to: &str) -> String {
-        format!("HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n")
+        format!(
+            "HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+        )
     }
 
     const OK: &str = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
@@ -828,13 +1067,22 @@ mod tests {
         let _ = pb;
         for p in ["rel", "abs", "port", "host"] {
             let mut out = Vec::new();
-            let r = get(&format!("http://u:pw@127.0.0.1:{pa}/{p}"), &mut out, &Default::default()).unwrap();
+            let r = get(
+                &format!("http://u:pw@127.0.0.1:{pa}/{p}"),
+                &mut out,
+                &Default::default(),
+            )
+            .unwrap();
             assert_eq!((r.status, out.as_slice()), (200, &b"ok"[..]), "{p}");
         }
         let seen = srv.join().unwrap();
         let hops: Vec<(bool, bool)> = seen.chunks(2).map(|c| (c[0].2, c[1].2)).collect();
         eprintln!("seen: {seen:?}");
-        assert_eq!(hops, [(true, true), (true, false), (true, false), (true, false)], "{seen:?}");
+        assert_eq!(
+            hops,
+            [(true, true), (true, false), (true, false), (true, false)],
+            "{seen:?}"
+        );
     }
 
     /// The build's cancel is seen within a second while a server says
@@ -870,7 +1118,10 @@ mod tests {
         // looks every 100 ms; a generous margin for a loaded machine, far
         // inside the 60 s per-read limit that would end it otherwise.
         assert_eq!(r.unwrap_err().to_string(), CANCELED);
-        assert!(after < Duration::from_secs(10), "seen {after:?} after the cancel");
+        assert!(
+            after < Duration::from_secs(10),
+            "seen {after:?} after the cancel"
+        );
     }
 
     /// The engine's ways out for a build: `ADD <url>` and a URL context
@@ -891,7 +1142,15 @@ mod tests {
         let mut out = Vec::new();
         match route {
             Route::AddUrl => get(&format!("{base}/r/file"), &mut out, cancel).map(drop),
-            Route::UrlContext => get_bounded(&format!("{base}/r/ctx.tar"), &mut out, 1 << 30, hour, hour, cancel).map(drop),
+            Route::UrlContext => get_bounded(
+                &format!("{base}/r/ctx.tar"),
+                &mut out,
+                1 << 30,
+                hour,
+                hour,
+                cancel,
+            )
+            .map(drop),
         }
         .map_err(|e| e.to_string())
     }
@@ -901,9 +1160,17 @@ mod tests {
     /// BuildKit's words, and the stalled connection is closed by the
     /// engine (the server sees it end, and the client's end gone, not
     /// left half open), within a second of the cancel.
-    fn closes_on_cancel(route: Route, stall: hostile::Stall, redirects: usize) -> Result<(), String> {
+    fn closes_on_cancel(
+        route: Route,
+        stall: hostile::Stall,
+        redirects: usize,
+    ) -> Result<(), String> {
         let s = hostile::serve(stall, redirects);
-        let scheme = if stall == hostile::Stall::Tls { "https" } else { "http" };
+        let scheme = if stall == hostile::Stall::Tls {
+            "https"
+        } else {
+            "http"
+        };
         let base = format!("{scheme}://127.0.0.1:{}", s.port);
         let cancel = Cancel::default();
         let c2 = cancel.clone();
@@ -913,11 +1180,20 @@ mod tests {
         cancel.cancel();
         let end = s.ended();
         let what = format!("{route:?} stalled at {stall:?} after {redirects} redirects");
-        let Some(end) = end else { return Err(format!("{what}: the connection was still open after the cancel")) };
+        let Some(end) = end else {
+            return Err(format!(
+                "{what}: the connection was still open after the cancel"
+            ));
+        };
         let after = end.at.saturating_duration_since(cancelled);
-        eprintln!("{what}: closed {after:?} after the cancel, reset {}", end.reset);
+        eprintln!(
+            "{what}: closed {after:?} after the cancel, reset {}",
+            end.reset
+        );
         if !end.reset {
-            return Err(format!("{what}: the engine's end of the connection was left half open"));
+            return Err(format!(
+                "{what}: the engine's end of the connection was left half open"
+            ));
         }
         if after >= Duration::from_secs(1) {
             return Err(format!("{what}: closed {after:?} after the cancel"));
@@ -958,7 +1234,12 @@ mod tests {
     /// The stalled connection at the end of a chain of redirects.
     #[test]
     fn a_cancel_closes_a_connection_stalled_after_redirects() {
-        all(ROUTES.into_iter().flat_map(|r| [closes_on_cancel(r, hostile::Stall::Body, 3), closes_on_cancel(r, hostile::Stall::Trickle, 2)]));
+        all(ROUTES.into_iter().flat_map(|r| {
+            [
+                closes_on_cancel(r, hostile::Stall::Body, 3),
+                closes_on_cancel(r, hostile::Stall::Trickle, 2),
+            ]
+        }));
     }
 
     /// A server that never completes the connect (its queue full: the SYN
@@ -980,13 +1261,18 @@ mod tests {
             // The request's connect is pending once its SYN-SENT socket is.
             let t = std::time::Instant::now();
             while hostile::connecting(port) == 0 {
-                assert!(t.elapsed() < Duration::from_secs(20), "{route:?}: no connect began");
+                assert!(
+                    t.elapsed() < Duration::from_secs(20),
+                    "{route:?}: no connect began"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
             let cancelled = std::time::Instant::now();
             cancel.cancel();
             // A guard only: the connect limit (30 s) would end it later.
-            let r = ended.recv_timeout(Duration::from_secs(20)).map_err(|_| format!("{route:?}: the connect did not end on the cancel"))?;
+            let r = ended
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| format!("{route:?}: the connect did not end on the cancel"))?;
             let after = cancelled.elapsed();
             eprintln!("{route:?}: the connect ended {after:?} after the cancel: {r:?}");
             if r != Err(CANCELED.to_owned()) {
@@ -1025,7 +1311,9 @@ mod tests {
                     let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nLast-Modified: Tue, 14 Nov 2023 22:18:22 GMT\r\nContent-Length: 3\r\n\r\nabc");
                     continue;
                 }
-                let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100000\r\n\r\n");
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 100000\r\n\r\n",
+                );
                 let _ = c.write_all(&[b'a'; 1000]);
                 std::thread::sleep(Duration::from_secs(if i == 0 { 0 } else { 3 }));
                 let _ = c.write_all(&[b'a'; 99000]);
@@ -1033,17 +1321,61 @@ mod tests {
         });
         let url = format!("http://127.0.0.1:{port}/context.tar");
         let none = Cancel::default();
-        let e = get_bounded(&url, &mut Vec::new(), 500, Duration::from_secs(30), Duration::from_secs(30), &none).unwrap_err();
-        assert!(e.to_string().contains("larger than the limit of 500 bytes"), "{e}");
+        let e = get_bounded(
+            &url,
+            &mut Vec::new(),
+            500,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &none,
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("larger than the limit of 500 bytes"),
+            "{e}"
+        );
         let t = std::time::Instant::now();
-        assert!(get_bounded(&url, &mut Vec::new(), 1 << 20, Duration::from_secs(30), Duration::from_millis(300), &none).is_err());
+        assert!(
+            get_bounded(
+                &url,
+                &mut Vec::new(),
+                1 << 20,
+                Duration::from_secs(30),
+                Duration::from_millis(300),
+                &none
+            )
+            .is_err()
+        );
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         let cancel = Cancel::default();
         cancel.cancel();
-        assert_eq!(get_bounded(&url, &mut Vec::new(), 1 << 20, Duration::from_secs(30), Duration::from_secs(30), &cancel).unwrap_err().to_string(), CANCELED);
+        assert_eq!(
+            get_bounded(
+                &url,
+                &mut Vec::new(),
+                1 << 20,
+                Duration::from_secs(30),
+                Duration::from_secs(30),
+                &cancel
+            )
+            .unwrap_err()
+            .to_string(),
+            CANCELED
+        );
         let mut out = Vec::new();
-        let r = get_bounded(&url, &mut out, 1 << 20, Duration::from_secs(30), Duration::from_secs(30), &none).unwrap();
-        assert_eq!((r.status, r.last_modified.as_deref(), out.as_slice()), (200, Some("Tue, 14 Nov 2023 22:18:22 GMT"), &b"abc"[..]));
+        let r = get_bounded(
+            &url,
+            &mut out,
+            1 << 20,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            &none,
+        )
+        .unwrap();
+        assert_eq!(
+            (r.status, r.last_modified.as_deref(), out.as_slice()),
+            (200, Some("Tue, 14 Nov 2023 22:18:22 GMT"), &b"abc"[..])
+        );
         srv.join().unwrap();
     }
 }

@@ -51,14 +51,21 @@ fn ensure_bridge_gateway(gateway: [u8; 4], port: u16) -> bool {
     }
     match bind_freely(gateway, port) {
         Ok(l) => {
-            if std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(l)).is_ok() {
+            if std::thread::Builder::new()
+                .name("kiri-build-mirror".into())
+                .spawn(move || serve(l))
+                .is_ok()
+            {
                 bound.push(gateway);
                 return true;
             }
             false
         }
         Err(e) => {
-            crate::diag::warn!("image mirror not on the bridge; builds pull from registries", error = e);
+            crate::diag::warn!(
+                "image mirror not on the bridge; builds pull from registries",
+                error = e
+            );
             false
         }
     }
@@ -78,8 +85,15 @@ fn token() -> String {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN
         .get_or_init(|| {
-            let path = super::state_dir().ok().map(|d| d.join("build-mirror-token"));
-            if let Some(t) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).map(|t| t.trim().to_owned()).filter(|t| t.len() == 32) {
+            let path = super::state_dir()
+                .ok()
+                .map(|d| d.join("build-mirror-token"));
+            if let Some(t) = path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|t| t.trim().to_owned())
+                .filter(|t| t.len() == 32)
+            {
                 return t;
             }
             let t = super::engine::random_hex(16);
@@ -98,7 +112,12 @@ fn save_token(path: &std::path::Path, token: &str) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     // One already there (not a valid token) is replaced, mode and all.
     let _ = std::fs::remove_file(path);
-    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(token.as_bytes())
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(token.as_bytes())
 }
 
 /// The port the mirror listens on, on this computer's loopback, once it does.
@@ -112,9 +131,14 @@ pub fn init_listener() -> Option<u16> {
     LISTENING
         .get_or_init(|| {
             let wanted = if crate::flavor::dev() { DEV_PORT } else { PORT };
-            let listener = TcpListener::bind(("127.0.0.1", wanted)).or_else(|_| TcpListener::bind(("127.0.0.1", 0))).ok()?;
+            let listener = TcpListener::bind(("127.0.0.1", wanted))
+                .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))
+                .ok()?;
             let port = listener.local_addr().ok()?.port();
-            std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || serve(listener)).ok()?;
+            std::thread::Builder::new()
+                .name("kiri-build-mirror".into())
+                .spawn(move || serve(listener))
+                .ok()?;
             crate::diag::info!("image mirror for builds", port = port);
             Some(MirrorListen { port })
         })
@@ -147,7 +171,10 @@ fn mirror_host(networks: &super::network::Networks) -> String {
 /// The default bridge's gateway, which containers reach the host at.
 #[cfg(target_os = "linux")]
 fn bridge_gateway(networks: &super::network::Networks) -> Option<[u8; 4]> {
-    networks.find("bridge").map(|n| n.gateway).filter(|g| *g != [0; 4])
+    networks
+        .find("bridge")
+        .map(|n| n.gateway)
+        .filter(|g| *g != [0; 4])
 }
 
 /// A listener on `ip:port` before the address exists: the bridge (and
@@ -163,9 +190,21 @@ fn bind_freely(ip: [u8; 4], port: u16) -> io::Result<TcpListener> {
     // SAFETY: `fd` is fresh and ours.
     let sock = unsafe { OwnedFd::from_raw_fd(fd) };
     let one: libc::c_int = 1;
-    for opt in [(libc::SOL_SOCKET, libc::SO_REUSEADDR), (libc::IPPROTO_IP, libc::IP_FREEBIND)] {
+    for opt in [
+        (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+        (libc::IPPROTO_IP, libc::IP_FREEBIND),
+    ] {
         // SAFETY: setsockopt with an int of the stated size on a socket we own.
-        if unsafe { libc::setsockopt(fd, opt.0, opt.1, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) } != 0 {
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                opt.0,
+                opt.1,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -176,7 +215,13 @@ fn bind_freely(ip: [u8; 4], port: u16) -> io::Result<TcpListener> {
     sin.sin_addr.s_addr = u32::from_ne_bytes(ip);
     // SAFETY: bind and listen on our socket with a sockaddr_in of its size.
     unsafe {
-        if libc::bind(fd, (&sin as *const libc::sockaddr_in).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t) != 0 || libc::listen(fd, 128) != 0 {
+        if libc::bind(
+            fd,
+            (&sin as *const libc::sockaddr_in).cast(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        ) != 0
+            || libc::listen(fd, 128) != 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -266,7 +311,9 @@ fn remembered_in(seen: &mut Vec<String>, now: Vec<String>) -> Vec<String> {
         }
     }
     while seen.len() > MAX_SEEN {
-        let Some(i) = seen.iter().position(|r| !now.contains(r)) else { break };
+        let Some(i) = seen.iter().position(|r| !now.contains(r)) else {
+            break;
+        };
         seen.remove(i);
     }
     let mut names = vec!["docker.io".to_owned()];
@@ -278,7 +325,11 @@ fn remembered_in(seen: &mut Vec<String>, now: Vec<String>) -> Vec<String> {
 /// marks `http` and `insecure` beyond the hosts `c` names itself (a network
 /// entry covers a registry only once an image from it has been pulled).
 pub fn unverified(c: &kiri_image::RegistryConfig, names: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = names.iter().filter(|n| c.is_unverified(n)).cloned().collect();
+    let mut out: Vec<String> = names
+        .iter()
+        .filter(|n| c.is_unverified(n))
+        .cloned()
+        .collect();
     out.sort();
     out.dedup();
     out
@@ -299,7 +350,9 @@ fn quoted(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -312,7 +365,12 @@ fn format_tables(tables: &[(String, Table)]) -> String {
     for (registry, t) in tables {
         out.push_str(&format!("[registry.{}]\n", quoted(registry)));
         if !t.mirrors.is_empty() {
-            let list = t.mirrors.iter().map(|m| quoted(m)).collect::<Vec<_>>().join(", ");
+            let list = t
+                .mirrors
+                .iter()
+                .map(|m| quoted(m))
+                .collect::<Vec<_>>()
+                .join(", ");
             out.push_str(&format!("  mirrors = [{list}]\n"));
         }
         if let Some(http) = t.http {
@@ -337,9 +395,17 @@ pub fn upload_endpoint(engine: &Engine, host_net: bool) -> Option<String> {
         if !ensure_bridge_gateway(gateway, listen.port) {
             return None;
         }
-        return Some(format!("{}:{}", super::network::ip_str(gateway), listen.port));
+        return Some(format!(
+            "{}:{}",
+            super::network::ip_str(gateway),
+            listen.port
+        ));
     }
-    let addr = if cfg!(target_os = "linux") && host_net { "127.0.0.1".to_owned() } else { mirror_host(&engine.lock_net()) };
+    let addr = if cfg!(target_os = "linux") && host_net {
+        "127.0.0.1".to_owned()
+    } else {
+        mirror_host(&engine.lock_net())
+    };
     Some(format!("{addr}:{}", listen.port))
 }
 
@@ -348,7 +414,12 @@ pub fn upload_endpoint(engine: &Engine, host_net: bool) -> Option<String> {
 /// Linux when the builder runs in the host network namespace (`--driver-opt
 /// network=host`), where the loopback listener is always up even before `kiri0`
 /// exists.
-pub fn config_for(engine: &Engine, c: &kiri_image::RegistryConfig, names: &[String], host_net: bool) -> String {
+pub fn config_for(
+    engine: &Engine,
+    c: &kiri_image::RegistryConfig,
+    names: &[String],
+    host_net: bool,
+) -> String {
     let mut tables: Vec<(String, Table)> = Vec::new();
     if let Some(host) = upload_endpoint(engine, host_net) {
         let token = token();
@@ -455,10 +526,22 @@ impl LoadSlot {
             }
         }
         drop(uploads);
-        self.child_manifests.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.child_manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
-        let newly = std::mem::take(&mut *self.newly_ingested.lock().unwrap_or_else(|e| e.into_inner()));
-        let used = self.used_digests.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let newly = std::mem::take(
+            &mut *self
+                .newly_ingested
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let used = self
+            .used_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         pins.clear();
         drop(pins);
         for d in newly {
@@ -480,7 +563,10 @@ impl LoadSlot {
         }
         pins.push(pin);
         if let Some(d) = newly_ingested {
-            self.newly_ingested.lock().unwrap_or_else(|e| e.into_inner()).push(d);
+            self.newly_ingested
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(d);
         }
         true
     }
@@ -505,7 +591,9 @@ pub struct LoadSession {
 
 impl std::fmt::Debug for LoadSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoadSession").field("nonce", &self.nonce).finish()
+        f.debug_struct("LoadSession")
+            .field("nonce", &self.nonce)
+            .finish()
     }
 }
 
@@ -542,7 +630,11 @@ impl LoadSession {
     /// Adds extra target tags to this load session (when a solve names multiple
     /// `moby` exporters).
     pub fn add_tags(&self, extra: Vec<String>) {
-        let mut tags = self.slot.target_tags.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tags = self
+            .slot
+            .target_tags
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut seen: HashSet<String> = tags.iter().cloned().collect();
         for t in extra {
             if seen.insert(t.clone()) {
@@ -558,7 +650,11 @@ impl LoadSession {
 
     /// The stored image's config digest once BuildKit has pushed the manifest.
     pub fn committed_digest(&self) -> Option<String> {
-        self.slot.committed_digest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.slot
+            .committed_digest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
@@ -579,27 +675,40 @@ fn find_load_slot(nonce: &str) -> Option<Arc<LoadSlot>> {
     if !is_hex_id(nonce) {
         return None;
     }
-    LOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(nonce).cloned()
+    LOADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()?
+        .get(nonce)
+        .cloned()
 }
 
 fn serve(listener: TcpListener) {
     for conn in listener.incoming() {
         let Ok(conn) = conn else { continue };
-        let Some(engine) = CURRENT_ENGINE.lock().unwrap_or_else(|e| e.into_inner()).upgrade() else {
+        let Some(engine) = CURRENT_ENGINE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+        else {
             continue;
         };
         if ACTIVE_WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_MIRROR_WORKERS).then_some(n + 1))
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_MIRROR_WORKERS).then_some(n + 1)
+            })
             .is_err()
         {
             continue;
         }
         let guard = WorkerGuard;
-        let _ = std::thread::Builder::new().name("kiri-build-mirror".into()).spawn(move || {
-            let _guard = guard;
-            let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = answer(conn, &engine);
-        });
+        let _ = std::thread::Builder::new()
+            .name("kiri-build-mirror".into())
+            .spawn(move || {
+                let _guard = guard;
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = answer(conn, &engine);
+            });
     }
 }
 
@@ -610,25 +719,39 @@ enum BodyFraming {
     Chunked,
 }
 
-fn read_http_body<R: BufRead, W: Write>(r: &mut R, framing: BodyFraming, out: &mut W, limit: Option<u64>) -> io::Result<u64> {
+fn read_http_body<R: BufRead, W: Write>(
+    r: &mut R,
+    framing: BodyFraming,
+    out: &mut W,
+    limit: Option<u64>,
+) -> io::Result<u64> {
     let mut total = 0u64;
     let mut buf = [0u8; 32 * 1024];
-    let mut copy_exact = |r: &mut R, mut rem: u64, out: &mut W, total: &mut u64| -> io::Result<()> {
-        while rem > 0 {
-            let want = buf.len().min(rem as usize);
-            let n = r.read(&mut buf[..want])?;
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated request body"));
+    let mut copy_exact =
+        |r: &mut R, mut rem: u64, out: &mut W, total: &mut u64| -> io::Result<()> {
+            while rem > 0 {
+                let want = buf.len().min(rem as usize);
+                let n = r.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated request body",
+                    ));
+                }
+                *total = total
+                    .checked_add(n as u64)
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "body overflow"))?;
+                if limit.is_some_and(|l| *total > l) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::FileTooLarge,
+                        "request body too large",
+                    ));
+                }
+                out.write_all(&buf[..n])?;
+                rem -= n as u64;
             }
-            *total = total.checked_add(n as u64).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "body overflow"))?;
-            if limit.is_some_and(|l| *total > l) {
-                return Err(io::Error::new(io::ErrorKind::FileTooLarge, "request body too large"));
-            }
-            out.write_all(&buf[..n])?;
-            rem -= n as u64;
-        }
-        Ok(())
-    };
+            Ok(())
+        };
     match framing {
         BodyFraming::None => Ok(0),
         BodyFraming::Length(n) => {
@@ -638,14 +761,21 @@ fn read_http_body<R: BufRead, W: Write>(r: &mut R, framing: BodyFraming, out: &m
         BodyFraming::Chunked => loop {
             let mut line = String::new();
             if (&mut *r).take(1024).read_line(&mut line)? == 0 {
-                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated chunk header"));
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated chunk header",
+                ));
             }
             if !line.ends_with('\n') {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk header too long"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "chunk header too long",
+                ));
             }
             let raw = line.trim_end_matches(['\r', '\n']);
             let hex = raw.split(';').next().unwrap_or_default().trim();
-            let size = u64::from_str_radix(hex, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
+            let size = u64::from_str_radix(hex, 16)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad chunk size"))?;
             if size == 0 {
                 // Drain bounded trailers until blank line.
                 for _ in 0..128 {
@@ -660,7 +790,10 @@ fn read_http_body<R: BufRead, W: Write>(r: &mut R, framing: BodyFraming, out: &m
             let mut crlf = [0u8; 2];
             r.read_exact(&mut crlf)?;
             if crlf != *b"\r\n" {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad chunk delimiter"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "bad chunk delimiter",
+                ));
             }
         },
     }
@@ -703,7 +836,12 @@ fn answer(conn: TcpStream, engine: &Engine) -> io::Result<()> {
 }
 
 fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) -> io::Result<()> {
-    let head = |w: &mut W, status: &str, extra: &str, len: u64| write!(w, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n");
+    let head = |w: &mut W, status: &str, extra: &str, len: u64| {
+        write!(
+            w,
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n"
+        )
+    };
     let (method, target, framing, expect_continue) = {
         let mut head_reader = (&mut *r).take(16 << 10);
         let mut raw_line = Vec::new();
@@ -719,7 +857,10 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
             return w.flush();
         }
         let mut parts = line.split_whitespace();
-        let (method, target) = (parts.next().unwrap_or_default().to_owned(), parts.next().unwrap_or_default().to_owned());
+        let (method, target) = (
+            parts.next().unwrap_or_default().to_owned(),
+            parts.next().unwrap_or_default().to_owned(),
+        );
         let mut content_length: Option<u64> = None;
         let mut chunked = false;
         let mut expect_continue = false;
@@ -754,9 +895,13 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
                         return w.flush();
                     }
                     content_length = Some(parsed);
-                } else if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
                     chunked = true;
-                } else if k.eq_ignore_ascii_case("expect") && v.to_ascii_lowercase().contains("100-continue") {
+                } else if k.eq_ignore_ascii_case("expect")
+                    && v.to_ascii_lowercase().contains("100-continue")
+                {
                     expect_continue = true;
                 }
             }
@@ -778,8 +923,17 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
 
     // Registry v2 ping (`GET /v2/` / `HEAD /v2/`).
     if matches!(method.as_str(), "GET" | "HEAD") && (path == "/v2/" || path == "/v2") {
-        let body = if method == "GET" { b"{}".as_slice() } else { b"".as_slice() };
-        head(w, "200 OK", "Docker-Distribution-Api-Version: registry/2.0\r\nContent-Type: application/json\r\n", body.len() as u64)?;
+        let body = if method == "GET" {
+            b"{}".as_slice()
+        } else {
+            b"".as_slice()
+        };
+        head(
+            w,
+            "200 OK",
+            "Docker-Distribution-Api-Version: registry/2.0\r\nContent-Type: application/json\r\n",
+            body.len() as u64,
+        )?;
         w.write_all(body)?;
         return w.flush();
     }
@@ -787,7 +941,17 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
     // Ephemeral one-shot image upload for BuildKit's `docker` driver.
     if let Some(rest) = path.strip_prefix("/v2/load/") {
         if let Some((nonce, sub)) = rest.split_once("/image/") {
-            return handle_load(engine, nonce, sub, &method, query, framing, expect_continue, r, w);
+            return handle_load(
+                engine,
+                nonce,
+                sub,
+                &method,
+                query,
+                framing,
+                expect_continue,
+                r,
+                w,
+            );
         }
         head(w, "404 Not Found", "", 0)?;
         return w.flush();
@@ -799,7 +963,12 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
     }
     match lookup(&engine.store, path, &token()) {
         Some(Found::Manifest(bytes, media_type, digest)) => {
-            head(w, "200 OK", &format!("Content-Type: {media_type}\r\nDocker-Content-Digest: {digest}\r\n"), bytes.len() as u64)?;
+            head(
+                w,
+                "200 OK",
+                &format!("Content-Type: {media_type}\r\nDocker-Content-Digest: {digest}\r\n"),
+                bytes.len() as u64,
+            )?;
             if method == "GET" {
                 w.write_all(&bytes)?;
             }
@@ -807,7 +976,14 @@ fn answer_stream<R: BufRead, W: Write>(r: &mut R, w: &mut W, engine: &Engine) ->
         Some(Found::Blob(path, digest, _pin)) => {
             let mut f = std::fs::File::open(&path)?;
             let len = f.metadata()?.len();
-            head(w, "200 OK", &format!("Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"), len)?;
+            head(
+                w,
+                "200 OK",
+                &format!(
+                    "Content-Type: application/octet-stream\r\nDocker-Content-Digest: {digest}\r\n"
+                ),
+                len,
+            )?;
             if method == "GET" {
                 io::copy(&mut f, w)?;
             }
@@ -829,7 +1005,12 @@ fn handle_load<R: BufRead, W: Write>(
     r: &mut R,
     w: &mut W,
 ) -> io::Result<()> {
-    let head = |w: &mut W, status: &str, extra: &str, len: u64| write!(w, "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n");
+    let head = |w: &mut W, status: &str, extra: &str, len: u64| {
+        write!(
+            w,
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {len}\r\n{extra}\r\n"
+        )
+    };
     let Some(slot) = find_load_slot(nonce).filter(|s| !s.closed.load(Ordering::Acquire)) else {
         head(w, "404 Not Found", "", 0)?;
         return w.flush();
@@ -844,19 +1025,29 @@ fn handle_load<R: BufRead, W: Write>(
     let base = format!("/v2/load/{}/image", slot.nonce);
 
     // HEAD /blobs/<digest>: dedup check for blobs already in Kiri's store.
-    if method == "HEAD" && let Some(digest) = sub.strip_prefix("blobs/") {
+    if method == "HEAD"
+        && let Some(digest) = sub.strip_prefix("blobs/")
+    {
         let Ok(hex) = kiri_image::store::digest_hex(digest) else {
             head(w, "400 Bad Request", "", 0)?;
             return w.flush();
         };
         let valid_digest = format!("sha256:{}", hex.to_ascii_lowercase());
         let pin = engine.store.pin(&valid_digest);
-        if let Ok(path) = engine.store.blob_path(&valid_digest) && let Ok(meta) = std::fs::metadata(&path) && meta.is_file() {
+        if let Ok(path) = engine.store.blob_path(&valid_digest)
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
             if !slot.record_blob(pin, None) {
                 head(w, "404 Not Found", "", 0)?;
                 return w.flush();
             }
-            head(w, "200 OK", &format!("Docker-Content-Digest: {valid_digest}\r\n"), meta.len())?;
+            head(
+                w,
+                "200 OK",
+                &format!("Docker-Content-Digest: {valid_digest}\r\n"),
+                meta.len(),
+            )?;
             return w.flush();
         }
         head(w, "404 Not Found", "", 0)?;
@@ -886,10 +1077,19 @@ fn handle_load<R: BufRead, W: Write>(
                 head(w, "404 Not Found", "", 0)?;
                 return w.flush();
             }
-            head(w, "201 Created", &format!("Location: {base}/blobs/{expected}\r\nDocker-Content-Digest: {expected}\r\n"), 0)?;
+            head(
+                w,
+                "201 Created",
+                &format!(
+                    "Location: {base}/blobs/{expected}\r\nDocker-Content-Digest: {expected}\r\n"
+                ),
+                0,
+            )?;
             return w.flush();
         }
-        if let Some(mount) = query_param(query, "mount") && let Ok(hex) = kiri_image::store::digest_hex(&mount) {
+        if let Some(mount) = query_param(query, "mount")
+            && let Ok(hex) = kiri_image::store::digest_hex(&mount)
+        {
             let mount = format!("sha256:{}", hex.to_ascii_lowercase());
             let pin = engine.store.pin(&mount);
             if engine.store.blob_path(&mount).is_ok_and(|p| p.is_file()) {
@@ -897,7 +1097,14 @@ fn handle_load<R: BufRead, W: Write>(
                     head(w, "404 Not Found", "", 0)?;
                     return w.flush();
                 }
-                head(w, "201 Created", &format!("Location: {base}/blobs/{mount}\r\nDocker-Content-Digest: {mount}\r\n"), 0)?;
+                head(
+                    w,
+                    "201 Created",
+                    &format!(
+                        "Location: {base}/blobs/{mount}\r\nDocker-Content-Digest: {mount}\r\n"
+                    ),
+                    0,
+                )?;
                 return w.flush();
             }
         }
@@ -913,16 +1120,35 @@ fn handle_load<R: BufRead, W: Write>(
             return w.flush();
         }
         let uuid = super::engine::random_hex(16);
-        let entry = UploadEntry { ingest: engine.store.ingest()?, written: 0 };
+        let entry = UploadEntry {
+            ingest: engine.store.ingest()?,
+            written: 0,
+        };
         uploads.insert(uuid.clone(), Arc::new(Mutex::new(Some(entry))));
         drop(uploads);
-        head(w, "202 Accepted", &format!("Location: {base}/blobs/uploads/{uuid}\r\nDocker-Upload-UUID: {uuid}\r\nRange: 0-0\r\n"), 0)?;
+        head(
+            w,
+            "202 Accepted",
+            &format!(
+                "Location: {base}/blobs/uploads/{uuid}\r\nDocker-Upload-UUID: {uuid}\r\nRange: 0-0\r\n"
+            ),
+            0,
+        )?;
         return w.flush();
     }
 
     // DELETE /blobs/uploads/<uuid>: cancel an in-progress upload.
-    if method == "DELETE" && let Some(uuid) = sub.strip_prefix("blobs/uploads/") && is_hex_id(uuid) {
-        if slot.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(uuid).is_some() {
+    if method == "DELETE"
+        && let Some(uuid) = sub.strip_prefix("blobs/uploads/")
+        && is_hex_id(uuid)
+    {
+        if slot
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid)
+            .is_some()
+        {
             head(w, "204 No Content", "", 0)?;
         } else {
             head(w, "404 Not Found", "", 0)?;
@@ -931,7 +1157,10 @@ fn handle_load<R: BufRead, W: Write>(
     }
 
     // PATCH /blobs/uploads/<uuid>: stream chunk into an active upload.
-    if method == "PATCH" && let Some(uuid) = sub.strip_prefix("blobs/uploads/") && is_hex_id(uuid) {
+    if method == "PATCH"
+        && let Some(uuid) = sub.strip_prefix("blobs/uploads/")
+        && is_hex_id(uuid)
+    {
         let Some((id, handle)) = slot
             .uploads
             .lock()
@@ -956,19 +1185,36 @@ fn handle_load<R: BufRead, W: Write>(
         let n = read_http_body(r, framing, &mut entry.ingest, None)?;
         entry.written += n;
         let end = entry.written.saturating_sub(1);
-        head(w, "202 Accepted", &format!("Location: {base}/blobs/uploads/{id}\r\nDocker-Upload-UUID: {id}\r\nRange: 0-{end}\r\n"), 0)?;
+        head(
+            w,
+            "202 Accepted",
+            &format!(
+                "Location: {base}/blobs/uploads/{id}\r\nDocker-Upload-UUID: {id}\r\nRange: 0-{end}\r\n"
+            ),
+            0,
+        )?;
         return w.flush();
     }
 
     // PUT /blobs/uploads/<uuid>?digest=sha256:... : finalize upload into blob store.
-    if method == "PUT" && let Some(uuid) = sub.strip_prefix("blobs/uploads/") && is_hex_id(uuid) {
+    if method == "PUT"
+        && let Some(uuid) = sub.strip_prefix("blobs/uploads/")
+        && is_hex_id(uuid)
+    {
         let Some(expected) = query_param(query, "digest").and_then(|d| {
-            kiri_image::store::digest_hex(&d).ok().map(|h| format!("sha256:{}", h.to_ascii_lowercase()))
+            kiri_image::store::digest_hex(&d)
+                .ok()
+                .map(|h| format!("sha256:{}", h.to_ascii_lowercase()))
         }) else {
             head(w, "400 Bad Request", "", 0)?;
             return w.flush();
         };
-        let Some(handle) = slot.uploads.lock().unwrap_or_else(|e| e.into_inner()).remove(uuid) else {
+        let Some(handle) = slot
+            .uploads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(uuid)
+        else {
             head(w, "404 Not Found", "", 0)?;
             return w.flush();
         };
@@ -996,23 +1242,38 @@ fn handle_load<R: BufRead, W: Write>(
             head(w, "404 Not Found", "", 0)?;
             return w.flush();
         }
-        head(w, "201 Created", &format!("Location: {base}/blobs/{expected}\r\nDocker-Content-Digest: {expected}\r\n"), 0)?;
+        head(
+            w,
+            "201 Created",
+            &format!("Location: {base}/blobs/{expected}\r\nDocker-Content-Digest: {expected}\r\n"),
+            0,
+        )?;
         return w.flush();
     }
 
     // HEAD /manifests/<ref>: always 404 so BuildKit pushes the final manifest.
-    if method == "HEAD" && let Some(reference) = sub.strip_prefix("manifests/") && !reference.contains('/') {
+    if method == "HEAD"
+        && let Some(reference) = sub.strip_prefix("manifests/")
+        && !reference.contains('/')
+    {
         let _ = reference;
         head(w, "404 Not Found", "", 0)?;
         return w.flush();
     }
 
     // PUT /manifests/<ref>: commit image(s) into Kiri's store.
-    if method == "PUT" && let Some(reference) = sub.strip_prefix("manifests/") && !reference.contains('/') {
+    if method == "PUT"
+        && let Some(reference) = sub.strip_prefix("manifests/")
+        && !reference.contains('/')
+    {
         send_continue(w)?;
         let mut body = Vec::new();
         if let Err(e) = read_http_body(r, framing, &mut body, Some(MAX_MANIFEST)) {
-            let status = if e.kind() == io::ErrorKind::FileTooLarge { "413 Payload Too Large" } else { "400 Bad Request" };
+            let status = if e.kind() == io::ErrorKind::FileTooLarge {
+                "413 Payload Too Large"
+            } else {
+                "400 Bad Request"
+            };
             head(w, status, "", 0)?;
             return w.flush();
         }
@@ -1022,20 +1283,35 @@ fn handle_load<R: BufRead, W: Write>(
                 head(w, "400 Bad Request", "", 0)?;
                 return w.flush();
             }
-            let mut children = slot.child_manifests.lock().unwrap_or_else(|e| e.into_inner());
-            if children.len() >= MAX_LOAD_CHILD_MANIFESTS && !children.contains_key(&manifest_digest) {
+            let mut children = slot
+                .child_manifests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if children.len() >= MAX_LOAD_CHILD_MANIFESTS
+                && !children.contains_key(&manifest_digest)
+            {
                 drop(children);
                 head(w, "429 Too Many Requests", "", 0)?;
                 return w.flush();
             }
             children.insert(manifest_digest.clone(), body);
             drop(children);
-            head(w, "201 Created", &format!("Docker-Content-Digest: {manifest_digest}\r\n"), 0)?;
+            head(
+                w,
+                "201 Created",
+                &format!("Docker-Content-Digest: {manifest_digest}\r\n"),
+                0,
+            )?;
             return w.flush();
         }
         match commit_load_manifest(engine, &slot, &body) {
             Ok(()) => {
-                head(w, "201 Created", &format!("Docker-Content-Digest: {manifest_digest}\r\n"), 0)?;
+                head(
+                    w,
+                    "201 Created",
+                    &format!("Docker-Content-Digest: {manifest_digest}\r\n"),
+                    0,
+                )?;
                 return w.flush();
             }
             Err(e) => {
@@ -1052,7 +1328,9 @@ fn handle_load<R: BufRead, W: Write>(
 
 fn layer_media_type(path: &std::path::Path) -> &'static str {
     let mut magic = [0u8; 4];
-    let n = std::fs::File::open(path).and_then(|mut f| f.read(&mut magic)).unwrap_or(0);
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut magic))
+        .unwrap_or(0);
     match &magic[..n] {
         [0x1f, 0x8b, ..] => "application/vnd.oci.image.layer.v1.tar+gzip",
         [0x28, 0xb5, 0x2f, 0xfd] => "application/vnd.oci.image.layer.v1.tar+zstd",
@@ -1062,9 +1340,13 @@ fn layer_media_type(path: &std::path::Path) -> &'static str {
 
 fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Result<()> {
     if slot.closed.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "load session closed"));
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "load session closed",
+        ));
     }
-    let parsed: Value = serde_json::from_slice(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest JSON: {e}")))?;
+    let parsed: Value = serde_json::from_slice(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("manifest JSON: {e}")))?;
     // If BuildKit pushed an OCI image index (e.g. with attestations), resolve
     // the matching platform image manifest from the previously pushed children.
     let manifest: Value = if let Some(list) = parsed["manifests"].as_array() {
@@ -1083,11 +1365,31 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
                     && m["platform"]["architecture"].as_str() == Some(host.architecture.as_str())
             })
             .or_else(|| list.iter().find(is_image))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "image index contains no runnable manifest"))?;
-        let digest = chosen["digest"].as_str().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "index entry missing digest"))?;
-        let children = slot.child_manifests.lock().unwrap_or_else(|e| e.into_inner());
-        let child_bytes = children.get(digest).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("missing child manifest {digest}")))?;
-        serde_json::from_slice(child_bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("child manifest JSON: {e}")))?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "image index contains no runnable manifest",
+                )
+            })?;
+        let digest = chosen["digest"].as_str().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "index entry missing digest")
+        })?;
+        let children = slot
+            .child_manifests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let child_bytes = children.get(digest).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("missing child manifest {digest}"),
+            )
+        })?;
+        serde_json::from_slice(child_bytes).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("child manifest JSON: {e}"),
+            )
+        })?
     } else {
         parsed
     };
@@ -1095,11 +1397,14 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
     let config_digest = manifest["config"]["digest"]
         .as_str()
         .filter(|d| kiri_image::store::digest_hex(d).is_ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "manifest missing config digest"))?
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "manifest missing config digest")
+        })?
         .to_owned();
     let mut extra_pins = vec![engine.store.pin(&config_digest)];
     let config_bytes = engine.store.read_config(&config_digest)?;
-    let config_json: Value = serde_json::from_slice(&config_bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
+    let config_json: Value = serde_json::from_slice(&config_bytes)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("image config: {e}")))?;
 
     let mut layers = Vec::new();
     let mut used = vec![config_digest.clone()];
@@ -1118,17 +1423,37 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
             .map(str::to_owned)
             .unwrap_or_else(|| layer_media_type(&path).to_owned());
         used.push(digest.clone());
-        layers.push(Layer { digest, size, media_type });
+        layers.push(Layer {
+            digest,
+            size,
+            media_type,
+        });
     }
 
     let mut pins = slot.pins.lock().unwrap_or_else(|e| e.into_inner());
     if slot.closed.load(Ordering::Acquire) {
-        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "load session closed"));
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "load session closed",
+        ));
     }
-    let target_tags = slot.target_tags.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let names = if target_tags.is_empty() { vec![config_digest.clone()] } else { target_tags };
+    let target_tags = slot
+        .target_tags
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let names = if target_tags.is_empty() {
+        vec![config_digest.clone()]
+    } else {
+        target_tags
+    };
     for name in &names {
-        let img = kiri_image::archive::from_config(name.clone(), &config_digest, &config_json, layers.clone());
+        let img = kiri_image::archive::from_config(
+            name.clone(),
+            &config_digest,
+            &config_json,
+            layers.clone(),
+        );
         engine.store.put_image(img)?;
         if !name.starts_with("sha256:") {
             engine.emit_image("tag", &config_digest, name);
@@ -1136,8 +1461,14 @@ fn commit_load_manifest(engine: &Engine, slot: &LoadSlot, raw: &[u8]) -> io::Res
     }
     engine.prune_layers();
     pins.extend(extra_pins);
-    slot.used_digests.lock().unwrap_or_else(|e| e.into_inner()).extend(used);
-    *slot.committed_digest.lock().unwrap_or_else(|e| e.into_inner()) = Some(config_digest);
+    slot.used_digests
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(used);
+    *slot
+        .committed_digest
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(config_digest);
     Ok(())
 }
 
@@ -1154,7 +1485,11 @@ enum Found {
 /// Content-Type for raw manifest or index JSON `bytes`.
 fn manifest_media_type(bytes: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
-        if let Some(mt) = v["mediaType"].as_str().map(str::trim).filter(|m| !m.is_empty() && !m.contains(['\r', '\n'])) {
+        if let Some(mt) = v["mediaType"]
+            .as_str()
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.contains(['\r', '\n']))
+        {
             return mt.to_owned();
         }
         if v.get("manifests").is_some() {
@@ -1181,7 +1516,9 @@ fn stored_manifest(store: &kiri_image::Store, digest: &str) -> Option<(Vec<u8>, 
 
 /// An image's manifest as Kiri serves it, and its digest.
 fn manifest(store: &kiri_image::Store, i: &Image) -> Option<(Vec<u8>, String)> {
-    let config_size = std::fs::metadata(store.blob_path(&i.config_digest).ok()?).ok()?.len();
+    let config_size = std::fs::metadata(store.blob_path(&i.config_digest).ok()?)
+        .ok()?
+        .len();
     let m = json!({
         "schemaVersion": 2,
         "mediaType": OCI_MANIFEST,
@@ -1195,7 +1532,10 @@ fn manifest(store: &kiri_image::Store, i: &Image) -> Option<(Vec<u8>, String)> {
 
 /// `/v2/<token>/<registry>/<repo…>/manifests/<tag|digest>` or `…/blobs/<digest>`.
 fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
-    let rest = path.strip_prefix("/v2/")?.strip_prefix(token)?.strip_prefix('/')?;
+    let rest = path
+        .strip_prefix("/v2/")?
+        .strip_prefix(token)?
+        .strip_prefix('/')?;
     let (registry, rest) = rest.split_once('/')?;
     let (repo, kind, reference) = if let Some((repo, r)) = rest.rsplit_once("/manifests/") {
         (repo, true, r)
@@ -1203,7 +1543,14 @@ fn parse(path: &str, token: &str) -> Option<(String, String, bool, String)> {
         let (repo, r) = rest.rsplit_once("/blobs/")?;
         (repo, false, r)
     };
-    (!repo.is_empty() && !reference.is_empty() && !reference.contains('/')).then(|| (registry.to_owned(), repo.to_owned(), kind, reference.to_owned()))
+    (!repo.is_empty() && !reference.is_empty() && !reference.contains('/')).then(|| {
+        (
+            registry.to_owned(),
+            repo.to_owned(),
+            kind,
+            reference.to_owned(),
+        )
+    })
 }
 
 /// Whether the mirror answers for `i` under its tag. It does for an image no
@@ -1217,7 +1564,9 @@ fn serve_tag(i: &Image) -> bool {
 
 fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
     let (registry, repo, is_manifest, reference) = parse(path, token)?;
-    let in_repo = |i: &&Image| Reference::parse(&i.name).is_ok_and(|n| n.registry == registry && n.repository == repo);
+    let in_repo = |i: &&Image| {
+        Reference::parse(&i.name).is_ok_and(|n| n.registry == registry && n.repository == repo)
+    };
     if is_manifest {
         if reference.starts_with("sha256:") {
             // Pin owned raw manifest/index and repo config blobs under the
@@ -1228,10 +1577,16 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
                     let raw_pin = images
                         .iter()
                         .filter(in_repo)
-                        .any(|i| i.digest == reference || i.index_digest.as_deref() == Some(reference.as_str()))
+                        .any(|i| {
+                            i.digest == reference
+                                || i.index_digest.as_deref() == Some(reference.as_str())
+                        })
                         .then(|| store.pin(&reference));
-                    let repo_images: Vec<(Image, kiri_image::store::Pin)> =
-                        images.iter().filter(in_repo).map(|i| (i.clone(), store.pin(&i.config_digest))).collect();
+                    let repo_images: Vec<(Image, kiri_image::store::Pin)> = images
+                        .iter()
+                        .filter(in_repo)
+                        .map(|i| (i.clone(), store.pin(&i.config_digest)))
+                        .collect();
                     (raw_pin, repo_images)
                 })
                 .ok()?;
@@ -1249,7 +1604,9 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
                 .find_map(|(i, _)| manifest(store, i).filter(|(_, d)| *d == reference))
                 .map(|(b, d)| Found::Manifest(b, OCI_MANIFEST.to_owned(), d));
         }
-        let wanted = Reference::parse(&format!("{registry}/{repo}:{reference}")).ok()?.short();
+        let wanted = Reference::parse(&format!("{registry}/{repo}:{reference}"))
+            .ok()?
+            .short();
         // A tag a registry published is the registry's to answer: Kiri holds
         // the one platform it pulled, and serving that says the tag has no
         // other, so a build for another platform takes these binaries and
@@ -1257,7 +1614,10 @@ fn lookup(store: &kiri_image::Store, path: &str, token: &str) -> Option<Found> {
         // mirror and pull the platform it asked for.
         let (i, _pin) = store
             .with_images(|images| {
-                let i = images.iter().find(|i| i.name == wanted && serve_tag(i))?.clone();
+                let i = images
+                    .iter()
+                    .find(|i| i.name == wanted && serve_tag(i))?
+                    .clone();
                 let pin = store.pin(&i.config_digest);
                 Some((i, pin))
             })
@@ -1293,8 +1653,14 @@ mod tests {
         assert_eq!(first.iter().filter(|r| *r == "docker.io").count(), 1);
         let later = remembered(Vec::new());
         assert!(later.contains(&"10.77.0.9:5000".to_owned()), "{later:?}");
-        let c = kiri_image::RegistryConfig { insecure: vec![kiri_image::Insecure::parse("10.0.0.0/8").unwrap()], ..Default::default() };
-        assert_eq!(unverified(&c, &["10.77.0.9:5000".into(), "10.77.0.9:5000".into()]), ["10.77.0.9:5000"]);
+        let c = kiri_image::RegistryConfig {
+            insecure: vec![kiri_image::Insecure::parse("10.0.0.0/8").unwrap()],
+            ..Default::default()
+        };
+        assert_eq!(
+            unverified(&c, &["10.77.0.9:5000".into(), "10.77.0.9:5000".into()]),
+            ["10.77.0.9:5000"]
+        );
     }
 
     /// daemon.json's hosts merge into one table each, as BuildKit wants:
@@ -1312,31 +1678,85 @@ mod tests {
         }
         assert_eq!(seen.len(), MAX_SEEN);
         let names = remembered_in(&mut seen, vec!["docker.io".into(), "new.lan:5000".into()]);
-        assert!(names.contains(&"new.lan:5000".to_owned()), "the new registry has its table");
+        assert!(
+            names.contains(&"new.lan:5000".to_owned()),
+            "the new registry has its table"
+        );
         assert_eq!(names.iter().filter(|n| *n == "docker.io").count(), 1);
         assert!(seen.len() <= MAX_SEEN && !seen.contains(&"docker.io".to_owned()));
-        assert!(!seen.contains(&"old-40.lan:5000".to_owned()) && seen.contains(&format!("old-{}.lan:5000", MAX_SEEN + 39)), "the oldest went");
+        assert!(
+            !seen.contains(&"old-40.lan:5000".to_owned())
+                && seen.contains(&format!("old-{}.lan:5000", MAX_SEEN + 39)),
+            "the oldest went"
+        );
     }
 
     #[test]
     fn daemon_json_registries_share_one_table_each() {
         let c = kiri_image::RegistryConfig {
-            insecure: ["registry.lan:5000", "mirror.lan:5000", "10.0.0.0/8"].iter().map(|e| kiri_image::Insecure::parse(e).unwrap()).collect(),
-            mirrors: vec![kiri_image::Mirror::parse("http://mirror.lan:5000").unwrap(), kiri_image::Mirror::parse("https://m.example.com/docker.io").unwrap()],
+            insecure: ["registry.lan:5000", "mirror.lan:5000", "10.0.0.0/8"]
+                .iter()
+                .map(|e| kiri_image::Insecure::parse(e).unwrap())
+                .collect(),
+            mirrors: vec![
+                kiri_image::Mirror::parse("http://mirror.lan:5000").unwrap(),
+                kiri_image::Mirror::parse("https://m.example.com/docker.io").unwrap(),
+            ],
         };
         let mut tables = Vec::new();
-        add_mirror(&mut tables, "docker.io", "198.19.248.254:1234/t/docker.io".into());
-        registries(&mut tables, &c, &["docker.io".into(), "10.1.2.3:5000".into(), "ghcr.io".into()]);
+        add_mirror(
+            &mut tables,
+            "docker.io",
+            "198.19.248.254:1234/t/docker.io".into(),
+        );
+        registries(
+            &mut tables,
+            &c,
+            &["docker.io".into(), "10.1.2.3:5000".into(), "ghcr.io".into()],
+        );
         let names: Vec<&str> = tables.iter().map(|(r, _)| r.as_str()).collect();
-        assert_eq!(names, ["docker.io", "mirror.lan:5000", "registry.lan:5000", "10.1.2.3:5000"]);
-        assert_eq!(tables[0].1.mirrors, ["198.19.248.254:1234/t/docker.io", "mirror.lan:5000", "m.example.com/docker.io"]);
+        assert_eq!(
+            names,
+            [
+                "docker.io",
+                "mirror.lan:5000",
+                "registry.lan:5000",
+                "10.1.2.3:5000"
+            ]
+        );
+        assert_eq!(
+            tables[0].1.mirrors,
+            [
+                "198.19.248.254:1234/t/docker.io",
+                "mirror.lan:5000",
+                "m.example.com/docker.io"
+            ]
+        );
         // The http:// mirror straight over plain HTTP, as a pull asks it.
-        assert_eq!(tables[1].1, Table { mirrors: vec![], http: Some(true), insecure: false });
+        assert_eq!(
+            tables[1].1,
+            Table {
+                mirrors: vec![],
+                http: Some(true),
+                insecure: false
+            }
+        );
         for t in &tables[2..] {
-            assert_eq!(t.1, Table { mirrors: vec![], http: Some(true), insecure: true });
+            assert_eq!(
+                t.1,
+                Table {
+                    mirrors: vec![],
+                    http: Some(true),
+                    insecure: true
+                }
+            );
         }
         let mut none = Vec::new();
-        registries(&mut none, &kiri_image::RegistryConfig::default(), &["ghcr.io".into()]);
+        registries(
+            &mut none,
+            &kiri_image::RegistryConfig::default(),
+            &["ghcr.io".into()],
+        );
         assert!(none.is_empty());
     }
 
@@ -1348,12 +1768,35 @@ mod tests {
     #[test]
     fn a_build_reaches_a_mirror_over_its_written_scheme() {
         let c = kiri_image::RegistryConfig {
-            insecure: ["tls.lan:5000", "plain.lan:5000", "both.lan:5000", "reg.lan:5000"].iter().map(|e| kiri_image::Insecure::parse(e).unwrap()).collect(),
-            mirrors: ["https://tls.lan:5000", "http://plain.lan:5000", "https://127.0.0.1:5000", "https://m.example.com", "https://both.lan:5000/a", "http://both.lan:5000/b"].iter().map(|m| kiri_image::Mirror::parse(m).unwrap()).collect(),
+            insecure: [
+                "tls.lan:5000",
+                "plain.lan:5000",
+                "both.lan:5000",
+                "reg.lan:5000",
+            ]
+            .iter()
+            .map(|e| kiri_image::Insecure::parse(e).unwrap())
+            .collect(),
+            mirrors: [
+                "https://tls.lan:5000",
+                "http://plain.lan:5000",
+                "https://127.0.0.1:5000",
+                "https://m.example.com",
+                "https://both.lan:5000/a",
+                "http://both.lan:5000/b",
+            ]
+            .iter()
+            .map(|m| kiri_image::Mirror::parse(m).unwrap())
+            .collect(),
         };
         let mut tables = Vec::new();
         registries(&mut tables, &c, &[]);
-        let get = |h: &str| tables.iter().find(|(r, _)| r == h).map(|(_, t)| (t.http, t.insecure));
+        let get = |h: &str| {
+            tables
+                .iter()
+                .find(|(r, _)| r == h)
+                .map(|(_, t)| (t.http, t.insecure))
+        };
         assert_eq!(get("tls.lan:5000"), Some((Some(false), true)));
         assert_eq!(get("127.0.0.1:5000"), Some((Some(false), true)));
         assert_eq!(get("plain.lan:5000"), Some((Some(true), false)));
@@ -1367,7 +1810,10 @@ mod tests {
     /// everything else (`FROM mirror.lan:5000/x`, a push).
     #[test]
     fn a_build_and_a_pull_agree_on_a_plain_http_mirror() {
-        let c = kiri_image::RegistryConfig { mirrors: vec![kiri_image::Mirror::parse("http://mirror.lan:5000").unwrap()], ..Default::default() };
+        let c = kiri_image::RegistryConfig {
+            mirrors: vec![kiri_image::Mirror::parse("http://mirror.lan:5000").unwrap()],
+            ..Default::default()
+        };
         let mut tables = Vec::new();
         registries(&mut tables, &c, &[]);
         assert!(tables.is_empty(), "{tables:?}");
@@ -1376,9 +1822,23 @@ mod tests {
 
     #[test]
     fn parses_mirror_paths() {
-        assert_eq!(parse("/v2/tok/docker.io/library/myapp/manifests/dev", "tok"), Some(("docker.io".into(), "library/myapp".into(), true, "dev".into())));
-        assert_eq!(parse("/v2/tok/ghcr.io/o/r/blobs/sha256:ab", "tok"), Some(("ghcr.io".into(), "o/r".into(), false, "sha256:ab".into())));
-        assert_eq!(parse("/v2/wrong/docker.io/library/a/manifests/x", "tok"), None);
+        assert_eq!(
+            parse("/v2/tok/docker.io/library/myapp/manifests/dev", "tok"),
+            Some((
+                "docker.io".into(),
+                "library/myapp".into(),
+                true,
+                "dev".into()
+            ))
+        );
+        assert_eq!(
+            parse("/v2/tok/ghcr.io/o/r/blobs/sha256:ab", "tok"),
+            Some(("ghcr.io".into(), "o/r".into(), false, "sha256:ab".into()))
+        );
+        assert_eq!(
+            parse("/v2/wrong/docker.io/library/a/manifests/x", "tok"),
+            None
+        );
         assert_eq!(parse("/v2/tok/docker.io/manifests/x", "tok"), None);
         assert_eq!(parse("/v2/", "tok"), None);
     }
@@ -1388,7 +1848,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kiri-mirror-host-{}", std::process::id()));
         let networks = super::super::network::Networks::load(&dir).unwrap();
         #[cfg(target_os = "linux")]
-        assert_eq!(mirror_host(&networks), super::super::network::ip_str(networks.find("bridge").unwrap().gateway));
+        assert_eq!(
+            mirror_host(&networks),
+            super::super::network::ip_str(networks.find("bridge").unwrap().gateway)
+        );
         #[cfg(not(target_os = "linux"))]
         assert_eq!(mirror_host(&networks), super::super::ports::HOST_ADDR);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1397,10 +1860,18 @@ mod tests {
     #[test]
     fn a_tag_a_registry_published_is_left_to_it() {
         // Pulled: its digest is its manifest's, so a registry has it.
-        let pulled = Image { name: "alpine:3.20".into(), digest: "sha256:manifest".into(), ..made_here() };
+        let pulled = Image {
+            name: "alpine:3.20".into(),
+            digest: "sha256:manifest".into(),
+            ..made_here()
+        };
         assert!(!serve_tag(&pulled));
         // Pulled through a configured Docker Hub mirror (#119) or from a multi-arch index.
-        let mirrored = Image { mirror: Some("mirror.lan:5000".into()), index_digest: Some("sha256:index".into()), ..pulled.clone() };
+        let mirrored = Image {
+            mirror: Some("mirror.lan:5000".into()),
+            index_digest: Some("sha256:index".into()),
+            ..pulled.clone()
+        };
         assert!(!serve_tag(&mirrored));
         // Another tag in the same repository still carries that repository's digest.
         assert!(!serve_tag(&pulled.tagged("alpine:latest".into())));
@@ -1424,7 +1895,11 @@ mod tests {
         let cfg = json!({"architecture": "amd64", "os": "linux", "config": {}});
         let (cfg_digest, _) = write_blob(&serde_json::to_vec(&cfg).unwrap());
         let (layer_digest, layer_size) = write_blob(b"layer-bytes");
-        let layers = vec![kiri_image::Layer { digest: layer_digest.clone(), size: layer_size, media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into() }];
+        let layers = vec![kiri_image::Layer {
+            digest: layer_digest.clone(),
+            size: layer_size,
+            media_type: "application/vnd.oci.image.layer.v1.tar+gzip".into(),
+        }];
 
         // 1. Registry-pulled image (also when pulled via a #119 mirror): tag
         // lookup returns None (404) so BuildKit falls through to the configured
@@ -1435,12 +1910,24 @@ mod tests {
             digest: format!("sha256:{}", "a".repeat(64)),
             index_digest: Some(format!("sha256:{}", "b".repeat(64))),
             mirror: Some("mirror.lan:5000".into()),
-            ..kiri_image::archive::from_config("alpine:3.20".into(), &cfg_digest, &cfg, layers.clone())
+            ..kiri_image::archive::from_config(
+                "alpine:3.20".into(),
+                &cfg_digest,
+                &cfg,
+                layers.clone(),
+            )
         };
         let (_, pulled_manifest_digest) = manifest(&store, &pulled).unwrap();
         store.put_image(pulled.clone()).unwrap();
 
-        assert!(lookup(&store, "/v2/tok/docker.io/library/alpine/manifests/3.20", "tok").is_none());
+        assert!(
+            lookup(
+                &store,
+                "/v2/tok/docker.io/library/alpine/manifests/3.20",
+                "tok"
+            )
+            .is_none()
+        );
         assert!(matches!(
             lookup(&store, &format!("/v2/tok/docker.io/library/alpine/manifests/{pulled_manifest_digest}"), "tok"),
             Some(Found::Manifest(_, _, d)) if d == pulled_manifest_digest
@@ -1454,7 +1941,14 @@ mod tests {
             Some(Found::Blob(_, d, _)) if d == cfg_digest
         ));
         // Another repository cannot read alpine's blobs.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/library/other/blobs/{layer_digest}"), "tok").is_none());
+        assert!(
+            lookup(
+                &store,
+                &format!("/v2/tok/docker.io/library/other/blobs/{layer_digest}"),
+                "tok"
+            )
+            .is_none()
+        );
 
         // 2. Retagged into a local repository (`docker tag alpine:3.20 mybase:dev`):
         // served by tag and by blob under the new repository.
@@ -1469,10 +1963,24 @@ mod tests {
         ));
 
         // 3. Built, loaded or committed here: served by tag until pushed to a registry.
-        let local = kiri_image::archive::from_config("localhost:5000/myapp:dev".into(), &cfg_digest, &cfg, layers.clone());
+        let local = kiri_image::archive::from_config(
+            "localhost:5000/myapp:dev".into(),
+            &cfg_digest,
+            &cfg,
+            layers.clone(),
+        );
         store.put_image(local).unwrap();
-        assert!(matches!(lookup(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok"), Some(Found::Manifest(..))));
-        store.set_pushed("localhost:5000/myapp:dev", &cfg_digest, &format!("sha256:{}", "c".repeat(64))).unwrap();
+        assert!(matches!(
+            lookup(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok"),
+            Some(Found::Manifest(..))
+        ));
+        store
+            .set_pushed(
+                "localhost:5000/myapp:dev",
+                &cfg_digest,
+                &format!("sha256:{}", "c".repeat(64)),
+            )
+            .unwrap();
         assert!(lookup(&store, "/v2/tok/localhost:5000/myapp/manifests/dev", "tok").is_none());
 
         // 4. Digest-pinned multi-arch pull (`docker pull oven/bun:1-alpine@sha256:<index>`):
@@ -1492,10 +2000,19 @@ mod tests {
             name: format!("oven/bun@{raw_idx_digest}"),
             digest: raw_man_digest.clone(),
             index_digest: Some(raw_idx_digest.clone()),
-            ..kiri_image::archive::from_config(format!("oven/bun@{raw_idx_digest}"), &cfg_digest, &cfg, layers)
+            ..kiri_image::archive::from_config(
+                format!("oven/bun@{raw_idx_digest}"),
+                &cfg_digest,
+                &cfg,
+                layers,
+            )
         };
         store.put_image(pinned).unwrap();
-        match lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_idx_digest}"), "tok") {
+        match lookup(
+            &store,
+            &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_idx_digest}"),
+            "tok",
+        ) {
             Some(Found::Manifest(b, mt, d)) => {
                 assert_eq!(b, raw_index.as_bytes(), "exact upstream index bytes");
                 assert_eq!(kiri_image::store::sha256_digest(&b), raw_idx_digest);
@@ -1504,9 +2021,17 @@ mod tests {
             }
             other => panic!("expected raw index manifest, got {other:?}"),
         }
-        match lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_man_digest}"), "tok") {
+        match lookup(
+            &store,
+            &format!("/v2/tok/docker.io/oven/bun/manifests/{raw_man_digest}"),
+            "tok",
+        ) {
             Some(Found::Manifest(b, mt, d)) => {
-                assert_eq!(b, raw_manifest.as_bytes(), "exact upstream platform manifest bytes");
+                assert_eq!(
+                    b,
+                    raw_manifest.as_bytes(),
+                    "exact upstream platform manifest bytes"
+                );
                 assert_eq!(kiri_image::store::sha256_digest(&b), raw_man_digest);
                 assert_eq!(mt, "application/vnd.docker.distribution.manifest.v2+json");
                 assert_eq!(d, raw_man_digest);
@@ -1514,9 +2039,26 @@ mod tests {
             other => panic!("expected raw platform manifest, got {other:?}"),
         }
         // Unpulled platform digest returns None (404) so BuildKit falls back to the registry.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/oven/bun/manifests/sha256:{}", "e".repeat(64)), "tok").is_none());
+        assert!(
+            lookup(
+                &store,
+                &format!(
+                    "/v2/tok/docker.io/oven/bun/manifests/sha256:{}",
+                    "e".repeat(64)
+                ),
+                "tok"
+            )
+            .is_none()
+        );
         // Cross-repo isolation holds for raw manifests too.
-        assert!(lookup(&store, &format!("/v2/tok/docker.io/library/other/manifests/{raw_idx_digest}"), "tok").is_none());
+        assert!(
+            lookup(
+                &store,
+                &format!("/v2/tok/docker.io/library/other/manifests/{raw_idx_digest}"),
+                "tok"
+            )
+            .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1547,8 +2089,14 @@ mod tests {
         std::fs::write(&p, "old").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         save_token(&p, "0123456789abcdef0123456789abcdef").unwrap();
-        assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
         let _ = std::fs::remove_file(&p);
     }
 
@@ -1564,14 +2112,24 @@ mod tests {
         assert_eq!(super::quoted("a\nb\rc\td"), "\"a\\nb\\rc\\td\"");
         assert_eq!(super::quoted("a\u{7}b\u{7f}c"), "\"a\\u0007b\\u007Fc\"");
         let mut tables = Vec::new();
-        add_mirror(&mut tables, "evil\"].com\n[worker.oci]", "127.0.0.1:47391/tok/evil\"].com\n[worker.oci]".into());
+        add_mirror(
+            &mut tables,
+            "evil\"].com\n[worker.oci]",
+            "127.0.0.1:47391/tok/evil\"].com\n[worker.oci]".into(),
+        );
         let toml = super::format_tables(&tables);
         assert_eq!(
             toml,
             "[registry.\"evil\\\"].com\\n[worker.oci]\"]\n  mirrors = [\"127.0.0.1:47391/tok/evil\\\"].com\\n[worker.oci]\"]\n"
         );
         // A name that could have carried one is not a reference any more.
-        for bad in ["evil\".com/x:1", "evil\\com/x:1", "host/x:ta\"g", "host/x?y:1", "h#x/y:1"] {
+        for bad in [
+            "evil\".com/x:1",
+            "evil\\com/x:1",
+            "host/x:ta\"g",
+            "host/x?y:1",
+            "h#x/y:1",
+        ] {
             assert!(kiri_image::Reference::parse(bad).is_err(), "{bad:?}");
         }
     }
@@ -1600,28 +2158,49 @@ mod tests {
         bw.write_all(b"base-layer").unwrap();
         let (base_digest, _) = bw.finish().unwrap();
 
-        let session = LoadSession::new(engine.clone(), vec!["probe-incontainer:latest".into(), "probe-alias:1".into()]);
+        let session = LoadSession::new(
+            engine.clone(),
+            vec!["probe-incontainer:latest".into(), "probe-alias:1".into()],
+        );
         let prefix = format!("/v2/load/{}/image", session.nonce);
 
         // HEAD for existing base blob -> 200; missing blob -> 404.
-        let head_ok = send(format!("HEAD {prefix}/blobs/{base_digest} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes());
+        let head_ok = send(
+            format!("HEAD {prefix}/blobs/{base_digest} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes(),
+        );
         assert!(head_ok.starts_with("HTTP/1.1 200 OK"), "{head_ok}");
         let missing = format!("sha256:{}", "0".repeat(64));
-        assert!(send(format!("HEAD {prefix}/blobs/{missing} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 404 "));
+        assert!(
+            send(format!("HEAD {prefix}/blobs/{missing} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+                .starts_with("HTTP/1.1 404 ")
+        );
 
         // Push a new layer via POST + PATCH (chunked) + PUT with percent-encoded digest.
         let new_layer = b"hello-new-layer";
         let new_digest = kiri_image::store::sha256_digest(new_layer);
-        let started = send(format!("POST {prefix}/blobs/uploads/ HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n").as_bytes());
+        let started = send(
+            format!(
+                "POST {prefix}/blobs/uploads/ HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        );
         assert!(started.starts_with("HTTP/1.1 202 Accepted"), "{started}");
-        let loc = started.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap().trim().to_owned();
+        let loc = started
+            .lines()
+            .find_map(|l| l.strip_prefix("Location: "))
+            .unwrap()
+            .trim()
+            .to_owned();
         let patch_req = format!(
             "PATCH {loc} HTTP/1.1\r\nHost: d\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nhello-\r\n0\r\n\r\n"
         );
         let patched = send(patch_req.as_bytes());
         assert!(patched.starts_with("HTTP/1.1 202 Accepted"), "{patched}");
         let enc_digest = new_digest.replace(':', "%3A");
-        let mut put_req = format!("PUT {loc}?digest={enc_digest} HTTP/1.1\r\nHost: d\r\nContent-Length: 9\r\n\r\n").into_bytes();
+        let mut put_req = format!(
+            "PUT {loc}?digest={enc_digest} HTTP/1.1\r\nHost: d\r\nContent-Length: 9\r\n\r\n"
+        )
+        .into_bytes();
         put_req.extend_from_slice(b"new-layer");
         let finished = send(&put_req);
         assert!(finished.starts_with("HTTP/1.1 201 Created"), "{finished}");
@@ -1670,20 +2249,43 @@ mod tests {
             ]
         }))
         .unwrap();
-        let mut idx_req = format!("PUT {prefix}/manifests/out HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n", index.len()).into_bytes();
+        let mut idx_req = format!(
+            "PUT {prefix}/manifests/out HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n",
+            index.len()
+        )
+        .into_bytes();
         idx_req.extend_from_slice(&index);
         assert!(send(&idx_req).starts_with("HTTP/1.1 201 Created"));
 
-        assert_eq!(session.committed_digest().as_deref(), Some(cfg_digest.as_str()));
-        let img1 = engine.store.find("probe-incontainer:latest").unwrap().expect("tagged image stored");
-        let img2 = engine.store.find("probe-alias:1").unwrap().expect("second tag stored");
+        assert_eq!(
+            session.committed_digest().as_deref(),
+            Some(cfg_digest.as_str())
+        );
+        let img1 = engine
+            .store
+            .find("probe-incontainer:latest")
+            .unwrap()
+            .expect("tagged image stored");
+        let img2 = engine
+            .store
+            .find("probe-alias:1")
+            .unwrap()
+            .expect("second tag stored");
         assert_eq!(img1.config_digest, cfg_digest);
         assert_eq!(img2.config_digest, cfg_digest);
-        assert!(serve_tag(&img1), "locally built image must be served by mirror for subsequent FROM");
+        assert!(
+            serve_tag(&img1),
+            "locally built image must be served by mirror for subsequent FROM"
+        );
         drop(session);
 
         // Nonce is invalid after drop.
-        assert!(send(format!("HEAD {prefix}/blobs/{base_digest} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 404 "));
+        assert!(
+            send(
+                format!("HEAD {prefix}/blobs/{base_digest} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()
+            )
+            .starts_with("HTTP/1.1 404 ")
+        );
 
         // Aborted session cleans up its uncommitted uploaded blob on drop.
         let aborted = LoadSession::new(engine.clone(), vec!["never-committed:1".into()]);
@@ -1700,31 +2302,69 @@ mod tests {
         assert!(send(&oreq).starts_with("HTTP/1.1 201 Created"));
         assert!(engine.store.blob_path(&orphan_digest).unwrap().is_file());
         drop(aborted);
-        assert!(!engine.store.blob_path(&orphan_digest).unwrap().exists(), "aborted session blob must be removed on drop");
+        assert!(
+            !engine.store.blob_path(&orphan_digest).unwrap().exists(),
+            "aborted session blob must be removed on drop"
+        );
 
         // Untagged LoadSession stores image under its config_digest, DELETE cancels upload,
         // and invalid digests / path-traversal / conflicting framing are rejected.
         let untagged = LoadSession::new(engine.clone(), Vec::new());
         let uprefix = format!("/v2/load/{}/image", untagged.nonce);
         // Invalid digests and path-traversal attempts on HEAD are rejected with 400 (never touch filesystem).
-        assert!(send(format!("HEAD {uprefix}/blobs/sha256:../../etc/passwd HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 400 "));
-        assert!(send(format!("HEAD {uprefix}/blobs/notadigest HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 400 "));
+        assert!(
+            send(
+                format!("HEAD {uprefix}/blobs/sha256:../../etc/passwd HTTP/1.1\r\nHost: d\r\n\r\n")
+                    .as_bytes()
+            )
+            .starts_with("HTTP/1.1 400 ")
+        );
+        assert!(
+            send(format!("HEAD {uprefix}/blobs/notadigest HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+                .starts_with("HTTP/1.1 400 ")
+        );
         // Conflicting Content-Length and Transfer-Encoding is rejected with 400.
         assert!(
             send(format!("POST {uprefix}/blobs/uploads/ HTTP/1.1\r\nHost: d\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes())
                 .starts_with("HTTP/1.1 400 ")
         );
         // DELETE cancels an active upload.
-        let started2 = send(format!("POST {uprefix}/blobs/uploads/ HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n").as_bytes());
-        let loc2 = started2.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap().trim().to_owned();
-        assert!(send(format!("DELETE {loc2} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 204 "));
-        assert!(send(format!("DELETE {loc2} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes()).starts_with("HTTP/1.1 404 "));
+        let started2 = send(
+            format!(
+                "POST {uprefix}/blobs/uploads/ HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let loc2 = started2
+            .lines()
+            .find_map(|l| l.strip_prefix("Location: "))
+            .unwrap()
+            .trim()
+            .to_owned();
+        assert!(
+            send(format!("DELETE {loc2} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+                .starts_with("HTTP/1.1 204 ")
+        );
+        assert!(
+            send(format!("DELETE {loc2} HTTP/1.1\r\nHost: d\r\n\r\n").as_bytes())
+                .starts_with("HTTP/1.1 404 ")
+        );
         // Commit single-platform manifest directly into untagged session.
-        let mut ureq = format!("PUT {uprefix}/manifests/out HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n", child.len()).into_bytes();
+        let mut ureq = format!(
+            "PUT {uprefix}/manifests/out HTTP/1.1\r\nHost: d\r\nContent-Length: {}\r\n\r\n",
+            child.len()
+        )
+        .into_bytes();
         ureq.extend_from_slice(&child);
         assert!(send(&ureq).starts_with("HTTP/1.1 201 Created"));
-        assert_eq!(untagged.committed_digest().as_deref(), Some(cfg_digest.as_str()));
-        assert!(engine.store.find(&cfg_digest).unwrap().is_some(), "untagged image stored under config digest");
+        assert_eq!(
+            untagged.committed_digest().as_deref(),
+            Some(cfg_digest.as_str())
+        );
+        assert!(
+            engine.store.find(&cfg_digest).unwrap().is_some(),
+            "untagged image stored under config digest"
+        );
         drop(untagged);
 
         drop(engine);
@@ -1737,7 +2377,8 @@ mod tests {
         assert_eq!(port(), Some(p));
 
         for step in 0..2 {
-            let dir = std::env::temp_dir().join(format!("kiri-mirror-rebind-{}-{step}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join(format!("kiri-mirror-rebind-{}-{step}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let store = kiri_image::Store::open(&dir).unwrap();
             let engine = Engine::boot(store).unwrap();
@@ -1745,7 +2386,8 @@ mod tests {
 
             let mut conn = TcpStream::connect(("127.0.0.1", p)).unwrap();
             conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-            conn.write_all(b"GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+            conn.write_all(b"GET /v2/ HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .unwrap();
             let mut resp = String::new();
             conn.read_to_string(&mut resp).unwrap();
             assert!(resp.starts_with("HTTP/1.1 200 OK"), "step {step}: {resp}");
@@ -1759,15 +2401,26 @@ mod tests {
 
             #[cfg(target_os = "linux")]
             {
-                let initial_gw = bridge_gateway(&engine.lock_net()).expect("initial bridge gateway");
+                let initial_gw =
+                    bridge_gateway(&engine.lock_net()).expect("initial bridge gateway");
                 let ep1 = upload_endpoint(&engine, false).expect("initial bridge endpoint");
-                assert_eq!(ep1, format!("{}:{p}", super::super::network::ip_str(initial_gw)));
-                let settled_gw = if initial_gw == [172, 29, 0, 1] { [172, 30, 0, 1] } else { [172, 29, 0, 1] };
+                assert_eq!(
+                    ep1,
+                    format!("{}:{p}", super::super::network::ip_str(initial_gw))
+                );
+                let settled_gw = if initial_gw == [172, 29, 0, 1] {
+                    [172, 30, 0, 1]
+                } else {
+                    [172, 29, 0, 1]
+                };
                 if let Some(net) = engine.lock_net().find_mut("bridge") {
                     net.gateway = settled_gw;
                 }
                 let ep2 = upload_endpoint(&engine, false).expect("settled bridge endpoint");
-                assert_eq!(ep2, format!("{}:{p}", super::super::network::ip_str(settled_gw)));
+                assert_eq!(
+                    ep2,
+                    format!("{}:{p}", super::super::network::ip_str(settled_gw))
+                );
             }
 
             drop(engine);

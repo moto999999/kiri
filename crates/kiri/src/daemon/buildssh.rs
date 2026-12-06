@@ -99,13 +99,20 @@ impl Listed {
         r.next += 1;
         let key = r.next;
         r.open.insert(key, fds);
-        Some(Listed { relays: Arc::clone(relays), key })
+        Some(Listed {
+            relays: Arc::clone(relays),
+            key,
+        })
     }
 }
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        self.relays.lock().unwrap_or_else(|e| e.into_inner()).open.remove(&self.key);
+        self.relays
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open
+            .remove(&self.key);
     }
 }
 
@@ -124,7 +131,9 @@ fn steps() -> &'static Mutex<HashMap<String, Step>> {
 fn token() -> io::Result<String> {
     use ring::rand::SecureRandom as _;
     let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new().fill(&mut b).map_err(|_| io::Error::other("no random bytes for an ssh session"))?;
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| io::Error::other("no random bytes for an ssh session"))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -136,9 +145,18 @@ fn valid_id(id: &str) -> bool {
 /// its token, then serves the client's agent connections to the builds that
 /// name it, until the client goes. The connection is the session's from
 /// then on.
-pub(super) fn open_session(req: &Request, w: &mut UnixStream, uid: Option<u32>) -> io::Result<Next> {
+pub(super) fn open_session(
+    req: &Request,
+    w: &mut UnixStream,
+    uid: Option<u32>,
+) -> io::Result<Next> {
     let v: Value = serde_json::from_slice(&req.body).unwrap_or_default();
-    let ids: Vec<String> = v["ids"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_owned)).collect();
+    let ids: Vec<String> = v["ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i.as_str().map(str::to_owned))
+        .collect();
     if ids.is_empty() || ids.len() > MAX_IDS || !ids.iter().all(|i| valid_id(i)) {
         http::error(w, 400, "bad ssh ids")?;
         return Ok(Next::Close);
@@ -151,15 +169,28 @@ pub(super) fn open_session(req: &Request, w: &mut UnixStream, uid: Option<u32>) 
         }
     };
     let (tx, rx) = mpsc::channel();
-    sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(t.clone(), Arc::new(Session { uid, ids, asks: Mutex::new(tx) }));
+    sessions().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        t.clone(),
+        Arc::new(Session {
+            uid,
+            ids,
+            asks: Mutex::new(tx),
+        }),
+    );
     let answered = http::json(w, 200, &json!({ "session": t }).to_string());
     if answered.is_ok() {
         serve_session(w, &rx);
     }
-    let gone = sessions().lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+    let gone = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&t);
     // Steps of builds still running that named it find it gone.
     if let Some(gone) = gone {
-        steps().lock().unwrap_or_else(|e| e.into_inner()).retain(|_, s| !Arc::ptr_eq(&s.session, &gone));
+        steps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, s| !Arc::ptr_eq(&s.session, &gone));
     }
     answered.map(|()| Next::Close)
 }
@@ -194,7 +225,11 @@ fn serve_session(w: &mut UnixStream, asks: &mpsc::Receiver<Ask>) {
 
 /// The client sends nothing unasked: anything to read is its end closing.
 fn client_gone(w: &UnixStream) -> bool {
-    let mut p = libc::pollfd { fd: w.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut p = libc::pollfd {
+        fd: w.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
     // SAFETY: one pollfd we own, no wait.
     let n = unsafe { libc::poll(&mut p, 1, 0) };
     n != 0
@@ -204,16 +239,25 @@ fn client_gone(w: &UnixStream) -> bool {
 fn is_socket(fd: &OwnedFd) -> bool {
     // SAFETY: fstat into storage we own on a descriptor we own.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    unsafe { libc::fstat(fd.as_raw_fd(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK }
+    unsafe {
+        libc::fstat(fd.as_raw_fd(), &mut st) == 0 && st.st_mode & libc::S_IFMT == libc::S_IFSOCK
+    }
 }
 
 /// The ids a build that names `session` may mount, if it is live and was
 /// opened by the same user as the build.
 pub(super) fn session_ids(session: &str, uid: Option<u32>) -> Result<Vec<String>, String> {
-    let s = sessions().lock().unwrap_or_else(|e| e.into_inner()).get(session).cloned();
+    let s = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .cloned();
     match s {
         Some(s) if s.uid == uid => Ok(s.ids.clone()),
-        _ => Err("the build's ssh session is not open (it ends with the kiri build that opened it)".into()),
+        _ => Err(
+            "the build's ssh session is not open (it ends with the kiri build that opened it)"
+                .into(),
+        ),
     }
 }
 
@@ -226,7 +270,10 @@ impl Drop for StepAgent {
     /// No new connection, and every open one shut down: the step's end
     /// closes its relays even if the guest side lingers.
     fn drop(&mut self) {
-        let step = steps().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.token);
+        let step = steps()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
         if let Some(step) = step {
             let mut r = step.relays.lock().unwrap_or_else(|e| e.into_inner());
             r.ended = true;
@@ -239,13 +286,25 @@ impl Drop for StepAgent {
 
 /// A token for one step's mount of `id` in `session`.
 pub(super) fn step_agent(session: &str, id: &str) -> Result<StepAgent, String> {
-    let s = sessions().lock().unwrap_or_else(|e| e.into_inner()).get(session).cloned();
+    let s = sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session)
+        .cloned();
     let s = s.ok_or_else(|| format!("no SSH key {id:?} forwarded from the client"))?;
     if !s.ids.iter().any(|i| i == id) {
         return Err(format!("unset ssh forward key {id}"));
     }
     let token = token().map_err(|e| e.to_string())?;
-    steps().lock().unwrap_or_else(|e| e.into_inner()).insert(token.clone(), Step { session: s, id: id.to_owned(), open: Arc::default(), relays: Arc::default() });
+    steps().lock().unwrap_or_else(|e| e.into_inner()).insert(
+        token.clone(),
+        Step {
+            session: s,
+            id: id.to_owned(),
+            open: Arc::default(),
+            relays: Arc::default(),
+        },
+    );
     Ok(StepAgent { token })
 }
 
@@ -255,7 +314,12 @@ fn connect(token: &str) -> Option<(OwnedFd, Counted, Arc<Mutex<Relays>>)> {
     let (session, id, open, relays) = {
         let steps = steps().lock().unwrap_or_else(|e| e.into_inner());
         let s = steps.get(token)?;
-        (Arc::clone(&s.session), s.id.clone(), Arc::clone(&s.open), Arc::clone(&s.relays))
+        (
+            Arc::clone(&s.session),
+            s.id.clone(),
+            Arc::clone(&s.open),
+            Arc::clone(&s.relays),
+        )
     };
     if open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
         open.fetch_sub(1, Ordering::SeqCst);
@@ -263,8 +327,15 @@ fn connect(token: &str) -> Option<(OwnedFd, Counted, Arc<Mutex<Relays>>)> {
     }
     let counted = Counted(open);
     let (tx, rx) = mpsc::channel();
-    session.asks.lock().unwrap_or_else(|e| e.into_inner()).send(Ask { id, reply: tx }).ok()?;
-    let fd = rx.recv_timeout(CLIENT_ANSWER + Duration::from_secs(5)).ok()??;
+    session
+        .asks
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .send(Ask { id, reply: tx })
+        .ok()?;
+    let fd = rx
+        .recv_timeout(CLIENT_ANSWER + Duration::from_secs(5))
+        .ok()??;
     Some((fd, counted, relays))
 }
 
@@ -280,17 +351,22 @@ impl Drop for Counted {
 fn read_token(r: &mut impl Read) -> Option<String> {
     let mut b = [0u8; 33];
     r.read_exact(&mut b).ok()?;
-    (b[32] == b'\n' && b[..32].iter().all(u8::is_ascii_hexdigit)).then(|| String::from_utf8_lossy(&b[..32]).into_owned())
+    (b[32] == b'\n' && b[..32].iter().all(u8::is_ascii_hexdigit))
+        .then(|| String::from_utf8_lossy(&b[..32]).into_owned())
 }
 
 /// One guest connection on [`BUILD_SSH_PORT`]: relayed to the agent of the
 /// step whose token it starts with, or closed.
 pub fn serve_step(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-build-ssh".into()).spawn(move || {
-        let (Ok(a), Ok(b)) = (stream.fd.try_clone(), stream.fd.try_clone()) else { return };
-        relay_step(std::fs::File::from(a), std::fs::File::from(b));
-        drop(stream);
-    });
+    let _ = std::thread::Builder::new()
+        .name("kiri-build-ssh".into())
+        .spawn(move || {
+            let (Ok(a), Ok(b)) = (stream.fd.try_clone(), stream.fd.try_clone()) else {
+                return;
+            };
+            relay_step(std::fs::File::from(a), std::fs::File::from(b));
+            drop(stream);
+        });
 }
 
 /// The relay of one guest connection, given as its two halves.
@@ -298,21 +374,49 @@ fn relay_step(mut from_guest: std::fs::File, mut to_guest: std::fs::File) {
     // A connection that names no live token within a few seconds is dropped.
     // SAFETY: setsockopt on a descriptor we own, with a timeval we own.
     unsafe {
-        let tv = libc::timeval { tv_sec: 5, tv_usec: 0 };
-        libc::setsockopt(from_guest.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&tv as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as _);
+        let tv = libc::timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        libc::setsockopt(
+            from_guest.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as _,
+        );
     }
-    let Some(t) = read_token(&mut from_guest) else { return };
-    let Some((agent, _counted, relays)) = connect(&t) else { return };
-    let (Ok(g), Ok(a)) = (from_guest.try_clone(), agent.try_clone()) else { return };
+    let Some(t) = read_token(&mut from_guest) else {
+        return;
+    };
+    let Some((agent, _counted, relays)) = connect(&t) else {
+        return;
+    };
+    let (Ok(g), Ok(a)) = (from_guest.try_clone(), agent.try_clone()) else {
+        return;
+    };
     // Listed for the step's end; a step that ended meanwhile gets nothing.
-    let Some(_listed) = Listed::new(&relays, [g.into(), a]) else { return };
+    let Some(_listed) = Listed::new(&relays, [g.into(), a]) else {
+        return;
+    };
     // SAFETY: as above; no limit once relaying.
     unsafe {
-        let tv = libc::timeval { tv_sec: 0, tv_usec: 0 };
-        libc::setsockopt(from_guest.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&tv as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as _);
+        let tv = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        libc::setsockopt(
+            from_guest.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as _,
+        );
     }
     let agent = UnixStream::from(agent);
-    let (Ok(mut agent_read), mut agent_write) = (agent.try_clone(), agent) else { return };
+    let (Ok(mut agent_read), mut agent_write) = (agent.try_clone(), agent) else {
+        return;
+    };
     let down = std::thread::spawn(move || {
         let _ = io::copy(&mut agent_read, &mut to_guest);
         // SAFETY: half-closing a socket we own.
@@ -330,7 +434,10 @@ mod tests {
 
     /// A session as a client opens one, on a socket pair: the engine's end
     /// and the client's agents served on the other.
-    fn session(uid: Option<u32>, ids: &[&str]) -> (String, std::thread::JoinHandle<()>, UnixStream) {
+    fn session(
+        uid: Option<u32>,
+        ids: &[&str],
+    ) -> (String, std::thread::JoinHandle<()>, UnixStream) {
         let (mut engine, client) = UnixStream::pair().unwrap();
         let body = json!({ "ids": ids }).to_string();
         let req = Request::internal("POST", "/kiri/build/ssh", &[], body.into_bytes());
@@ -412,17 +519,31 @@ mod tests {
         let closer = client.try_clone().unwrap();
         let asked = answer(client);
         let step = step_agent(&s, "default").unwrap();
-        assert_eq!(through(format!("{}\n?", step.token).as_bytes()), b"id:default");
+        assert_eq!(
+            through(format!("{}\n?", step.token).as_bytes()),
+            b"id:default"
+        );
         let gone = step.token.clone();
         drop(step);
-        assert_eq!(through(format!("{gone}\n?").as_bytes()), b"", "a step's socket after the step");
-        assert_eq!(through(b"00000000000000000000000000000000\n"), b"", "a made-up token");
+        assert_eq!(
+            through(format!("{gone}\n?").as_bytes()),
+            b"",
+            "a step's socket after the step"
+        );
+        assert_eq!(
+            through(b"00000000000000000000000000000000\n"),
+            b"",
+            "a made-up token"
+        );
         assert_eq!(through(b"not a token"), b"");
         // The client may refuse; only a socket is relayed.
         let refused = step_agent(&s, "refuse").unwrap();
         assert_eq!(through(format!("{}\n", refused.token).as_bytes()), b"");
         // Ids the session does not forward are not mounted.
-        assert_eq!(step_agent(&s, "other").err().unwrap(), "unset ssh forward key other");
+        assert_eq!(
+            step_agent(&s, "other").err().unwrap(),
+            "unset ssh forward key other"
+        );
         drop(refused);
         // The client going ends the session: its tokens go with it.
         let late = step_agent(&s, "default").unwrap();
@@ -465,7 +586,9 @@ mod tests {
         let a = std::fs::File::from(OwnedFd::from(engine.try_clone().unwrap()));
         let b = std::fs::File::from(OwnedFd::from(engine));
         let relay = std::thread::spawn(move || relay_step(a, b));
-        guest.write_all(format!("{}\n", step.token).as_bytes()).unwrap();
+        guest
+            .write_all(format!("{}\n", step.token).as_bytes())
+            .unwrap();
         let started = std::time::Instant::now();
         while kept.lock().unwrap().is_empty() && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
@@ -478,7 +601,11 @@ mod tests {
             let _ = tx.send(out);
         });
         drop(step);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("the guest's connection closes with the step"), b"");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("the guest's connection closes with the step"),
+            b""
+        );
         let started = std::time::Instant::now();
         while !relay.is_finished() && started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(20));
@@ -503,7 +630,10 @@ mod tests {
         assert!(session_ids(&s, None).is_err());
         assert!(session_ids(&token().unwrap(), Some(1000)).is_err());
         // Two tokens are never the same.
-        assert_ne!(step_agent(&s, "default").unwrap().token, step_agent(&s, "default").unwrap().token);
+        assert_ne!(
+            step_agent(&s, "default").unwrap().token,
+            step_agent(&s, "default").unwrap().token
+        );
     }
 
     /// A file sent in place of a socket is refused.
@@ -521,7 +651,9 @@ mod tests {
         let (s, _t, client) = session(None, &["default"]);
         let _asked = answer(client);
         let step = step_agent(&s, "default").unwrap();
-        let held: Vec<_> = (0..MAX_CONNECTIONS).map(|_| connect(&step.token).unwrap()).collect();
+        let held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| connect(&step.token).unwrap())
+            .collect();
         assert!(connect(&step.token).is_none());
         drop(held);
         assert!(connect(&step.token).is_some());

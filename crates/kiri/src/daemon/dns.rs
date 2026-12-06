@@ -23,15 +23,19 @@ pub const SUFFIX: &str = "kiri.local";
 
 pub fn start() -> io::Result<()> {
     let sock = UdpSocket::bind(("127.0.0.1", PORT))?;
-    std::thread::Builder::new().name("kiri-dns".into()).spawn(move || {
-        let mut buf = [0u8; 512];
-        loop {
-            let Ok((n, from)) = sock.recv_from(&mut buf) else { continue };
-            if let Some(reply) = answer(&buf[..n]) {
-                let _ = sock.send_to(&reply, from);
+    std::thread::Builder::new()
+        .name("kiri-dns".into())
+        .spawn(move || {
+            let mut buf = [0u8; 512];
+            loop {
+                let Ok((n, from)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                if let Some(reply) = answer(&buf[..n]) {
+                    let _ = sock.send_to(&reply, from);
+                }
             }
-        }
-    })?;
+        })?;
     Ok(())
 }
 
@@ -108,17 +112,21 @@ pub fn serve_relay(stream: kiri_vmm::VsockStream) {
         RELAYS.fetch_sub(1, Ordering::Relaxed);
         return;
     }
-    let spawned = std::thread::Builder::new().name("kiri-dns-relay".into()).spawn(move || {
-        relay_one(&stream);
-        RELAYS.fetch_sub(1, Ordering::Relaxed);
-    });
+    let spawned = std::thread::Builder::new()
+        .name("kiri-dns-relay".into())
+        .spawn(move || {
+            relay_one(&stream);
+            RELAYS.fetch_sub(1, Ordering::Relaxed);
+        });
     if spawned.is_err() {
         RELAYS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 fn relay_one(stream: &kiri_vmm::VsockStream) {
-    let Ok(fd) = stream.fd.try_clone() else { return };
+    let Ok(fd) = stream.fd.try_clone() else {
+        return;
+    };
     // A peer that connects and then says nothing doesn't keep a thread.
     // Best effort: without the timeouts the lookup still works.
     if let Err(e) = set_timeouts(fd.as_raw_fd(), RELAY_IO) {
@@ -140,7 +148,9 @@ fn relay_one(stream: &kiri_vmm::VsockStream) {
     }
     static SAID: AtomicBool = AtomicBool::new(false);
     if should_warn_gateway_dns(super::ports::shared_nat_active(), &SAID) {
-        crate::diag::warn!("the VM's DNS at its gateway did not answer; container lookups go through the Mac");
+        crate::diag::warn!(
+            "the VM's DNS at its gateway did not answer; container lookups go through the Mac"
+        );
     }
     let scutil = cached_scutil_dns();
     let reply = resolve_relayed_query(
@@ -153,7 +163,9 @@ fn relay_one(stream: &kiri_vmm::VsockStream) {
     );
     let rlen = reply.len().min(usize::from(u16::MAX));
     let hdr = (rlen as u16).to_be_bytes();
-    let _ = conn.write_all(&hdr).and_then(|()| conn.write_all(&reply[..rlen]));
+    let _ = conn
+        .write_all(&hdr)
+        .and_then(|()| conn.write_all(&reply[..rlen]));
 }
 
 fn should_warn_gateway_dns(shared_nat_active: bool, said: &AtomicBool) -> bool {
@@ -173,11 +185,23 @@ fn is_query(q: &[u8]) -> bool {
 }
 
 fn set_timeouts(fd: std::os::fd::RawFd, t: Duration) -> io::Result<()> {
-    let tv = libc::timeval { tv_sec: t.as_secs() as _, tv_usec: t.subsec_micros() as _ };
+    let tv = libc::timeval {
+        tv_sec: t.as_secs() as _,
+        tv_usec: t.subsec_micros() as _,
+    };
     let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
     for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
         // SAFETY: a valid timeval for a socket option on a descriptor we hold.
-        if unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&tv as *const libc::timeval).cast(), len) } != 0 {
+        if unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&tv as *const libc::timeval).cast(),
+                len,
+            )
+        } != 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -235,8 +259,13 @@ fn relay_query_outcome(
             } else {
                 (std::net::Ipv6Addr::UNSPECIFIED, 0).into()
             };
-            let Ok(sock) = UdpSocket::bind(bind) else { continue };
-            if sock.set_nonblocking(true).is_err() || sock.connect(server).is_err() || sock.send(query).is_err() {
+            let Ok(sock) = UdpSocket::bind(bind) else {
+                continue;
+            };
+            if sock.set_nonblocking(true).is_err()
+                || sock.connect(server).is_err()
+                || sock.send(query).is_err()
+            {
                 continue;
             }
             active.push((sock, server));
@@ -246,7 +275,10 @@ fn relay_query_outcome(
             break;
         }
         let now = Instant::now();
-        let Some(until_deadline) = deadline.checked_duration_since(now).filter(|d| !d.is_zero()) else {
+        let Some(until_deadline) = deadline
+            .checked_duration_since(now)
+            .filter(|d| !d.is_zero())
+        else {
             break;
         };
         let wait = if next_idx < servers.len() {
@@ -257,7 +289,11 @@ fn relay_query_outcome(
         let poll_ms = wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
         let mut fds: Vec<libc::pollfd> = active
             .iter()
-            .map(|(s, _)| libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 })
+            .map(|(s, _)| libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
             .collect();
         // SAFETY: `fds` is a valid slice of open socket descriptors owned in `active`.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, poll_ms) };
@@ -287,14 +323,21 @@ fn relay_query_outcome(
                                 break;
                             }
                             if r[2] & 0x02 != 0
-                                && let Some(full) = relay_tcp(query, server, deadline.saturating_duration_since(Instant::now()))
+                                && let Some(full) = relay_tcp(
+                                    query,
+                                    server,
+                                    deadline.saturating_duration_since(Instant::now()),
+                                )
                             {
                                 return RelayOutcome::Answered(full);
                             }
                             return RelayOutcome::Answered(r.to_vec());
                         }
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::Interrupted =>
+                    {
                         if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                             drop_sock = true;
                         }
@@ -463,7 +506,8 @@ fn cached_scutil_dns() -> ScutilDns {
         .filter(|o| o.status.success())
         .map(|o| parse_scutil_dns(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
-    *SCUTIL_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), parsed.clone()));
+    *SCUTIL_DNS_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), parsed.clone()));
     parsed
 }
 
@@ -579,7 +623,11 @@ fn parse_scutil_dns(text: &str) -> ScutilDns {
                     cur.scoped = true;
                 }
             }
-        } else if key == "options" && val.split_whitespace().any(|o| o.eq_ignore_ascii_case("mdns")) {
+        } else if key == "options"
+            && val
+                .split_whitespace()
+                .any(|o| o.eq_ignore_ascii_case("mdns"))
+        {
             cur.mdns = true;
         }
     }
@@ -631,8 +679,14 @@ where
     F: FnOnce(&str, u16) -> SystemLookup,
 {
     let name = question_name(query).unwrap_or_default();
-    let (servers, system_supplemental, domain_scoped) =
-        select_mac_resolvers_full(&name, resolv_conf, resolver_dir, scutil, skip_loopback_53, warn_once);
+    let (servers, system_supplemental, domain_scoped) = select_mac_resolvers_full(
+        &name,
+        resolv_conf,
+        resolver_dir,
+        scutil,
+        skip_loopback_53,
+        warn_once,
+    );
     let nxdomain_on_empty = servers.is_empty() && system_supplemental;
     let outcome = relay_query_outcome(query, &servers, stagger, budget);
     match outcome {
@@ -640,7 +694,8 @@ where
         RelayOutcome::UpstreamError(err_reply) => {
             if !skip_loopback_53
                 && (!domain_scoped || system_supplemental)
-                && let Some(reply) = system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
+                && let Some(reply) =
+                    system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
             {
                 return reply;
             }
@@ -649,7 +704,8 @@ where
         RelayOutcome::Unanswered => {
             if !skip_loopback_53
                 && (!domain_scoped || system_supplemental)
-                && let Some(reply) = system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
+                && let Some(reply) =
+                    system_resolve_reply_with(query, &name, nxdomain_on_empty, sys_lookup)
             {
                 return reply;
             }
@@ -741,11 +797,16 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
             if family == libc::AF_INET && sa_len >= std::mem::size_of::<libc::sockaddr_in>() {
                 // SAFETY: verified `AF_INET` and `sa_len`.
                 let sin = unsafe { address.cast::<libc::sockaddr_in>().read_unaligned() };
-                st.addrs.push(IpAddr::V4(std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes())));
-            } else if family == libc::AF_INET6 && sa_len >= std::mem::size_of::<libc::sockaddr_in6>() {
+                st.addrs.push(IpAddr::V4(std::net::Ipv4Addr::from(
+                    sin.sin_addr.s_addr.to_ne_bytes(),
+                )));
+            } else if family == libc::AF_INET6
+                && sa_len >= std::mem::size_of::<libc::sockaddr_in6>()
+            {
                 // SAFETY: verified `AF_INET6` and `sa_len`.
                 let sin6 = unsafe { address.cast::<libc::sockaddr_in6>().read_unaligned() };
-                st.addrs.push(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                st.addrs
+                    .push(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
             }
         } else if matches!(error_code, ERR_NO_SUCH_RECORD | ERR_NO_SUCH_NAME) {
             st.no_such_record = true;
@@ -762,7 +823,11 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
 
     let query_proto = |proto: u32, until: Instant| -> Option<LookupState> {
         let mut sd_ref: DnsServiceRef = std::ptr::null_mut();
-        let st = std::cell::UnsafeCell::new(LookupState { addrs: Vec::new(), no_such_record: false, done: false });
+        let st = std::cell::UnsafeCell::new(LookupState {
+            addrs: Vec::new(),
+            no_such_record: false,
+            done: false,
+        });
         // SAFETY: valid CString pointer, callback and `UnsafeCell` stack allocation that outlive `SdGuard`.
         let err = unsafe {
             DNSServiceGetAddrInfo(
@@ -789,11 +854,18 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
             if unsafe { (*st.get()).done } {
                 break;
             }
-            let Some(wait) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            let Some(wait) = until
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 break;
             };
             let ms = wait.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
-            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
             // SAFETY: polling `mDNSResponder`'s valid socket descriptor.
             let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
             if rc <= 0 {
@@ -827,7 +899,8 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
                 let sa_len = usize::from(unsafe { (*ifa.ifa_addr).sa_len });
                 if fam == libc::AF_INET6 && sa_len >= std::mem::size_of::<libc::sockaddr_in6>() {
                     // SAFETY: verified `AF_INET6` and `sa_len`.
-                    let sin6 = unsafe { ifa.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
+                    let sin6 =
+                        unsafe { ifa.ifa_addr.cast::<libc::sockaddr_in6>().read_unaligned() };
                     let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     if !v6.is_unspecified() && !v6.is_loopback() && !v6.is_unicast_link_local() {
                         found = true;
@@ -843,7 +916,11 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
     }
 
     let has_v6 = mac_has_usable_ipv6();
-    let primary_proto = if qtype == 1 || !has_v6 { PROTO_IPV4 } else { PROTO_IPV6 };
+    let primary_proto = if qtype == 1 || !has_v6 {
+        PROTO_IPV4
+    } else {
+        PROTO_IPV6
+    };
     let Some(mut st) = query_proto(primary_proto, deadline) else {
         return SystemLookup::Failed;
     };
@@ -858,7 +935,11 @@ fn system_lookup_addrs(name: &str, qtype: u16) -> SystemLookup {
         // reported `NoSuchRecord`, check the sibling family so an existing
         // single-stack host answers `NOERROR` (`NODATA`) while a non-existent
         // name in both families reports `SystemLookup::NoSuchRecord` (#1145).
-        let other_proto = if primary_proto == PROTO_IPV4 { PROTO_IPV6 } else { PROTO_IPV4 };
+        let other_proto = if primary_proto == PROTO_IPV4 {
+            PROTO_IPV6
+        } else {
+            PROTO_IPV4
+        };
         let Some(other) = query_proto(other_proto, deadline) else {
             return SystemLookup::Failed;
         };
@@ -879,7 +960,11 @@ fn system_lookup_addrs(name: &str, _qtype: u16) -> SystemLookup {
     match (name, 0u16).to_socket_addrs() {
         Ok(iter) => {
             let addrs: Vec<IpAddr> = iter.map(|sa| sa.ip()).collect();
-            if addrs.is_empty() { SystemLookup::NoSuchRecord } else { SystemLookup::Addrs(addrs) }
+            if addrs.is_empty() {
+                SystemLookup::NoSuchRecord
+            } else {
+                SystemLookup::Addrs(addrs)
+            }
         }
         Err(_) => SystemLookup::Failed,
     }
@@ -889,7 +974,12 @@ fn system_lookup_addrs(name: &str, _qtype: u16) -> SystemLookup {
 /// `Supplemental` domain in `scutil --dns` carries no direct `nameserver` IP
 /// (such as an Apple `NEDNSSettings` DoH/DoT or `NEDNSProxyProvider` profile,
 /// #1067, #1145) or as a last resort when every direct UDP resolver failed (#1137).
-fn system_resolve_reply_with<F>(query: &[u8], name: &str, nxdomain_on_empty: bool, lookup: F) -> Option<Vec<u8>>
+fn system_resolve_reply_with<F>(
+    query: &[u8],
+    name: &str,
+    nxdomain_on_empty: bool,
+    lookup: F,
+) -> Option<Vec<u8>>
 where
     F: FnOnce(&str, u16) -> SystemLookup,
 {
@@ -938,7 +1028,11 @@ where
     if v4s.is_empty() && v6s.is_empty() {
         return None;
     }
-    let count = if qtype == 1 { v4s.len().min(32) } else { v6s.len().min(32) };
+    let count = if qtype == 1 {
+        v4s.len().min(32)
+    } else {
+        v6s.len().min(32)
+    };
     let mut r = Vec::with_capacity(end + count * 28);
     r.extend_from_slice(&query[..2]);
     r.push(0x80 | (query[2] & 0x01));
@@ -990,7 +1084,15 @@ fn mac_resolvers_with(
     skip_loopback_53: bool,
     warn_once: Option<&AtomicBool>,
 ) -> Vec<SocketAddr> {
-    select_mac_resolvers(name, resolv_conf, resolver_dir, &ScutilDns::default(), skip_loopback_53, warn_once).0
+    select_mac_resolvers(
+        name,
+        resolv_conf,
+        resolver_dir,
+        &ScutilDns::default(),
+        skip_loopback_53,
+        warn_once,
+    )
+    .0
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1002,8 +1104,14 @@ fn select_mac_resolvers(
     skip_loopback_53: bool,
     warn_once: Option<&AtomicBool>,
 ) -> (Vec<SocketAddr>, bool) {
-    let (servers, system_supplemental, _) =
-        select_mac_resolvers_full(raw_name, resolv_conf, resolver_dir, scutil, skip_loopback_53, warn_once);
+    let (servers, system_supplemental, _) = select_mac_resolvers_full(
+        raw_name,
+        resolv_conf,
+        resolver_dir,
+        scutil,
+        skip_loopback_53,
+        warn_once,
+    );
     (servers, system_supplemental)
 }
 
@@ -1016,21 +1124,40 @@ fn select_mac_resolvers_full(
     warn_once: Option<&AtomicBool>,
 ) -> (Vec<SocketAddr>, bool, bool) {
     let name = raw_name.trim_matches('.').to_ascii_lowercase();
-    let matches_domain = |dom: &str| !name.is_empty() && (name == dom || name.ends_with(&format!(".{dom}")));
+    let matches_domain =
+        |dom: &str| !name.is_empty() && (name == dom || name.ends_with(&format!(".{dom}")));
 
     let mut best_file: Option<(usize, Vec<SocketAddr>)> = None;
-    for entry in std::fs::read_dir(resolver_dir).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
-        let file = entry.file_name().to_string_lossy().trim_matches('.').to_ascii_lowercase();
+    for entry in std::fs::read_dir(resolver_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let file = entry
+            .file_name()
+            .to_string_lossy()
+            .trim_matches('.')
+            .to_ascii_lowercase();
         let domain = text
             .lines()
-            .find_map(|l| l.trim().strip_prefix("domain").map(|d| d.trim().trim_matches('.').to_ascii_lowercase()))
+            .find_map(|l| {
+                l.trim()
+                    .strip_prefix("domain")
+                    .map(|d| d.trim().trim_matches('.').to_ascii_lowercase())
+            })
             .filter(|d| !d.is_empty())
             .unwrap_or(file);
         if domain.is_empty() || domain == SUFFIX {
             continue;
         }
-        if !matches_domain(&domain) || best_file.as_ref().is_some_and(|(len, _)| *len >= domain.len()) {
+        if !matches_domain(&domain)
+            || best_file
+                .as_ref()
+                .is_some_and(|(len, _)| *len >= domain.len())
+        {
             continue;
         }
         let servers = parse_servers(&text);
@@ -1114,9 +1241,21 @@ fn select_mac_resolvers_full(
 /// `nameserver` lines (and a `port` line) of a resolv.conf-style file.
 /// Link-local IPv6 servers, which need an interface named, are skipped.
 fn parse_servers(text: &str) -> Vec<SocketAddr> {
-    let field = |key: &'static str| text.lines().filter_map(move |l| l.trim().strip_prefix(key).filter(|v| v.starts_with([' ', '\t'])).map(str::trim));
-    let port = field("port").find_map(|p| p.parse::<u16>().ok()).unwrap_or(53);
-    field("nameserver").filter_map(usable_nameserver_ip).map(|ip| SocketAddr::new(ip, port)).collect()
+    let field = |key: &'static str| {
+        text.lines().filter_map(move |l| {
+            l.trim()
+                .strip_prefix(key)
+                .filter(|v| v.starts_with([' ', '\t']))
+                .map(str::trim)
+        })
+    };
+    let port = field("port")
+        .find_map(|p| p.parse::<u16>().ok())
+        .unwrap_or(53);
+    field("nameserver")
+        .filter_map(usable_nameserver_ip)
+        .map(|ip| SocketAddr::new(ip, port))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1156,15 +1295,42 @@ mod tests {
         let conf = dir.join("resolv.conf");
         std::fs::write(&conf, "# macOS\nsearch home\nnameserver 192.168.1.1\nnameserver fe80::1%en0\nnameserver 2001:db8::53\n").unwrap();
         std::fs::write(resolvers.join("corp.example"), "nameserver 10.0.0.53\n").unwrap();
-        std::fs::write(resolvers.join("eu.corp.example"), "nameserver 10.1.0.53\nport 5353\n").unwrap();
-        std::fs::write(resolvers.join("kiri.local"), "nameserver 127.0.0.1\nport 53535\n").unwrap();
-        let r = |name: &str| super::mac_resolvers(name, &conf, &resolvers).iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(r("registry-1.docker.io"), ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        std::fs::write(
+            resolvers.join("eu.corp.example"),
+            "nameserver 10.1.0.53\nport 5353\n",
+        )
+        .unwrap();
+        std::fs::write(
+            resolvers.join("kiri.local"),
+            "nameserver 127.0.0.1\nport 53535\n",
+        )
+        .unwrap();
+        let r = |name: &str| {
+            super::mac_resolvers(name, &conf, &resolvers)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            r("registry-1.docker.io"),
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
         assert_eq!(r("git.corp.example"), ["10.0.0.53:53"]);
         assert_eq!(r("corp.example"), ["10.0.0.53:53"]);
-        assert_eq!(r("db.eu.corp.example"), ["10.1.0.53:5353"], "the longest domain wins");
-        assert_eq!(r("notcorp.example"), ["192.168.1.1:53", "[2001:db8::53]:53"]);
-        assert_eq!(r("web.kiri.local"), ["192.168.1.1:53", "[2001:db8::53]:53"], "Kiri's own resolver is the Mac's loopback");
+        assert_eq!(
+            r("db.eu.corp.example"),
+            ["10.1.0.53:5353"],
+            "the longest domain wins"
+        );
+        assert_eq!(
+            r("notcorp.example"),
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
+        assert_eq!(
+            r("web.kiri.local"),
+            ["192.168.1.1:53", "[2001:db8::53]:53"],
+            "Kiri's own resolver is the Mac's loopback"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1181,12 +1347,18 @@ mod tests {
             up.send_to(&buf[..n], from).unwrap();
         });
         // A closed port first: refused, then the next one is asked.
-        let closed = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
         let q = query("registry-1.docker.io", 1);
         let r = super::relay_query(&q, &[closed, addr]).expect("answered");
         resolver.join().unwrap();
         assert_eq!((&r[..2], r[2] & 0x80, &r[12..]), (&q[..2], 0x80, &q[12..]));
-        assert_eq!(super::question_name(&q).as_deref(), Some("registry-1.docker.io"));
+        assert_eq!(
+            super::question_name(&q).as_deref(),
+            Some("registry-1.docker.io")
+        );
     }
 
     #[test]
@@ -1236,8 +1408,16 @@ mod tests {
         two[5] = 2;
         assert!(!super::is_query(&two), "two questions");
         assert!(!super::is_query(&q[..q.len() - 1]), "cut short");
-        assert!(!super::is_query(&[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1]), "a compression pointer");
-        assert!(!super::is_query(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"), "not DNS at all");
+        assert!(
+            !super::is_query(&[
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0xc0, 12, 0, 1, 0, 1
+            ]),
+            "a compression pointer"
+        );
+        assert!(
+            !super::is_query(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+            "not DNS at all"
+        );
     }
 
     #[test]
@@ -1245,8 +1425,14 @@ mod tests {
         let q = query("example.com", 1);
         let r = super::servfail(&q);
         assert_eq!((&r[..2], r[2] & 0x80, r[3] & 0x0f), (&q[..2], 0x80, 2));
-        assert_eq!((&r[4..12], &r[12..]), (&[0, 1, 0, 0, 0, 0, 0, 0][..], &q[12..]));
-        assert_eq!(super::servfail(&[0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])[3], 0x82);
+        assert_eq!(
+            (&r[4..12], &r[12..]),
+            (&[0, 1, 0, 0, 0, 0, 0, 0][..], &q[12..])
+        );
+        assert_eq!(
+            super::servfail(&[0x12, 0x34, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])[3],
+            0x82
+        );
     }
 
     #[test]
@@ -1255,8 +1441,14 @@ mod tests {
         let said = AtomicBool::new(false);
         assert!(!super::should_warn_gateway_dns(false, &said));
         assert!(!super::should_warn_gateway_dns(false, &said));
-        assert!(super::should_warn_gateway_dns(true, &said), "still warns once when shared NAT is active");
-        assert!(!super::should_warn_gateway_dns(true, &said), "only once per run");
+        assert!(
+            super::should_warn_gateway_dns(true, &said),
+            "still warns once when shared NAT is active"
+        );
+        assert!(
+            !super::should_warn_gateway_dns(true, &said),
+            "only once per run"
+        );
     }
 
     #[test]
@@ -1269,19 +1461,41 @@ mod tests {
         std::fs::create_dir_all(&resolvers).unwrap();
         let conf = dir.join("resolv.conf");
 
-        std::fs::write(&conf, "nameserver 127.0.0.1\nnameserver ::1\nnameserver 192.168.1.1\n").unwrap();
+        std::fs::write(
+            &conf,
+            "nameserver 127.0.0.1\nnameserver ::1\nnameserver 192.168.1.1\n",
+        )
+        .unwrap();
         std::fs::write(resolvers.join("loop53.example"), "nameserver 127.0.0.1\n").unwrap();
-        std::fs::write(resolvers.join("highport.example"), "nameserver 127.0.0.1\nport 5353\n").unwrap();
+        std::fs::write(
+            resolvers.join("highport.example"),
+            "nameserver 127.0.0.1\nport 5353\n",
+        )
+        .unwrap();
 
-        let strs = |list: Vec<std::net::SocketAddr>| list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let strs = |list: Vec<std::net::SocketAddr>| {
+            list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
 
         // When no container publishes port 53, loopback :53 resolvers are preserved.
         assert_eq!(
-            strs(super::mac_resolvers_with("example.com", &conf, &resolvers, false, None)),
+            strs(super::mac_resolvers_with(
+                "example.com",
+                &conf,
+                &resolvers,
+                false,
+                None
+            )),
             ["127.0.0.1:53", "[::1]:53", "192.168.1.1:53"]
         );
         assert_eq!(
-            strs(super::mac_resolvers_with("a.loop53.example", &conf, &resolvers, false, None)),
+            strs(super::mac_resolvers_with(
+                "a.loop53.example",
+                &conf,
+                &resolvers,
+                false,
+                None
+            )),
             ["127.0.0.1:53"]
         );
 
@@ -1289,13 +1503,31 @@ mod tests {
         // while non-loopback :53 and loopback high-port resolvers stay usable.
         let warned = AtomicBool::new(false);
         assert_eq!(
-            strs(super::mac_resolvers_with("example.com", &conf, &resolvers, true, Some(&warned))),
+            strs(super::mac_resolvers_with(
+                "example.com",
+                &conf,
+                &resolvers,
+                true,
+                Some(&warned)
+            )),
             ["192.168.1.1:53"]
         );
-        assert!(warned.load(Ordering::Relaxed), "warns once when loopback :53 is filtered");
-        assert!(super::mac_resolvers_with("a.loop53.example", &conf, &resolvers, true, Some(&warned)).is_empty());
+        assert!(
+            warned.load(Ordering::Relaxed),
+            "warns once when loopback :53 is filtered"
+        );
+        assert!(
+            super::mac_resolvers_with("a.loop53.example", &conf, &resolvers, true, Some(&warned))
+                .is_empty()
+        );
         assert_eq!(
-            strs(super::mac_resolvers_with("a.highport.example", &conf, &resolvers, true, Some(&warned))),
+            strs(super::mac_resolvers_with(
+                "a.highport.example",
+                &conf,
+                &resolvers,
+                true,
+                Some(&warned)
+            )),
             ["127.0.0.1:5353"]
         );
 
@@ -1395,9 +1627,16 @@ resolver #1
   flags    : Scoped, Request A records
 ";
         let scutil = super::parse_scutil_dns(sample);
-        let strs = |list: Vec<std::net::SocketAddr>| list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(strs(scutil.primary.clone()), ["192.168.1.1:53", "[2001:db8::53]:53"]);
-        assert!(scutil.domains.iter().all(|d| d.domain != "local" && d.domain != "kiri.local" && d.domain != "scoped-only.internal"));
+        let strs = |list: Vec<std::net::SocketAddr>| {
+            list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            strs(scutil.primary.clone()),
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
+        assert!(scutil.domains.iter().all(|d| d.domain != "local"
+            && d.domain != "kiri.local"
+            && d.domain != "scoped-only.internal"));
 
         let dir = std::env::temp_dir().join(format!("kiri-scutil-dns-{}", std::process::id()));
         let resolvers = dir.join("resolver");
@@ -1407,7 +1646,8 @@ resolver #1
         std::fs::write(&conf, "nameserver 192.168.1.1\n").unwrap();
 
         let pick = |name: &str, skip_53: bool| {
-            let (s, sys_supp) = super::select_mac_resolvers(name, &conf, &resolvers, &scutil, skip_53, None);
+            let (s, sys_supp) =
+                super::select_mac_resolvers(name, &conf, &resolvers, &scutil, skip_53, None);
             (strs(s), sys_supp)
         };
 
@@ -1415,19 +1655,40 @@ resolver #1
         assert_eq!(pick("host.prod.corp.internal", false).0, ["100.90.0.1:53"]);
         assert_eq!(pick("HOST.PROD.CORP.INTERNAL.", false).0, ["100.90.0.1:53"]);
         // Multiple Supplemental stanzas for `corp.internal` merge in ascending `order` without duplicates.
-        assert_eq!(pick("git.corp.internal", false).0, ["10.50.0.1:53", "10.50.0.2:53"]);
-        assert_eq!(pick("corp.internal", false).0, ["10.50.0.1:53", "10.50.0.2:53"]);
+        assert_eq!(
+            pick("git.corp.internal", false).0,
+            ["10.50.0.1:53", "10.50.0.2:53"]
+        );
+        assert_eq!(
+            pick("corp.internal", false).0,
+            ["10.50.0.1:53", "10.50.0.2:53"]
+        );
         // Label boundary check: `notcorp.internal` must NOT match `corp.internal`.
-        assert_eq!(pick("notcorp.internal", false).0, ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        assert_eq!(
+            pick("notcorp.internal", false).0,
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
         // Tailscale IPv4 + ULA IPv6 nameservers and custom port 8600.
-        assert_eq!(pick("node.tailnet-abc.ts.net", false).0, ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"]);
+        assert_eq!(
+            pick("node.tailnet-abc.ts.net", false).0,
+            ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53"]
+        );
         assert_eq!(pick("api.consul.internal", true).0, ["127.0.0.1:8600"]);
         // Supplemental resolver with no nameserver flags `system_supplemental = true`.
-        assert_eq!(pick("app.doh.corp.internal", false), (Vec::<String>::new(), true));
+        assert_eq!(
+            pick("app.doh.corp.internal", false),
+            (Vec::<String>::new(), true)
+        );
         // Scoped-only section after `DNS configuration (for scoped queries)` is ignored.
-        assert_eq!(pick("a.scoped-only.internal", false).0, ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        assert_eq!(
+            pick("a.scoped-only.internal", false).0,
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
         // `kiri.local` never loops back to Kiri's host stub.
-        assert_eq!(pick("web.kiri.local", false).0, ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        assert_eq!(
+            pick("web.kiri.local", false).0,
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
 
         // An explicit `/etc/resolver/corp.internal` file overrides `scutil --dns` on an exact domain tie,
         // while `scutil --dns`'s more specific `prod.corp.internal` still wins for subdomains under `prod`.
@@ -1437,7 +1698,10 @@ resolver #1
 
         // Empty `/etc/resolv.conf` falls back to `scutil --dns`'s primary resolver.
         std::fs::write(&conf, "").unwrap();
-        assert_eq!(pick("registry-1.docker.io", false).0, ["192.168.1.1:53", "[2001:db8::53]:53"]);
+        assert_eq!(
+            pick("registry-1.docker.io", false).0,
+            ["192.168.1.1:53", "[2001:db8::53]:53"]
+        );
 
         // End-to-end relay check: LAN resolver answers NXDOMAIN while VPN supplemental resolver
         // answers 100.64.1.42 for `host.dev.corp.internal`.
@@ -1445,7 +1709,11 @@ resolver #1
         let lan_addr = lan_sock.local_addr().unwrap();
         let vpn_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let vpn_addr = vpn_sock.local_addr().unwrap();
-        std::fs::write(&conf, format!("nameserver {}\nport {}\n", lan_addr.ip(), lan_addr.port())).unwrap();
+        std::fs::write(
+            &conf,
+            format!("nameserver {}\nport {}\n", lan_addr.ip(), lan_addr.port()),
+        )
+        .unwrap();
         let live_scutil = super::parse_scutil_dns(&format!(
             "DNS configuration\n\nresolver #7\n  domain : dev.corp.internal\n  nameserver[0] : {}\n  port : {}\n  flags : Supplemental, Request A records, Request AAAA records\n",
             vpn_addr.ip(),
@@ -1465,7 +1733,11 @@ resolver #1
         let reply = super::resolve_relayed_query(&q, &conf, &resolvers, &live_scutil, false, None);
         vpn_srv.join().unwrap();
         drop(lan_sock);
-        assert_eq!(reply[3] & 0x0f, 0, "must resolve via VPN supplemental server, not NXDOMAIN");
+        assert_eq!(
+            reply[3] & 0x0f,
+            0,
+            "must resolve via VPN supplemental server, not NXDOMAIN"
+        );
         assert_eq!(&reply[reply.len() - 4..], &[100, 64, 1, 42]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1508,10 +1780,17 @@ resolver #1
   flags    : Scoped, Request A records
 ";
         let parsed = super::parse_scutil_dns(issue_scutil);
-        let strs = |list: Vec<std::net::SocketAddr>| list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let strs = |list: Vec<std::net::SocketAddr>| {
+            list.into_iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        };
         assert_eq!(
             strs(parsed.primary.clone()),
-            ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53", "8.8.8.8:53", "8.8.4.4:53"],
+            [
+                "100.100.100.100:53",
+                "[fd7a:115c:a1e0::53]:53",
+                "8.8.8.8:53",
+                "8.8.4.4:53"
+            ],
             "all non-scoped domainless resolvers in DNS configuration must be retained in order"
         );
 
@@ -1520,13 +1799,29 @@ resolver #1
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&resolvers).unwrap();
         let conf = dir.join("resolv.conf");
-        std::fs::write(&conf, "nameserver 100.100.100.100\nnameserver fd7a:115c:a1e0::53\n").unwrap();
+        std::fs::write(
+            &conf,
+            "nameserver 100.100.100.100\nnameserver fd7a:115c:a1e0::53\n",
+        )
+        .unwrap();
 
-        let (selected, sys_supp) = super::select_mac_resolvers("registry-1.docker.io", &conf, &resolvers, &parsed, false, None);
+        let (selected, sys_supp) = super::select_mac_resolvers(
+            "registry-1.docker.io",
+            &conf,
+            &resolvers,
+            &parsed,
+            false,
+            None,
+        );
         assert!(!sys_supp);
         assert_eq!(
             strs(selected),
-            ["100.100.100.100:53", "[fd7a:115c:a1e0::53]:53", "8.8.8.8:53", "8.8.4.4:53"]
+            [
+                "100.100.100.100:53",
+                "[fd7a:115c:a1e0::53]:53",
+                "8.8.8.8:53",
+                "8.8.4.4:53"
+            ]
         );
 
         // Healthy server #1 fast path: backup server #2 must receive zero queries.
@@ -1550,7 +1845,10 @@ resolver #1
         fast_srv.join().unwrap();
         assert_eq!(&r_fast[r_fast.len() - 4..], &[1, 1, 1, 1]);
         let mut stray = [0u8; 64];
-        assert!(backup2.recv_from(&mut stray).is_err(), "healthy primary must not fan out to backup resolvers");
+        assert!(
+            backup2.recv_from(&mut stray).is_err(),
+            "healthy primary must not fan out to backup resolvers"
+        );
 
         // Real UDP blackhole integration: upstreams #1 and #2 drop packets silently, while
         // upstream #3 (from `scutil --dns` resolver #2) answers A, AAAA, and TXT well within
@@ -1576,11 +1874,15 @@ resolver #1
                 rep[6..8].copy_from_slice(&1u16.to_be_bytes());
                 match qtype {
                     1 => {
-                        rep.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 34, 195, 201, 10]);
+                        rep.extend_from_slice(&[
+                            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 34, 195, 201, 10,
+                        ]);
                     }
                     28 => {
                         rep.extend_from_slice(&[0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16]);
-                        rep.extend_from_slice(&0x2606_4700_0000_0000_0000_0000_6812_7c19u128.to_be_bytes());
+                        rep.extend_from_slice(
+                            &0x2606_4700_0000_0000_0000_0000_6812_7c19u128.to_be_bytes(),
+                        );
                     }
                     16 => {
                         let txt = b"\x07vpn-ok!";
@@ -1597,7 +1899,11 @@ resolver #1
 
         // Write blackhole1 into resolv.conf (port requires same port per file, so put bh1 in resolv.conf
         // and bh2 + w3 in scutil --dns stanzas with their ephemeral ports).
-        std::fs::write(&conf, format!("nameserver {}\nport {}\n", bh1_addr.ip(), bh1_addr.port())).unwrap();
+        std::fs::write(
+            &conf,
+            format!("nameserver {}\nport {}\n", bh1_addr.ip(), bh1_addr.port()),
+        )
+        .unwrap();
         let live_scutil = super::parse_scutil_dns(&format!(
             "DNS configuration\n\n\
              resolver #1\n  nameserver[0] : {}\n  port : {}\n  flags : Supplemental, Request A records\n\n\
@@ -1613,14 +1919,22 @@ resolver #1
 
         for (qtype, check_tail) in [
             (1u16, &[34u8, 195, 201, 10][..]),
-            (28u16, &0x2606_4700_0000_0000_0000_0000_6812_7c19u128.to_be_bytes()[..]),
+            (
+                28u16,
+                &0x2606_4700_0000_0000_0000_0000_6812_7c19u128.to_be_bytes()[..],
+            ),
             (16u16, b"\x07vpn-ok!" as &[u8]),
         ] {
             let t0 = Instant::now();
             let q = query("registry-1.docker.io", qtype);
-            let reply = super::resolve_relayed_query(&q, &conf, &resolvers, &live_scutil, false, None);
+            let reply =
+                super::resolve_relayed_query(&q, &conf, &resolvers, &live_scutil, false, None);
             let elapsed = t0.elapsed();
-            assert_eq!(reply[3] & 0x0f, 0, "qtype {qtype} must succeed via resolver #3");
+            assert_eq!(
+                reply[3] & 0x0f,
+                0,
+                "qtype {qtype} must succeed via resolver #3"
+            );
             assert_eq!(&reply[reply.len() - check_tail.len()..], check_tail);
             assert!(
                 elapsed < Duration::from_millis(1800),
@@ -1662,11 +1976,15 @@ resolver #1
         });
         let t0 = Instant::now();
         let q_sf = query("registry-1.docker.io", 1);
-        let r_sf = super::relay_query(&q_sf, &[sf_addr, rf_addr, ok_addr]).expect("failover past SERVFAIL/REFUSED");
+        let r_sf = super::relay_query(&q_sf, &[sf_addr, rf_addr, ok_addr])
+            .expect("failover past SERVFAIL/REFUSED");
         err_upstreams.join().unwrap();
         assert_eq!(r_sf[3] & 0x0f, 0);
         assert_eq!(&r_sf[r_sf.len() - 4..], &[8, 8, 8, 8]);
-        assert!(t0.elapsed() < Duration::from_millis(350), "SERVFAIL/REFUSED failover must be immediate");
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "SERVFAIL/REFUSED failover must be immediate"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1687,7 +2005,11 @@ resolver #1
         let bh1_addr = bh1.local_addr().unwrap();
         let bh2 = UdpSocket::bind("127.0.0.1:0").unwrap();
         let bh2_addr = bh2.local_addr().unwrap();
-        std::fs::write(&conf, format!("nameserver {}\nport {}\n", bh1_addr.ip(), bh1_addr.port())).unwrap();
+        std::fs::write(
+            &conf,
+            format!("nameserver {}\nport {}\n", bh1_addr.ip(), bh1_addr.port()),
+        )
+        .unwrap();
         let scutil = super::parse_scutil_dns(&format!(
             "DNS configuration\n\nresolver #2\n  nameserver[0] : {}\n  port : {}\n  flags : Request A records\n",
             bh2_addr.ip(),
@@ -1709,7 +2031,11 @@ resolver #1
             Duration::from_millis(75),
             super::system_lookup_addrs,
         );
-        assert_eq!(r_local_a[3] & 0x0f, 0, "system fallback must answer NOERROR for localhost A");
+        assert_eq!(
+            r_local_a[3] & 0x0f,
+            0,
+            "system fallback must answer NOERROR for localhost A"
+        );
         assert!(u16::from_be_bytes([r_local_a[6], r_local_a[7]]) >= 1);
         assert_eq!(&r_local_a[r_local_a.len() - 4..], &[127, 0, 0, 1]);
 
@@ -1725,9 +2051,16 @@ resolver #1
             Duration::from_millis(75),
             super::system_lookup_addrs,
         );
-        assert_eq!(r_local_aaaa[3] & 0x0f, 0, "system fallback must answer NOERROR for localhost AAAA");
+        assert_eq!(
+            r_local_aaaa[3] & 0x0f,
+            0,
+            "system fallback must answer NOERROR for localhost AAAA"
+        );
         if u16::from_be_bytes([r_local_aaaa[6], r_local_aaaa[7]]) >= 1 {
-            assert_eq!(&r_local_aaaa[r_local_aaaa.len() - 16..], &Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(
+                &r_local_aaaa[r_local_aaaa.len() - 16..],
+                &Ipv6Addr::LOCALHOST.octets()
+            );
         }
 
         // 2. Non-localhost A & AAAA synthesis when all UDP upstreams time out, while filtering out
@@ -1744,11 +2077,18 @@ resolver #1
             Duration::from_millis(60),
             |name, qtype| {
                 assert_eq!((name, qtype), ("registry-1.docker.io", 1));
-                super::SystemLookup::Addrs(vec![IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V4(Ipv4Addr::new(104, 18, 124, 25))])
+                super::SystemLookup::Addrs(vec![
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                    IpAddr::V4(Ipv4Addr::new(104, 18, 124, 25)),
+                ])
             },
         );
         assert_eq!(r_reg_a[3] & 0x0f, 0);
-        assert_eq!(u16::from_be_bytes([r_reg_a[6], r_reg_a[7]]), 1, "loopback IP must be filtered for non-localhost");
+        assert_eq!(
+            u16::from_be_bytes([r_reg_a[6], r_reg_a[7]]),
+            1,
+            "loopback IP must be filtered for non-localhost"
+        );
         assert_eq!(&r_reg_a[r_reg_a.len() - 4..], &[104, 18, 124, 25]);
 
         let q_reg_aaaa = query("registry-1.docker.io", 28);
@@ -1762,7 +2102,12 @@ resolver #1
             None,
             Duration::from_millis(20),
             Duration::from_millis(60),
-            |_, _| super::SystemLookup::Addrs(vec![IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(want_v6)]),
+            |_, _| {
+                super::SystemLookup::Addrs(vec![
+                    IpAddr::V6(Ipv6Addr::LOCALHOST),
+                    IpAddr::V6(want_v6),
+                ])
+            },
         );
         assert_eq!(r_reg_aaaa[3] & 0x0f, 0);
         assert_eq!(u16::from_be_bytes([r_reg_aaaa[6], r_reg_aaaa[7]]), 1);
@@ -1781,7 +2126,11 @@ resolver #1
             Duration::from_millis(60),
             |_, _| super::SystemLookup::NoSuchRecord,
         );
-        assert_eq!(r_udp_nsr[3] & 0x0f, 2, "blackholed UDP servers must stay SERVFAIL on NoSuchRecord");
+        assert_eq!(
+            r_udp_nsr[3] & 0x0f,
+            2,
+            "blackholed UDP servers must stay SERVFAIL on NoSuchRecord"
+        );
 
         // When a container publishes host port 53 (`skip_loopback_53 == true`), system fallback is
         // suppressed so `mDNSResponder` cannot loop back into the container's own port 53.
@@ -1796,7 +2145,11 @@ resolver #1
             Duration::from_millis(60),
             |_, _| panic!("system_lookup must not be called when skip_loopback_53 is true"),
         );
-        assert_eq!(r_skip[3] & 0x0f, 2, "must return SERVFAIL rather than risking a host port 53 loop");
+        assert_eq!(
+            r_skip[3] & 0x0f,
+            2,
+            "must return SERVFAIL rather than risking a host port 53 loop"
+        );
 
         drop((bh1, bh2));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1807,7 +2160,8 @@ resolver #1
         use std::net::{IpAddr, Ipv4Addr};
         use std::time::Duration;
 
-        let dir = std::env::temp_dir().join(format!("kiri-doh-nxdomain-1145-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("kiri-doh-nxdomain-1145-{}", std::process::id()));
         let resolvers = dir.join("resolver");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&resolvers).unwrap();
@@ -1843,7 +2197,12 @@ resolver #1
             );
             assert_eq!(&r[..2], &q[..2]);
             assert_eq!(r[2] & 0x80, 0x80);
-            assert_eq!(r[3] & 0x0f, 3, "qtype {qtype} on Supplemental DoH miss must return NXDOMAIN (3), got {}", r[3] & 0x0f);
+            assert_eq!(
+                r[3] & 0x0f,
+                3,
+                "qtype {qtype} on Supplemental DoH miss must return NXDOMAIN (3), got {}",
+                r[3] & 0x0f
+            );
             assert_eq!(u16::from_be_bytes([r[4], r[5]]), 1);
             assert_eq!(u16::from_be_bytes([r[6], r[7]]), 0);
             assert_eq!(&r[12..], &q[12..]);
@@ -1863,7 +2222,11 @@ resolver #1
             Duration::from_millis(60),
             |_, _| super::SystemLookup::Addrs(vec![IpAddr::V4(Ipv4Addr::new(10, 88, 0, 12))]),
         );
-        assert_eq!(r_nodata[3] & 0x0f, 0, "existing v4-only host must answer NOERROR (NODATA) for AAAA");
+        assert_eq!(
+            r_nodata[3] & 0x0f,
+            0,
+            "existing v4-only host must answer NOERROR (NODATA) for AAAA"
+        );
         assert_eq!(u16::from_be_bytes([r_nodata[6], r_nodata[7]]), 0);
 
         // 3. System resolver timeout or daemon failure (`SystemLookup::Failed`) still returns `SERVFAIL` (`RCODE = 2`).
@@ -1879,7 +2242,11 @@ resolver #1
             Duration::from_millis(60),
             |_, _| super::SystemLookup::Failed,
         );
-        assert_eq!(r_fail[3] & 0x0f, 2, "resolver failure/timeout must stay SERVFAIL (2)");
+        assert_eq!(
+            r_fail[3] & 0x0f,
+            2,
+            "resolver failure/timeout must stay SERVFAIL (2)"
+        );
 
         // 4. Non-A/AAAA queries (such as `TXT` = 16) cannot be proved absent by `DNSServiceGetAddrInfo`
         //    and keep returning `SERVFAIL` without calling `sys_lookup`.

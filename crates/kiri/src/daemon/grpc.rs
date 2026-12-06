@@ -71,9 +71,17 @@ fn has_h2c_upgrade(req: &Request) -> bool {
 /// `POST /grpc` (`Upgrade: h2c`): proxies BuildKit gRPC to Kiri's managed
 /// BuildKit container via `buildctl dial-stdio`, rewriting `moby` exporter
 /// solves into Kiri's store (or direct registry pushes when `push=true`).
-pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
+pub fn grpc(
+    req: &Request,
+    engine: &Arc<Engine>,
+    w: &mut UnixStream,
+    r: &mut BufReader<UnixStream>,
+) -> io::Result<Next> {
     if !has_h2c_upgrade(req) {
-        api::error(w, Error::BadRequest("POST /grpc requires Upgrade: h2c".into()))?;
+        api::error(
+            w,
+            Error::BadRequest("POST /grpc requires Upgrade: h2c".into()),
+        )?;
         return Ok(Next::KeepAlive);
     }
     http::upgrade_h2c(w)?;
@@ -102,13 +110,14 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
     };
     let host_net = builder::builder_host_net(engine, &builder_id);
     let argv = vec!["buildctl".to_owned(), "dial-stdio".to_owned()];
-    let exec = match engine.exec_create(&builder_id, builder::internal_exec(&argv, true, Vec::new())) {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = send_goaway(w, &format!("{e:?}"));
-            return Ok(Next::Close);
-        }
-    };
+    let exec =
+        match engine.exec_create(&builder_id, builder::internal_exec(&argv, true, Vec::new())) {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = send_goaway(w, &format!("{e:?}"));
+                return Ok(Next::Close);
+            }
+        };
     let (_, rx) = match engine.exec_start(&exec) {
         Ok(v) => v,
         Err(e) => {
@@ -120,7 +129,10 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
 
     let client_reader = PrefixReader::new(initial, PollUnixReader(client_r.try_clone()?));
     let exec_reader = StdoutReader::new(rx);
-    let exec_writer = ExecStdinWriter { engine: engine.clone(), exec: exec.clone() };
+    let exec_writer = ExecStdinWriter {
+        engine: engine.clone(),
+        exec: exec.clone(),
+    };
     let _ = proxy_grpc(
         client_reader,
         w.try_clone()?,
@@ -144,15 +156,26 @@ pub fn grpc(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut Buf
 /// `POST /session` (`Upgrade: h2c`): bridges BuildKit's reverse h2c session
 /// stream into `moby.buildkit.v1.Control/Session` (`BytesMessage`) on Kiri's
 /// managed BuildKit container.
-pub fn session(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut BufReader<UnixStream>) -> io::Result<Next> {
+pub fn session(
+    req: &Request,
+    engine: &Arc<Engine>,
+    w: &mut UnixStream,
+    r: &mut BufReader<UnixStream>,
+) -> io::Result<Next> {
     if !has_h2c_upgrade(req) {
-        api::error(w, Error::BadRequest("POST /session requires Upgrade: h2c".into()))?;
+        api::error(
+            w,
+            Error::BadRequest("POST /session requires Upgrade: h2c".into()),
+        )?;
         return Ok(Next::KeepAlive);
     }
     let session_headers: Vec<(String, String)> = req
         .headers()
         .iter()
-        .filter(|(k, _)| k.to_ascii_lowercase().starts_with("x-docker-expose-session-"))
+        .filter(|(k, _)| {
+            k.to_ascii_lowercase()
+                .starts_with("x-docker-expose-session-")
+        })
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
     http::upgrade_h2c(w)?;
@@ -166,10 +189,11 @@ pub fn session(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut 
         Err(_) => return Ok(Next::Close),
     };
     let argv = vec!["buildctl".to_owned(), "dial-stdio".to_owned()];
-    let exec = match engine.exec_create(&builder_id, builder::internal_exec(&argv, true, Vec::new())) {
-        Ok(id) => id,
-        Err(_) => return Ok(Next::Close),
-    };
+    let exec =
+        match engine.exec_create(&builder_id, builder::internal_exec(&argv, true, Vec::new())) {
+            Ok(id) => id,
+            Err(_) => return Ok(Next::Close),
+        };
     let (_, rx) = match engine.exec_start(&exec) {
         Ok(v) => v,
         Err(_) => {
@@ -180,7 +204,10 @@ pub fn session(req: &Request, engine: &Arc<Engine>, w: &mut UnixStream, r: &mut 
 
     let client_reader = PrefixReader::new(early, PollUnixReader(client_r.try_clone()?));
     let exec_reader = StdoutReader::new(rx);
-    let exec_writer = ExecStdinWriter { engine: engine.clone(), exec: exec.clone() };
+    let exec_writer = ExecStdinWriter {
+        engine: engine.clone(),
+        exec: exec.clone(),
+    };
     let _ = bridge_session(
         &session_headers,
         client_reader,
@@ -208,7 +235,11 @@ fn unix_peer_disconnected(stream: &UnixStream) -> bool {
     #[cfg(not(target_os = "linux"))]
     let events: libc::c_short = libc::POLLIN;
 
-    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events, revents: 0 };
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
     // SAFETY: polling one valid descriptor owned by `stream` with zero timeout.
     let n = unsafe { libc::poll(&mut pfd, 1, 0) };
     if n <= 0 {
@@ -225,7 +256,14 @@ fn unix_peer_disconnected(stream: &UnixStream) -> bool {
     if pfd.revents & libc::POLLIN != 0 {
         let mut b = [0u8; 1];
         // SAFETY: `POLLIN` is ready; peeking one byte into a stack buffer without consuming it.
-        let r = unsafe { libc::recv(stream.as_raw_fd(), b.as_mut_ptr().cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) };
+        let r = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                b.as_mut_ptr().cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
         if r == 0 {
             return true;
         }
@@ -274,7 +312,11 @@ struct PrefixReader<R> {
 
 impl<R> PrefixReader<R> {
     fn new(prefix: Vec<u8>, inner: R) -> PrefixReader<R> {
-        PrefixReader { prefix, pos: 0, inner }
+        PrefixReader {
+            prefix,
+            pos: 0,
+            inner,
+        }
     }
 }
 
@@ -307,7 +349,11 @@ struct StdoutReader {
 
 impl StdoutReader {
     fn new(rx: Receiver<(Stream, Vec<u8>)>) -> StdoutReader {
-        StdoutReader { rx, buf: Vec::new(), pos: 0 }
+        StdoutReader {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
     }
 }
 
@@ -345,7 +391,9 @@ struct ExecStdinWriter {
 impl Write for ExecStdinWriter {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         for chunk in buf.chunks(EXEC_STDIN_CHUNK) {
-            self.engine.input(&self.exec, chunk).map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("{e:?}")))?;
+            self.engine
+                .input(&self.exec, chunk)
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, format!("{e:?}")))?;
         }
         Ok(buf.len())
     }
@@ -371,13 +419,21 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     while read < head.len() {
         match r.read(&mut head[read..])? {
             0 if read == 0 => return Ok(None),
-            0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HTTP/2 frame header")),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated HTTP/2 frame header",
+                ));
+            }
             n => read += n,
         }
     }
     let len = ((head[0] as usize) << 16) | ((head[1] as usize) << 8) | (head[2] as usize);
     if len > MAX_FRAME_LIMIT {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP/2 frame exceeds limit"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP/2 frame exceeds limit",
+        ));
     }
     let ty = head[3];
     let flags = head[4];
@@ -385,15 +441,26 @@ fn read_frame(r: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut payload = Vec::with_capacity(len.min(INITIAL_FRAME_CAP));
     let got = r.take(len as u64).read_to_end(&mut payload)?;
     if got != len {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HTTP/2 frame payload"));
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "truncated HTTP/2 frame payload",
+        ));
     }
-    Ok(Some(Frame { ty, flags, stream_id, payload }))
+    Ok(Some(Frame {
+        ty,
+        flags,
+        stream_id,
+        payload,
+    }))
 }
 
 fn write_frame(w: &mut impl Write, f: &Frame) -> io::Result<()> {
     let len = f.payload.len();
     if len > 0x00ff_ffff {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "HTTP/2 frame too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "HTTP/2 frame too large",
+        ));
     }
     let mut head = [0u8; 9];
     head[0] = ((len >> 16) & 0xff) as u8;
@@ -412,11 +479,24 @@ fn send_goaway(w: &mut impl Write, debug: &str) -> io::Result<()> {
     payload.extend_from_slice(&0u32.to_be_bytes()); // last_stream_id = 0
     payload.extend_from_slice(&2u32.to_be_bytes()); // INTERNAL_ERROR
     payload.extend_from_slice(&debug.as_bytes()[..debug.len().min(256)]);
-    write_frame(w, &Frame { ty: FRAME_GOAWAY, flags: 0, stream_id: 0, payload })
+    write_frame(
+        w,
+        &Frame {
+            ty: FRAME_GOAWAY,
+            flags: 0,
+            stream_id: 0,
+            payload,
+        },
+    )
 }
 
 fn window_update_frame(stream_id: u32, inc: u32) -> Frame {
-    Frame { ty: FRAME_WINDOW_UPDATE, flags: 0, stream_id, payload: (inc & 0x7fff_ffff).to_be_bytes().to_vec() }
+    Frame {
+        ty: FRAME_WINDOW_UPDATE,
+        flags: 0,
+        stream_id,
+        payload: (inc & 0x7fff_ffff).to_be_bytes().to_vec(),
+    }
 }
 
 fn unpad_data(flags: u8, payload: &[u8]) -> io::Result<&[u8]> {
@@ -424,11 +504,17 @@ fn unpad_data(flags: u8, payload: &[u8]) -> io::Result<&[u8]> {
         return Ok(payload);
     }
     if payload.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "empty padded DATA frame"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty padded DATA frame",
+        ));
     }
     let pad = payload[0] as usize;
     if 1 + pad > payload.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid DATA padding"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DATA padding",
+        ));
     }
     Ok(&payload[1..payload.len() - pad])
 }
@@ -438,18 +524,27 @@ fn headers_fragment(flags: u8, payload: &[u8]) -> io::Result<&[u8]> {
     let mut end = payload.len();
     if flags & FLAG_PADDED != 0 {
         if payload.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty padded HEADERS frame"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "empty padded HEADERS frame",
+            ));
         }
         let pad = payload[0] as usize;
         start += 1;
         if start + pad > end {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HEADERS padding"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid HEADERS padding",
+            ));
         }
         end -= pad;
     }
     if flags & FLAG_PRIORITY != 0 {
         if start + 5 > end {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated HEADERS priority"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated HEADERS priority",
+            ));
         }
         start += 5;
     }
@@ -482,7 +577,8 @@ struct GrpcShared {
 
 impl GrpcShared {
     fn is_stream_ended(&self, sid: u32) -> bool {
-        self.peer_ended_streams.contains(&sid) || self.goaway_last_sid.is_some_and(|last| sid > last)
+        self.peer_ended_streams.contains(&sid)
+            || self.goaway_last_sid.is_some_and(|last| sid > last)
     }
 
     fn mark_peer_stream_ended(&mut self, sid: u32) {
@@ -494,7 +590,9 @@ impl GrpcShared {
     }
 
     fn mark_peer_goaway(&mut self, last_sid: u32) {
-        let bound = self.goaway_last_sid.map_or(last_sid, |prev| prev.min(last_sid));
+        let bound = self
+            .goaway_last_sid
+            .map_or(last_sid, |prev| prev.min(last_sid));
         self.goaway_last_sid = Some(bound);
         self.solve_streams.retain(|&sid, _| sid <= bound);
         self.peer_stream_windows.retain(|&sid, _| sid <= bound);
@@ -534,7 +632,10 @@ where
     let mut preface = [0u8; 24];
     client_r.read_exact(&mut preface)?;
     if &preface != H2_PREFACE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad HTTP/2 client preface"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad HTTP/2 client preface",
+        ));
     }
 
     let client_w = Mutex::new(client_w);
@@ -547,7 +648,9 @@ where
     }
     let write_server_frame = |f: &Frame| -> io::Result<()> {
         let mut guard = server_w.lock().unwrap_or_else(|e| e.into_inner());
-        let sw = guard.as_mut().ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "server stdin closed"))?;
+        let sw = guard
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "server stdin closed"))?;
         write_frame(sw, f)
     };
 
@@ -586,7 +689,10 @@ where
                     }
                     st.solve_streams.remove(&sid);
                     st.absorb_stream_windows.remove(&sid);
-                    return Ok(PacedWrite { sent: 0, stream_ended: true });
+                    return Ok(PacedWrite {
+                        sent: 0,
+                        stream_ended: true,
+                    });
                 }
                 if end_stream {
                     st.finish_c2s_stream(sid);
@@ -598,7 +704,10 @@ where
                 stream_id: sid,
                 payload: Vec::new(),
             })?;
-            return Ok(PacedWrite { sent: 0, stream_ended: false });
+            return Ok(PacedWrite {
+                sent: 0,
+                stream_ended: false,
+            });
         }
         let mut off = 0usize;
         while off < data.len() {
@@ -610,7 +719,10 @@ where
                 loop {
                     if st.closed {
                         st.active_paced_sid = None;
-                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "server stdout closed"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "server stdout closed",
+                        ));
                     }
                     if st.is_stream_ended(sid) {
                         st.active_paced_sid = None;
@@ -619,7 +731,10 @@ where
                         }
                         st.solve_streams.remove(&sid);
                         st.absorb_stream_windows.remove(&sid);
-                        return Ok(PacedWrite { sent: off, stream_ended: true });
+                        return Ok(PacedWrite {
+                            sent: off,
+                            stream_ended: true,
+                        });
                     }
                     let stream_blocked = if track_stream {
                         st.peer_stream_windows.get(&sid).copied().unwrap_or(0) <= 0
@@ -635,12 +750,17 @@ where
                         if client_r.client_disconnected() {
                             let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                             st.active_paced_sid = None;
-                            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"));
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "client disconnected",
+                            ));
                         }
                         st = mu.lock().unwrap_or_else(|e| e.into_inner());
                         continue;
                     }
-                    let (next_st, timed_out) = cv.wait_timeout(st, FLOW_WAIT_SLICE).unwrap_or_else(|e| e.into_inner());
+                    let (next_st, timed_out) = cv
+                        .wait_timeout(st, FLOW_WAIT_SLICE)
+                        .unwrap_or_else(|e| e.into_inner());
                     st = next_st;
                     if timed_out.timed_out() {
                         checked_disconnect = false;
@@ -653,11 +773,12 @@ where
                 } else {
                     st.peer_conn_window as usize
                 };
-                let chunk = (data.len() - off).min(st.server_max_frame_size.max(1)).min(avail).max(1);
+                let chunk = (data.len() - off)
+                    .min(st.server_max_frame_size.max(1))
+                    .min(avail)
+                    .max(1);
                 st.peer_conn_window -= chunk as i64;
-                if track_stream
-                    && let Some(sw) = st.peer_stream_windows.get_mut(&sid)
-                {
+                if track_stream && let Some(sw) = st.peer_stream_windows.get_mut(&sid) {
                     *sw -= chunk as i64;
                 }
                 // Absorb any credit already sent to `client` while buffering plus
@@ -679,7 +800,11 @@ where
                 }
                 chunk
             };
-            let flags = if end_stream && off + take == data.len() { FLAG_END_STREAM } else { 0 };
+            let flags = if end_stream && off + take == data.len() {
+                FLAG_END_STREAM
+            } else {
+                0
+            };
             write_server_frame(&Frame {
                 ty: FRAME_DATA,
                 flags,
@@ -688,7 +813,10 @@ where
             })?;
             off += take;
         }
-        Ok(PacedWrite { sent: off, stream_ended: false })
+        Ok(PacedWrite {
+            sent: off,
+            stream_ended: false,
+        })
     };
 
     std::thread::scope(|scope| {
@@ -706,7 +834,10 @@ where
             let res = (|| -> io::Result<()> {
                 while let Some(frame) = read_frame(&mut client_r)? {
                     if header_stream.is_some() && frame.ty != FRAME_CONTINUATION {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected CONTINUATION frame"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "expected CONTINUATION frame",
+                        ));
                     }
                     match frame.ty {
                         FRAME_HEADERS | FRAME_CONTINUATION => {
@@ -725,16 +856,25 @@ where
                                 headers_fragment(frame.flags, &frame.payload)?
                             } else {
                                 if header_stream != Some(frame.stream_id) {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected CONTINUATION"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "unexpected CONTINUATION",
+                                    ));
                                 }
                                 header_continuations += 1;
                                 if header_continuations > MAX_CONTINUATION_FRAMES {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "too many CONTINUATION frames"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "too many CONTINUATION frames",
+                                    ));
                                 }
                                 &frame.payload
                             };
                             if header_block.len().saturating_add(frag.len()) > MAX_HEADER_BLOCK {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "HPACK header block too large"));
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "HPACK header block too large",
+                                ));
                             }
                             header_block.extend_from_slice(frag);
                             let drop_frame = header_drop_to_server;
@@ -742,30 +882,50 @@ where
                                 let headers = hpack.decode(&header_block)?;
                                 {
                                     let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                                    let ended_now = header_drop_to_server || st.is_stream_ended(frame.stream_id);
+                                    let ended_now = header_drop_to_server
+                                        || st.is_stream_ended(frame.stream_id);
                                     if header_end_stream {
-                                        if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
-                                            total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
+                                        if let Some((buf, _, _)) =
+                                            solve_req_bufs.remove(&frame.stream_id)
+                                        {
+                                            total_solve_req_bytes =
+                                                total_solve_req_bytes.saturating_sub(buf.len());
                                         }
                                         st.solve_streams.remove(&frame.stream_id);
                                         st.finish_c2s_stream(frame.stream_id);
                                     } else if ended_now {
-                                        if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
-                                            total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
+                                        if let Some((buf, _, _)) =
+                                            solve_req_bufs.remove(&frame.stream_id)
+                                        {
+                                            total_solve_req_bytes =
+                                                total_solve_req_bytes.saturating_sub(buf.len());
                                         }
                                         st.solve_streams.remove(&frame.stream_id);
-                                    } else if headers.iter().any(|(k, v)| k == b":path" && v == SOLVE_PATH.as_bytes()) {
+                                    } else if headers
+                                        .iter()
+                                        .any(|(k, v)| k == b":path" && v == SOLVE_PATH.as_bytes())
+                                    {
                                         let active_solves = st.solve_streams.len();
                                         if !solve_req_bufs.contains_key(&frame.stream_id)
-                                            && (solve_req_bufs.len() >= MAX_CONCURRENT_SOLVE_STREAMS || active_solves >= MAX_CONCURRENT_SOLVE_STREAMS)
+                                            && (solve_req_bufs.len()
+                                                >= MAX_CONCURRENT_SOLVE_STREAMS
+                                                || active_solves >= MAX_CONCURRENT_SOLVE_STREAMS)
                                         {
-                                            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many concurrent Solve streams"));
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "too many concurrent Solve streams",
+                                            ));
                                         }
-                                        if let Some((old_buf, _, _)) = solve_req_bufs.insert(frame.stream_id, (Vec::new(), 0, 0)) {
-                                            total_solve_req_bytes = total_solve_req_bytes.saturating_sub(old_buf.len());
+                                        if let Some((old_buf, _, _)) = solve_req_bufs
+                                            .insert(frame.stream_id, (Vec::new(), 0, 0))
+                                        {
+                                            total_solve_req_bytes =
+                                                total_solve_req_bytes.saturating_sub(old_buf.len());
                                         }
                                         let init = st.peer_initial_window as i64;
-                                        st.peer_stream_windows.entry(frame.stream_id).or_insert(init);
+                                        st.peer_stream_windows
+                                            .entry(frame.stream_id)
+                                            .or_insert(init);
                                         st.solve_streams.insert(frame.stream_id, None);
                                     }
                                 }
@@ -799,19 +959,27 @@ where
                             };
                             if pre_ended {
                                 if let Some((buf, _, _)) = solve_req_bufs.remove(&sid) {
-                                    total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
+                                    total_solve_req_bytes =
+                                        total_solve_req_bytes.saturating_sub(buf.len());
                                 }
                                 if wire_len > 0 {
                                     let delta = wire_len.min(0x7fff_ffff) as u32;
-                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(0, delta))?;
+                                    write_frame(
+                                        &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                        &window_update_frame(0, delta),
+                                    )?;
                                 }
                                 continue;
                             }
                             let (buf, orig_wire, credited) = solve_req_bufs.get_mut(&sid).unwrap();
                             if buf.len().saturating_add(unpadded.len()) > MAX_SOLVE_REQ_BYTES
-                                || total_solve_req_bytes.saturating_add(unpadded.len()) > MAX_TOTAL_SOLVE_REQ_BYTES
+                                || total_solve_req_bytes.saturating_add(unpadded.len())
+                                    > MAX_TOTAL_SOLVE_REQ_BYTES
                             {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "SolveRequest exceeds limit"));
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "SolveRequest exceeds limit",
+                                ));
                             }
                             buf.extend_from_slice(unpadded);
                             *orig_wire = orig_wire.saturating_add(wire_len);
@@ -827,10 +995,13 @@ where
                                 }
                                 continue;
                             }
-                            let (raw_grpc, orig_len, credited) = solve_req_bufs.remove(&sid).unwrap();
-                            total_solve_req_bytes = total_solve_req_bytes.saturating_sub(raw_grpc.len());
+                            let (raw_grpc, orig_len, credited) =
+                                solve_req_bufs.remove(&sid).unwrap();
+                            total_solve_req_bytes =
+                                total_solve_req_bytes.saturating_sub(raw_grpc.len());
                             let owed_to_client = orig_len.saturating_sub(credited);
-                            let (out_grpc, rewrite_state) = rewrite_grpc_solve_request(&raw_grpc, engine, host_net)?;
+                            let (out_grpc, rewrite_state) =
+                                rewrite_grpc_solve_request(&raw_grpc, engine, host_net)?;
                             let raced_ended = {
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                 if st.is_stream_ended(sid) {
@@ -850,17 +1021,30 @@ where
                             if raced_ended {
                                 if owed_to_client > 0 {
                                     let delta = owed_to_client.min(0x7fff_ffff) as u32;
-                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(0, delta))?;
+                                    write_frame(
+                                        &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                        &window_update_frame(0, delta),
+                                    )?;
                                 }
                                 continue;
                             }
-                            let paced = write_server_data_paced(&client_r, sid, &out_grpc, true, true, Some(owed_to_client))?;
+                            let paced = write_server_data_paced(
+                                &client_r,
+                                sid,
+                                &out_grpc,
+                                true,
+                                true,
+                                Some(owed_to_client),
+                            )?;
                             // If rewriting shrank the payload or the stream ended before
                             // all owed bytes reached `server`, return the remainder to
                             // the client's connection window so long-lived connections never drift.
                             if owed_to_client > paced.sent {
                                 let delta = (owed_to_client - paced.sent).min(0x7fff_ffff) as u32;
-                                write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(0, delta))?;
+                                write_frame(
+                                    &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                    &window_update_frame(0, delta),
+                                )?;
                             }
                         }
                         FRAME_DATA => {
@@ -892,7 +1076,9 @@ where
                                             st.finish_c2s_stream(sid);
                                         }
                                         FastData::Ended
-                                    } else if wire_len <= st.server_max_frame_size && st.peer_conn_window >= wire_len as i64 {
+                                    } else if wire_len <= st.server_max_frame_size
+                                        && st.peer_conn_window >= wire_len as i64
+                                    {
                                         st.peer_conn_window -= wire_len as i64;
                                         if end_stream {
                                             st.finish_c2s_stream(sid);
@@ -905,7 +1091,12 @@ where
                                 match fast {
                                     FastData::Ended => {
                                         let delta = wire_len.min(0x7fff_ffff) as u32;
-                                        write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(0, delta))?;
+                                        write_frame(
+                                            &mut *client_w
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()),
+                                            &window_update_frame(0, delta),
+                                        )?;
                                     }
                                     FastData::SendWhole => {
                                         write_server_frame(&frame)?;
@@ -913,15 +1104,21 @@ where
                                     FastData::Pace => {
                                         let unpadded = unpad_data(frame.flags, &frame.payload)?;
                                         let pad_overhead = wire_len.saturating_sub(unpadded.len());
-                                        let paced = write_server_data_paced(&client_r, sid, unpadded, end_stream, false, None)?;
+                                        let paced = write_server_data_paced(
+                                            &client_r, sid, unpadded, end_stream, false, None,
+                                        )?;
                                         let unsent_conn = wire_len.saturating_sub(paced.sent);
                                         if unsent_conn > 0 {
                                             let delta = unsent_conn.min(0x7fff_ffff) as u32;
-                                            let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
+                                            let mut cw =
+                                                client_w.lock().unwrap_or_else(|e| e.into_inner());
                                             write_frame(&mut *cw, &window_update_frame(0, delta))?;
                                             if !paced.stream_ended && pad_overhead > 0 {
                                                 let sdelta = pad_overhead.min(0x7fff_ffff) as u32;
-                                                write_frame(&mut *cw, &window_update_frame(sid, sdelta))?;
+                                                write_frame(
+                                                    &mut *cw,
+                                                    &window_update_frame(sid, sdelta),
+                                                )?;
                                             }
                                         }
                                     }
@@ -930,7 +1127,8 @@ where
                         }
                         FRAME_RST_STREAM => {
                             if let Some((buf, _, _)) = solve_req_bufs.remove(&frame.stream_id) {
-                                total_solve_req_bytes = total_solve_req_bytes.saturating_sub(buf.len());
+                                total_solve_req_bytes =
+                                    total_solve_req_bytes.saturating_sub(buf.len());
                             }
                             let already_ended = {
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -954,7 +1152,10 @@ where
             if let Err(ref e) = res
                 && !client_r.client_disconnected()
             {
-                let _ = send_goaway(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &e.to_string());
+                let _ = send_goaway(
+                    &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                    &e.to_string(),
+                );
             }
             let _ = server_w.lock().unwrap_or_else(|e| e.into_inner()).take();
             on_client_done();
@@ -972,7 +1173,9 @@ where
                                 let mut notify = false;
                                 for chunk in frame.payload.as_chunks::<6>().0 {
                                     let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                                    let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                                    let val = u32::from_be_bytes([
+                                        chunk[2], chunk[3], chunk[4], chunk[5],
+                                    ]);
                                     match id {
                                         SETTING_INITIAL_WINDOW_SIZE if val <= 0x7fff_ffff => {
                                             let delta = val as i64 - st.peer_initial_window as i64;
@@ -982,8 +1185,12 @@ where
                                             }
                                             notify = true;
                                         }
-                                        SETTING_MAX_FRAME_SIZE if (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff).contains(&(val as usize)) => {
-                                            st.server_max_frame_size = (val as usize).min(MAX_FRAME_LIMIT);
+                                        SETTING_MAX_FRAME_SIZE
+                                            if (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff)
+                                                .contains(&(val as usize)) =>
+                                        {
+                                            st.server_max_frame_size =
+                                                (val as usize).min(MAX_FRAME_LIMIT);
                                         }
                                         _ => {}
                                     }
@@ -992,12 +1199,23 @@ where
                                     cv.notify_all();
                                 }
                             }
-                            write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                            write_frame(
+                                &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                &frame,
+                            )?;
                         }
                         FRAME_WINDOW_UPDATE if frame.payload.len() == 4 => {
-                            let raw_inc = u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]) & 0x7fff_ffff;
+                            let raw_inc = u32::from_be_bytes([
+                                frame.payload[0],
+                                frame.payload[1],
+                                frame.payload[2],
+                                frame.payload[3],
+                            ]) & 0x7fff_ffff;
                             if raw_inc == 0 {
-                                write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                                write_frame(
+                                    &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                    &frame,
+                                )?;
                             } else {
                                 let inc = u64::from(raw_inc);
                                 let forward_inc = {
@@ -1008,10 +1226,14 @@ where
                                         st.absorb_conn_window -= absorb;
                                         inc - absorb
                                     } else {
-                                        if let Some(sw) = st.peer_stream_windows.get_mut(&frame.stream_id) {
+                                        if let Some(sw) =
+                                            st.peer_stream_windows.get_mut(&frame.stream_id)
+                                        {
                                             *sw += inc as i64;
                                         }
-                                        let absorb = if let Some(a) = st.absorb_stream_windows.get_mut(&frame.stream_id) {
+                                        let absorb = if let Some(a) =
+                                            st.absorb_stream_windows.get_mut(&frame.stream_id)
+                                        {
                                             let take = (*a).min(inc);
                                             *a -= take;
                                             if *a == 0 {
@@ -1027,7 +1249,10 @@ where
                                     rem.min(0x7fff_ffff) as u32
                                 };
                                 if forward_inc > 0 {
-                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &window_update_frame(frame.stream_id, forward_inc))?;
+                                    write_frame(
+                                        &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                        &window_update_frame(frame.stream_id, forward_inc),
+                                    )?;
                                 }
                             }
                         }
@@ -1042,14 +1267,21 @@ where
                                     } else {
                                         let data = unpad_data(frame.flags, &frame.payload)?;
                                         if rw.resp_buf.len() + data.len() > MAX_SOLVE_BODY {
-                                            return Err(io::Error::new(io::ErrorKind::InvalidData, "SolveResponse exceeds limit"));
+                                            return Err(io::Error::new(
+                                                io::ErrorKind::InvalidData,
+                                                "SolveResponse exceeds limit",
+                                            ));
                                         }
                                         rw.resp_buf.extend_from_slice(data);
                                         let ready = end_stream || grpc_frame_complete(&rw.resp_buf);
                                         if ready {
                                             rw.resp_rewritten = true;
                                             let orig = std::mem::take(&mut rw.resp_buf);
-                                            let rewritten = rewrite_grpc_solve_response(&orig, &rw.orig_name, rw.session.committed_digest().as_deref())?;
+                                            let rewritten = rewrite_grpc_solve_response(
+                                                &orig,
+                                                &rw.orig_name,
+                                                rw.session.committed_digest().as_deref(),
+                                            )?;
                                             Some(Some((orig.len(), rewritten, end_stream)))
                                         } else {
                                             Some(None)
@@ -1063,11 +1295,19 @@ where
                                 Some(None) => {}
                                 Some(Some((orig_len, rewritten, end))) => {
                                     {
-                                        let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
-                                        write_data_frames(&mut *cw, sid, &rewritten, DEFAULT_MAX_FRAME_SIZE, end)?;
+                                        let mut cw =
+                                            client_w.lock().unwrap_or_else(|e| e.into_inner());
+                                        write_data_frames(
+                                            &mut *cw,
+                                            sid,
+                                            &rewritten,
+                                            DEFAULT_MAX_FRAME_SIZE,
+                                            end,
+                                        )?;
                                     }
                                     if orig_len > rewritten.len() {
-                                        let delta = (orig_len - rewritten.len()).min(0x7fff_ffff) as u32;
+                                        let delta =
+                                            (orig_len - rewritten.len()).min(0x7fff_ffff) as u32;
                                         let _ = write_server_frame(&window_update_frame(0, delta));
                                     }
                                     if end {
@@ -1084,7 +1324,10 @@ where
                                         st.mark_peer_stream_ended(sid);
                                         cv.notify_all();
                                     }
-                                    write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                                    write_frame(
+                                        &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                        &frame,
+                                    )?;
                                 }
                             }
                         }
@@ -1104,7 +1347,13 @@ where
                             };
                             let mut cw = client_w.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(buf) = leftover {
-                                write_data_frames(&mut *cw, sid, &buf, DEFAULT_MAX_FRAME_SIZE, false)?;
+                                write_data_frames(
+                                    &mut *cw,
+                                    sid,
+                                    &buf,
+                                    DEFAULT_MAX_FRAME_SIZE,
+                                    false,
+                                )?;
                             }
                             write_frame(&mut *cw, &frame)?;
                         }
@@ -1115,7 +1364,10 @@ where
                                 st.mark_peer_stream_ended(frame.stream_id);
                                 cv.notify_all();
                             }
-                            write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                            write_frame(
+                                &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                &frame,
+                            )?;
                         }
                         FRAME_GOAWAY if frame.payload.len() >= 8 => {
                             let last_sid = u32::from_be_bytes([
@@ -1135,10 +1387,16 @@ where
                                 st.mark_peer_goaway(if err_code == 0 { last_sid } else { 0 });
                                 cv.notify_all();
                             }
-                            write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                            write_frame(
+                                &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                &frame,
+                            )?;
                         }
                         _ => {
-                            write_frame(&mut *client_w.lock().unwrap_or_else(|e| e.into_inner()), &frame)?;
+                            write_frame(
+                                &mut *client_w.lock().unwrap_or_else(|e| e.into_inner()),
+                                &frame,
+                            )?;
                         }
                     }
                 }
@@ -1161,17 +1419,43 @@ where
     })
 }
 
-fn write_data_frames(w: &mut impl Write, stream_id: u32, data: &[u8], max_frame: usize, end_stream: bool) -> io::Result<()> {
+fn write_data_frames(
+    w: &mut impl Write,
+    stream_id: u32,
+    data: &[u8],
+    max_frame: usize,
+    end_stream: bool,
+) -> io::Result<()> {
     let chunk_size = max_frame.max(1);
     if data.is_empty() {
-        return write_frame(w, &Frame { ty: FRAME_DATA, flags: if end_stream { FLAG_END_STREAM } else { 0 }, stream_id, payload: Vec::new() });
+        return write_frame(
+            w,
+            &Frame {
+                ty: FRAME_DATA,
+                flags: if end_stream { FLAG_END_STREAM } else { 0 },
+                stream_id,
+                payload: Vec::new(),
+            },
+        );
     }
     let total = data.len();
     let mut off = 0;
     while off < total {
         let end = (off + chunk_size).min(total);
-        let flags = if end_stream && end == total { FLAG_END_STREAM } else { 0 };
-        write_frame(w, &Frame { ty: FRAME_DATA, flags, stream_id, payload: data[off..end].to_vec() })?;
+        let flags = if end_stream && end == total {
+            FLAG_END_STREAM
+        } else {
+            0
+        };
+        write_frame(
+            w,
+            &Frame {
+                ty: FRAME_DATA,
+                flags,
+                stream_id,
+                payload: data[off..end].to_vec(),
+            },
+        )?;
         off = end;
     }
     Ok(())
@@ -1182,7 +1466,9 @@ fn grpc_frame_complete(buf: &[u8]) -> bool {
         return false;
     }
     let msg_len = u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]) as usize;
-    5usize.checked_add(msg_len).is_some_and(|need| buf.len() >= need)
+    5usize
+        .checked_add(msg_len)
+        .is_some_and(|need| buf.len() >= need)
 }
 
 // --- `/session` <-> `Control/Session` HTTP/2 bridge --------------------------
@@ -1223,7 +1509,15 @@ where
         let mut settings = Vec::with_capacity(6);
         settings.extend_from_slice(&SETTING_INITIAL_WINDOW_SIZE.to_be_bytes());
         settings.extend_from_slice(&OUR_INITIAL_WINDOW.to_be_bytes());
-        write_frame(&mut *sw, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: settings })?;
+        write_frame(
+            &mut *sw,
+            &Frame {
+                ty: FRAME_SETTINGS,
+                flags: 0,
+                stream_id: 0,
+                payload: settings,
+            },
+        )?;
         write_frame(&mut *sw, &window_update_frame(0, OUR_CONN_WINDOW_INC))?;
 
         // Open stream 1: POST /moby.buildkit.v1.Control/Session
@@ -1247,8 +1541,20 @@ where
             if end == block.len() {
                 flags |= FLAG_END_HEADERS;
             }
-            let ty = if first { FRAME_HEADERS } else { FRAME_CONTINUATION };
-            write_frame(&mut *sw, &Frame { ty, flags, stream_id: 1, payload: block[off..end].to_vec() })?;
+            let ty = if first {
+                FRAME_HEADERS
+            } else {
+                FRAME_CONTINUATION
+            };
+            write_frame(
+                &mut *sw,
+                &Frame {
+                    ty,
+                    flags,
+                    stream_id: 1,
+                    payload: block[off..end].to_vec(),
+                },
+            )?;
             off = end;
             first = false;
         }
@@ -1274,7 +1580,15 @@ where
                     let n = client_r.read(&mut buf)?;
                     if n == 0 {
                         let mut sw = server_w.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = write_frame(&mut *sw, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 1, payload: Vec::new() });
+                        let _ = write_frame(
+                            &mut *sw,
+                            &Frame {
+                                ty: FRAME_DATA,
+                                flags: FLAG_END_STREAM,
+                                stream_id: 1,
+                                payload: Vec::new(),
+                            },
+                        );
                         break;
                     }
                     let grpc_msg = wrap_grpc_message(&encode_bytes_message(&buf[..n]));
@@ -1295,25 +1609,41 @@ where
                                     checked_disconnect = true;
                                     drop(st);
                                     if client_r.client_disconnected() {
-                                        return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client disconnected"));
+                                        return Err(io::Error::new(
+                                            io::ErrorKind::BrokenPipe,
+                                            "client disconnected",
+                                        ));
                                     }
                                     st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                     continue;
                                 }
-                                let (next_st, timed_out) = cv.wait_timeout(st, FLOW_WAIT_SLICE).unwrap_or_else(|e| e.into_inner());
+                                let (next_st, timed_out) = cv
+                                    .wait_timeout(st, FLOW_WAIT_SLICE)
+                                    .unwrap_or_else(|e| e.into_inner());
                                 st = next_st;
                                 if timed_out.timed_out() {
                                     checked_disconnect = false;
                                 }
                             }
                             let avail = st.peer_conn_window.min(st.peer_stream_window) as usize;
-                            let take = (grpc_msg.len() - off).min(st.peer_max_frame_size).min(avail).max(1);
+                            let take = (grpc_msg.len() - off)
+                                .min(st.peer_max_frame_size)
+                                .min(avail)
+                                .max(1);
                             st.peer_conn_window -= take as i64;
                             st.peer_stream_window -= take as i64;
                             take
                         };
                         let mut sw = server_w.lock().unwrap_or_else(|e| e.into_inner());
-                        write_frame(&mut *sw, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 1, payload: grpc_msg[off..off + allowed].to_vec() })?;
+                        write_frame(
+                            &mut *sw,
+                            &Frame {
+                                ty: FRAME_DATA,
+                                flags: 0,
+                                stream_id: 1,
+                                payload: grpc_msg[off..off + allowed].to_vec(),
+                            },
+                        )?;
                         off += allowed;
                     }
                 }
@@ -1324,7 +1654,12 @@ where
                 // waiting for BuildKit after an abrupt client disconnect.
                 let _ = write_frame(
                     &mut *server_w.lock().unwrap_or_else(|e| e.into_inner()),
-                    &Frame { ty: FRAME_RST_STREAM, flags: 0, stream_id: 1, payload: 8u32.to_be_bytes().to_vec() },
+                    &Frame {
+                        ty: FRAME_RST_STREAM,
+                        flags: 0,
+                        stream_id: 1,
+                        payload: 8u32.to_be_bytes().to_vec(),
+                    },
                 );
                 on_client_abort();
             }
@@ -1344,7 +1679,9 @@ where
                                 let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                                 for chunk in frame.payload.as_chunks::<6>().0 {
                                     let id = u16::from_be_bytes([chunk[0], chunk[1]]);
-                                    let val = u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]);
+                                    let val = u32::from_be_bytes([
+                                        chunk[2], chunk[3], chunk[4], chunk[5],
+                                    ]);
                                     match id {
                                         SETTING_INITIAL_WINDOW_SIZE => {
                                             let delta = val as i64 - st.peer_initial_window as i64;
@@ -1352,22 +1689,47 @@ where
                                             st.peer_stream_window += delta;
                                             cv.notify_all();
                                         }
-                                        SETTING_MAX_FRAME_SIZE if (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff).contains(&(val as usize)) => {
-                                            st.peer_max_frame_size = (val as usize).min(MAX_FRAME_LIMIT);
+                                        SETTING_MAX_FRAME_SIZE
+                                            if (DEFAULT_MAX_FRAME_SIZE..=0x00ff_ffff)
+                                                .contains(&(val as usize)) =>
+                                        {
+                                            st.peer_max_frame_size =
+                                                (val as usize).min(MAX_FRAME_LIMIT);
                                         }
                                         _ => {}
                                     }
                                 }
                             }
                             let mut sw = server_w.lock().unwrap_or_else(|e| e.into_inner());
-                            write_frame(&mut *sw, &Frame { ty: FRAME_SETTINGS, flags: FLAG_ACK, stream_id: 0, payload: Vec::new() })?;
+                            write_frame(
+                                &mut *sw,
+                                &Frame {
+                                    ty: FRAME_SETTINGS,
+                                    flags: FLAG_ACK,
+                                    stream_id: 0,
+                                    payload: Vec::new(),
+                                },
+                            )?;
                         }
                         FRAME_PING if frame.flags & FLAG_ACK == 0 && frame.payload.len() == 8 => {
                             let mut sw = server_w.lock().unwrap_or_else(|e| e.into_inner());
-                            write_frame(&mut *sw, &Frame { ty: FRAME_PING, flags: FLAG_ACK, stream_id: 0, payload: frame.payload })?;
+                            write_frame(
+                                &mut *sw,
+                                &Frame {
+                                    ty: FRAME_PING,
+                                    flags: FLAG_ACK,
+                                    stream_id: 0,
+                                    payload: frame.payload,
+                                },
+                            )?;
                         }
                         FRAME_WINDOW_UPDATE if frame.payload.len() == 4 => {
-                            let inc = (u32::from_be_bytes([frame.payload[0], frame.payload[1], frame.payload[2], frame.payload[3]]) & 0x7fff_ffff) as i64;
+                            let inc = (u32::from_be_bytes([
+                                frame.payload[0],
+                                frame.payload[1],
+                                frame.payload[2],
+                                frame.payload[3],
+                            ]) & 0x7fff_ffff) as i64;
                             let (mu, cv) = &flow;
                             let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                             if frame.stream_id == 0 {
@@ -1389,21 +1751,39 @@ where
                                 write_frame(&mut *sw, &window_update_frame(1, inc))?;
                             }
                             let data = unpad_data(frame.flags, &frame.payload)?;
-                            if deframer.len().saturating_add(data.len()) > MAX_FRAME_LIMIT + 65_536 {
-                                return Err(io::Error::new(io::ErrorKind::InvalidData, "session deframer buffer exceeded"));
+                            if deframer.len().saturating_add(data.len()) > MAX_FRAME_LIMIT + 65_536
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "session deframer buffer exceeded",
+                                ));
                             }
                             deframer.extend_from_slice(data);
                             while deframer.len() >= 5 {
                                 let compressed = deframer[0];
                                 if compressed != 0 {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed session gRPC message unsupported"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "compressed session gRPC message unsupported",
+                                    ));
                                 }
-                                let msg_len = u32::from_be_bytes([deframer[1], deframer[2], deframer[3], deframer[4]]) as usize;
+                                let msg_len = u32::from_be_bytes([
+                                    deframer[1],
+                                    deframer[2],
+                                    deframer[3],
+                                    deframer[4],
+                                ]) as usize;
                                 if msg_len > MAX_FRAME_LIMIT {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "session gRPC message too large"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "session gRPC message too large",
+                                    ));
                                 }
                                 let Some(total) = 5usize.checked_add(msg_len) else {
-                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "session gRPC message length overflow"));
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "session gRPC message length overflow",
+                                    ));
                                 };
                                 if deframer.len() < total {
                                     break;
@@ -1419,7 +1799,11 @@ where
                                 break;
                             }
                         }
-                        FRAME_HEADERS if frame.stream_id == 1 && frame.flags & FLAG_END_STREAM != 0 => break,
+                        FRAME_HEADERS
+                            if frame.stream_id == 1 && frame.flags & FLAG_END_STREAM != 0 =>
+                        {
+                            break;
+                        }
                         FRAME_RST_STREAM if frame.stream_id == 1 => break,
                         FRAME_GOAWAY => break,
                         _ => {}
@@ -1456,7 +1840,11 @@ fn wrap_grpc_frame(flag: u8, msg: &[u8]) -> Vec<u8> {
     out
 }
 
-fn rewrite_grpc_solve_request(raw_grpc: &[u8], engine: &Arc<Engine>, host_net: bool) -> io::Result<(Vec<u8>, Option<SolveRewrite>)> {
+fn rewrite_grpc_solve_request(
+    raw_grpc: &[u8],
+    engine: &Arc<Engine>,
+    host_net: bool,
+) -> io::Result<(Vec<u8>, Option<SolveRewrite>)> {
     if raw_grpc.len() < 5 || raw_grpc[0] > 1 {
         return Ok((raw_grpc.to_vec(), None));
     }
@@ -1471,7 +1859,10 @@ fn rewrite_grpc_solve_request(raw_grpc: &[u8], engine: &Arc<Engine>, host_net: b
             .take((MAX_SOLVE_REQ_BYTES + 1) as u64)
             .read_to_end(&mut decoded)?;
         if decoded.len() > MAX_SOLVE_REQ_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "decompressed SolveRequest exceeds limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed SolveRequest exceeds limit",
+            ));
         }
         decoded
     } else {
@@ -1488,7 +1879,11 @@ fn rewrite_grpc_solve_request(raw_grpc: &[u8], engine: &Arc<Engine>, host_net: b
     Ok((out, state))
 }
 
-fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_digest: Option<&str>) -> io::Result<Vec<u8>> {
+fn rewrite_grpc_solve_response(
+    raw_grpc: &[u8],
+    orig_name: &str,
+    committed_digest: Option<&str>,
+) -> io::Result<Vec<u8>> {
     if raw_grpc.len() < 5 || raw_grpc[0] > 1 {
         return Ok(raw_grpc.to_vec());
     }
@@ -1503,7 +1898,10 @@ fn rewrite_grpc_solve_response(raw_grpc: &[u8], orig_name: &str, committed_diges
             .take((MAX_SOLVE_REQ_BYTES + 1) as u64)
             .read_to_end(&mut decoded)?;
         if decoded.len() > MAX_SOLVE_REQ_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "decompressed SolveResponse exceeds limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed SolveResponse exceeds limit",
+            ));
         }
         decoded
     } else {
@@ -1531,9 +1929,17 @@ fn parse_export_tags(name: &str) -> io::Result<Vec<String>> {
     let mut tags = Vec::new();
     let mut seen = HashSet::new();
     for part in name.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        let r = Reference::parse(part).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid image name {part:?}: {e}")))?;
+        let r = Reference::parse(part).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid image name {part:?}: {e}"),
+            )
+        })?;
         if r.is_digest() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid image tag {part:?}: digest reference")));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid image tag {part:?}: digest reference"),
+            ));
         }
         let short = r.short();
         if seen.insert(short.clone()) {
@@ -1558,13 +1964,29 @@ fn rewrite_exporter(
     if exp.ty != "moby" {
         return Ok(exp);
     }
-    let push = exp.attrs.iter().rev().find(|(k, _)| k == "push").is_some_and(|(_, v)| parse_go_bool(v));
+    let push = exp
+        .attrs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "push")
+        .is_some_and(|(_, v)| parse_go_bool(v));
     if push {
         exp.ty = "image".to_owned();
-        exp.attrs.retain(|(k, _)| !matches!(k.as_str(), "unpack" | "dangling-name-prefix" | "name-canonical" | "store"));
+        exp.attrs.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "unpack" | "dangling-name-prefix" | "name-canonical" | "store"
+            )
+        });
         return Ok(exp);
     }
-    let orig_name = exp.attrs.iter().rev().find(|(k, _)| k == "name").map(|(_, v)| v.clone()).unwrap_or_default();
+    let orig_name = exp
+        .attrs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "name")
+        .map(|(_, v)| v.clone())
+        .unwrap_or_default();
     let target_tags = parse_export_tags(&orig_name)?;
     let endpoint = mirror::upload_endpoint(engine, host_net)
         .ok_or_else(|| io::Error::other("Kiri's build image mirror is not running"))?;
@@ -1582,14 +2004,26 @@ fn rewrite_exporter(
     } else {
         let session = LoadSession::new(engine.clone(), target_tags);
         let r = session.repo_ref(&endpoint);
-        *load_state = Some(SolveRewrite { session, orig_name, resp_buf: Vec::new(), resp_rewritten: false });
+        *load_state = Some(SolveRewrite {
+            session,
+            orig_name,
+            resp_buf: Vec::new(),
+            resp_rewritten: false,
+        });
         r
     };
     exp.ty = "image".to_owned();
     exp.attrs.retain(|(k, _)| {
         !matches!(
             k.as_str(),
-            "name" | "push" | "registry.insecure" | "unpack" | "push-by-digest" | "dangling-name-prefix" | "name-canonical" | "store"
+            "name"
+                | "push"
+                | "registry.insecure"
+                | "unpack"
+                | "push-by-digest"
+                | "dangling-name-prefix"
+                | "name-canonical"
+                | "store"
         )
     });
     exp.attrs.push(("name".to_owned(), mirror_ref));
@@ -1599,7 +2033,11 @@ fn rewrite_exporter(
 
 /// Rewrites `moby` exporters inside a protobuf-encoded `SolveRequest`, keeping
 /// every other field byte-for-byte untouched.
-fn rewrite_solve_request(msg: &[u8], engine: &Arc<Engine>, host_net: bool) -> io::Result<(Vec<u8>, Option<SolveRewrite>)> {
+fn rewrite_solve_request(
+    msg: &[u8],
+    engine: &Arc<Engine>,
+    host_net: bool,
+) -> io::Result<(Vec<u8>, Option<SolveRewrite>)> {
     let fields = pb_split_fields(msg)?;
     let mut has_exporters = false;
     let mut has_moby = false;
@@ -1642,7 +2080,15 @@ fn rewrite_solve_request(msg: &[u8], engine: &Arc<Engine>, host_net: bool) -> io
         if has_exporters {
             new_exporters.first().cloned()
         } else {
-            Some(rewrite_exporter(ExporterSpec { ty: dep_type, attrs: dep_attrs }, engine, host_net, &mut load_state)?)
+            Some(rewrite_exporter(
+                ExporterSpec {
+                    ty: dep_type,
+                    attrs: dep_attrs,
+                },
+                engine,
+                host_net,
+                &mut load_state,
+            )?)
         }
     } else {
         None
@@ -1671,7 +2117,11 @@ fn rewrite_solve_request(msg: &[u8], engine: &Arc<Engine>, host_net: bool) -> io
 /// Rewrites `SolveResponse.ExporterResponse` so `image.name` names the target
 /// tag(s) (never the internal mirror URL) and `containerimage.digest` carries
 /// the stored image's ID (`config_digest`).
-fn rewrite_solve_response(msg: &[u8], orig_name: &str, committed_digest: Option<&str>) -> io::Result<Vec<u8>> {
+fn rewrite_solve_response(
+    msg: &[u8],
+    orig_name: &str,
+    committed_digest: Option<&str>,
+) -> io::Result<Vec<u8>> {
     let fields = pb_split_fields(msg)?;
     let mut out = Vec::with_capacity(msg.len() + 64);
     let mut saw_digest = false;
@@ -1717,7 +2167,9 @@ fn pb_read_varint(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
     let mut val = 0u64;
     let mut shift = 0u32;
     loop {
-        let &b = buf.get(*pos).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated protobuf varint"))?;
+        let &b = buf.get(*pos).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated protobuf varint")
+        })?;
         *pos += 1;
         val |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
@@ -1725,7 +2177,10 @@ fn pb_read_varint(buf: &[u8], pos: &mut usize) -> io::Result<u64> {
         }
         shift += 7;
         if shift >= 64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "protobuf varint overflow"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "protobuf varint overflow",
+            ));
         }
     }
 }
@@ -1753,7 +2208,10 @@ fn pb_split_fields(buf: &[u8]) -> io::Result<Vec<RawField<'_>>> {
         let num = (tag >> 3) as u32;
         let wire = (tag & 7) as u8;
         if num == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid protobuf field 0"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid protobuf field 0",
+            ));
         }
         let val = match wire {
             0 => {
@@ -1762,27 +2220,55 @@ fn pb_split_fields(buf: &[u8]) -> io::Result<Vec<RawField<'_>>> {
                 &buf[s..pos]
             }
             1 => {
-                let end = pos.checked_add(8).filter(|e| *e <= buf.len()).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated fixed64"))?;
+                let end = pos
+                    .checked_add(8)
+                    .filter(|e| *e <= buf.len())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "truncated fixed64")
+                    })?;
                 let v = &buf[pos..end];
                 pos = end;
                 v
             }
             2 => {
                 let len = pb_read_varint(buf, &mut pos)? as usize;
-                let end = pos.checked_add(len).filter(|e| *e <= buf.len()).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated length-delimited field"))?;
+                let end = pos
+                    .checked_add(len)
+                    .filter(|e| *e <= buf.len())
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "truncated length-delimited field",
+                        )
+                    })?;
                 let v = &buf[pos..end];
                 pos = end;
                 v
             }
             5 => {
-                let end = pos.checked_add(4).filter(|e| *e <= buf.len()).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated fixed32"))?;
+                let end = pos
+                    .checked_add(4)
+                    .filter(|e| *e <= buf.len())
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::UnexpectedEof, "truncated fixed32")
+                    })?;
                 let v = &buf[pos..end];
                 pos = end;
                 v
             }
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("unsupported protobuf wire type {wire}"))),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported protobuf wire type {wire}"),
+                ));
+            }
         };
-        out.push(RawField { num, wire, raw: &buf[start..pos], val });
+        out.push(RawField {
+            num,
+            wire,
+            raw: &buf[start..pos],
+            val,
+        });
     }
     Ok(out)
 }
@@ -1955,22 +2441,16 @@ const STATIC_TABLE: [(&str, &str); 61] = [
 
 /// RFC 7541 Appendix B canonical Huffman code bit lengths (symbols 0..=255).
 const HUFFMAN_LEN: [u8; 256] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
-    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-    6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
-    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
-    13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
-    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
-    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
-    6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
-    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
-    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
-    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
-    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
-    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
-    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
-    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
-    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6, 5, 5,
+    5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6, 15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6,
+    6, 5, 6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22,
+    23, 23, 23, 23, 23, 24, 23, 24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22,
+    21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20,
+    22, 22, 22, 23, 22, 22, 23, 26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19,
+    21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22,
+    22, 25, 25, 24, 24, 26, 23, 26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
 ];
 
 #[derive(Clone, Copy)]
@@ -1982,9 +2462,16 @@ struct HuffNode {
 fn huffman_trie() -> &'static [HuffNode] {
     static TRIE: OnceLock<Vec<HuffNode>> = OnceLock::new();
     TRIE.get_or_init(|| {
-        let mut syms: Vec<(u8, u8)> = HUFFMAN_LEN.iter().enumerate().map(|(s, &len)| (len, s as u8)).collect();
+        let mut syms: Vec<(u8, u8)> = HUFFMAN_LEN
+            .iter()
+            .enumerate()
+            .map(|(s, &len)| (len, s as u8))
+            .collect();
         syms.sort_unstable();
-        let mut nodes = vec![HuffNode { child: [0, 0], sym: None }];
+        let mut nodes = vec![HuffNode {
+            child: [0, 0],
+            sym: None,
+        }];
         let mut code = 0u32;
         let mut prev_len = 0u8;
         for (len, sym) in syms {
@@ -1998,7 +2485,10 @@ fn huffman_trie() -> &'static [HuffNode] {
                 let next = nodes[cur].child[bit] as usize;
                 if next == 0 {
                     let id = nodes.len() as u16;
-                    nodes.push(HuffNode { child: [0, 0], sym: None });
+                    nodes.push(HuffNode {
+                        child: [0, 0],
+                        sym: None,
+                    });
                     nodes[cur].child[bit] = id;
                     cur = id as usize;
                 } else {
@@ -2022,14 +2512,20 @@ fn huffman_decode(src: &[u8]) -> io::Result<Vec<u8>> {
             let bit = ((byte >> bit_i) & 1) as usize;
             let next = trie[cur].child[bit] as usize;
             if next == 0 {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HPACK Huffman code"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid HPACK Huffman code",
+                ));
             }
             cur = next;
             pending_bits += 1;
             all_ones &= bit == 1;
             if let Some(sym) = trie[cur].sym {
                 if out.len() >= MAX_DECODED_HEADERS {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "HPACK Huffman string too large"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "HPACK Huffman string too large",
+                    ));
                 }
                 out.push(sym);
                 cur = 0;
@@ -2039,7 +2535,10 @@ fn huffman_decode(src: &[u8]) -> io::Result<Vec<u8>> {
         }
     }
     if cur != 0 && (pending_bits > 7 || !all_ones) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HPACK Huffman padding"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid HPACK Huffman padding",
+        ));
     }
     Ok(out)
 }
@@ -2052,12 +2551,19 @@ struct HpackDecoder {
 
 impl HpackDecoder {
     fn new() -> HpackDecoder {
-        HpackDecoder { dynamic: VecDeque::new(), size: 0, max_size: 4096 }
+        HpackDecoder {
+            dynamic: VecDeque::new(),
+            size: 0,
+            max_size: 4096,
+        }
     }
 
     fn set_max_size(&mut self, max_size: usize) -> io::Result<()> {
         if max_size > MAX_HPACK_TABLE_SIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HPACK dynamic table size exceeds limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HPACK dynamic table size exceeds limit",
+            ));
         }
         self.max_size = max_size;
         while self.size > self.max_size {
@@ -2097,24 +2603,33 @@ impl HpackDecoder {
             return Ok((k.as_bytes().to_vec(), v.as_bytes().to_vec()));
         }
         let dyn_idx = idx - STATIC_TABLE.len() - 1;
-        self.dynamic
-            .get(dyn_idx)
-            .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("HPACK index {idx} out of range")))
+        self.dynamic.get(dyn_idx).cloned().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("HPACK index {idx} out of range"),
+            )
+        })
     }
 
     fn decode(&mut self, block: &[u8]) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut pos = 0;
         let mut out = Vec::new();
         let mut decoded_bytes = 0usize;
-        let mut push = |out: &mut Vec<(Vec<u8>, Vec<u8>)>, k: Vec<u8>, v: Vec<u8>| -> io::Result<()> {
-            decoded_bytes = decoded_bytes.saturating_add(k.len()).saturating_add(v.len()).saturating_add(32);
-            if decoded_bytes > MAX_DECODED_HEADERS {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "decoded HPACK headers exceed limit"));
-            }
-            out.push((k, v));
-            Ok(())
-        };
+        let mut push =
+            |out: &mut Vec<(Vec<u8>, Vec<u8>)>, k: Vec<u8>, v: Vec<u8>| -> io::Result<()> {
+                decoded_bytes = decoded_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.len())
+                    .saturating_add(32);
+                if decoded_bytes > MAX_DECODED_HEADERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decoded HPACK headers exceed limit",
+                    ));
+                }
+                out.push((k, v));
+                Ok(())
+            };
         while pos < block.len() {
             let b = block[pos];
             if b & 0x80 != 0 {
@@ -2123,7 +2638,11 @@ impl HpackDecoder {
                 push(&mut out, k, v)?;
             } else if b & 0xc0 == 0x40 {
                 let idx = decode_int(block, &mut pos, 6)?;
-                let name = if idx == 0 { decode_str(block, &mut pos)? } else { self.lookup(idx)?.0 };
+                let name = if idx == 0 {
+                    decode_str(block, &mut pos)?
+                } else {
+                    self.lookup(idx)?.0
+                };
                 let val = decode_str(block, &mut pos)?;
                 self.insert(name.clone(), val.clone());
                 push(&mut out, name, val)?;
@@ -2132,7 +2651,11 @@ impl HpackDecoder {
                 self.set_max_size(new_max)?;
             } else {
                 let idx = decode_int(block, &mut pos, 4)?;
-                let name = if idx == 0 { decode_str(block, &mut pos)? } else { self.lookup(idx)?.0 };
+                let name = if idx == 0 {
+                    decode_str(block, &mut pos)?
+                } else {
+                    self.lookup(idx)?.0
+                };
                 let val = decode_str(block, &mut pos)?;
                 push(&mut out, name, val)?;
             }
@@ -2142,7 +2665,9 @@ impl HpackDecoder {
 }
 
 fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> io::Result<usize> {
-    let &first = buf.get(*pos).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK int"))?;
+    let &first = buf
+        .get(*pos)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK int"))?;
     *pos += 1;
     let mask = (1u8 << prefix_bits) - 1;
     let mut val = usize::from(first & mask);
@@ -2151,30 +2676,48 @@ fn decode_int(buf: &[u8], pos: &mut usize, prefix_bits: u8) -> io::Result<usize>
     }
     let mut shift = 0u32;
     loop {
-        let &b = buf.get(*pos).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK int"))?;
+        let &b = buf
+            .get(*pos)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK int"))?;
         *pos += 1;
         let add = usize::from(b & 0x7f)
             .checked_shl(shift)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"))?;
-        val = val.checked_add(add).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"))?;
+        val = val
+            .checked_add(add)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"))?;
         if b & 0x80 == 0 {
             return Ok(val);
         }
         shift += 7;
         if shift >= usize::BITS {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "HPACK int overflow"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HPACK int overflow",
+            ));
         }
     }
 }
 
 fn decode_str(buf: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
-    let &first = buf.get(*pos).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK string"))?;
+    let &first = buf
+        .get(*pos)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK string"))?;
     let huffman = first & 0x80 != 0;
     let len = decode_int(buf, pos, 7)?;
-    let end = pos.checked_add(len).filter(|e| *e <= buf.len()).ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK string bytes"))?;
+    let end = pos
+        .checked_add(len)
+        .filter(|e| *e <= buf.len())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HPACK string bytes")
+        })?;
     let raw = &buf[*pos..end];
     *pos = end;
-    if huffman { huffman_decode(raw) } else { Ok(raw.to_vec()) }
+    if huffman {
+        huffman_decode(raw)
+    } else {
+        Ok(raw.to_vec())
+    }
 }
 
 #[cfg(test)]
@@ -2198,7 +2741,8 @@ mod tests {
         // RFC 7541 Appendix C.4.1: Huffman-encoded `:authority: www.example.com`,
         // indexed `:method: GET`, `:scheme: http`, `:path: /`.
         let block1: &[u8] = &[
-            0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab, 0x90, 0xf4, 0xff,
+            0x82, 0x86, 0x84, 0x41, 0x8c, 0xf1, 0xe3, 0xc2, 0xe5, 0xf2, 0x3a, 0x6b, 0xa0, 0xab,
+            0x90, 0xf4, 0xff,
         ];
         let mut dec = HpackDecoder::new();
         let h1 = dec.decode(block1).unwrap();
@@ -2213,12 +2757,18 @@ mod tests {
         );
         // RFC 7541 Appendix C.4.2: reuses dynamic entry 62 (`:authority: www.example.com`)
         // and adds `cache-control: no-cache`.
-        let block2: &[u8] = &[0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf];
+        let block2: &[u8] = &[
+            0x82, 0x86, 0x84, 0xbe, 0x58, 0x86, 0xa8, 0xeb, 0x10, 0x64, 0x9c, 0xbf,
+        ];
         let h2 = dec.decode(block2).unwrap();
         assert_eq!(h2[3], (b":authority".to_vec(), b"www.example.com".to_vec()));
         assert_eq!(h2[4], (b"cache-control".to_vec(), b"no-cache".to_vec()));
         // Round-trip our literal encoder for gRPC paths.
-        let enc = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
+        let enc = hpack_encode_literal(&[
+            (":method", "POST"),
+            (":path", SOLVE_PATH),
+            ("content-type", "application/grpc"),
+        ]);
         let h3 = dec.decode(&enc).unwrap();
         assert_eq!(h3[1], (b":path".to_vec(), SOLVE_PATH.as_bytes().to_vec()));
     }
@@ -2232,14 +2782,22 @@ mod tests {
         let mut req = Vec::new();
         pb_write_string(&mut req, 1, "ref-abc");
         pb_write_string(&mut req, 3, "moby");
-        pb_write_map_entry(&mut req, 4, "name", "docker.io/library/probe-incontainer:latest");
+        pb_write_map_entry(
+            &mut req,
+            4,
+            "name",
+            "docker.io/library/probe-incontainer:latest",
+        );
         pb_write_map_entry(&mut req, 4, "unpack", "true");
         pb_write_string(&mut req, 5, "sess-123");
         pb_write_string(&mut req, 6, "dockerfile.v0");
         let exp = pb_encode_exporter(&ExporterSpec {
             ty: "moby".into(),
             attrs: vec![
-                ("name".into(), "docker.io/library/probe-incontainer:latest".into()),
+                (
+                    "name".into(),
+                    "docker.io/library/probe-incontainer:latest".into(),
+                ),
                 ("unpack".into(), "true".into()),
                 ("annotation.foo".into(), "bar".into()),
             ],
@@ -2248,57 +2806,126 @@ mod tests {
 
         let (rewritten, state) = rewrite_solve_request(&req, &engine, false).unwrap();
         let state = state.expect("moby exporter triggers local LoadSession");
-        assert_eq!(state.orig_name, "docker.io/library/probe-incontainer:latest");
+        assert_eq!(
+            state.orig_name,
+            "docker.io/library/probe-incontainer:latest"
+        );
 
         let fields = pb_split_fields(&rewritten).unwrap();
         // Non-exporter fields stayed intact.
         assert!(fields.iter().any(|f| f.num == 1 && f.val == b"ref-abc"));
         assert!(fields.iter().any(|f| f.num == 5 && f.val == b"sess-123"));
-        assert!(fields.iter().any(|f| f.num == 6 && f.val == b"dockerfile.v0"));
+        assert!(
+            fields
+                .iter()
+                .any(|f| f.num == 6 && f.val == b"dockerfile.v0")
+        );
         // Exporters[0] became image + push=true + mirror URL, without moby-only unpack.
         let exp_field = fields.iter().find(|f| f.num == 13).unwrap();
         let decoded = pb_decode_exporter(exp_field.val).unwrap();
         assert_eq!(decoded.ty, "image");
-        assert!(decoded.attrs.iter().any(|(k, v)| k == "push" && v == "true"));
+        assert!(
+            decoded
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "push" && v == "true")
+        );
         assert!(!decoded.attrs.iter().any(|(k, _)| k == "registry.insecure"));
-        assert!(decoded.attrs.iter().any(|(k, v)| k == "annotation.foo" && v == "bar"));
+        assert!(
+            decoded
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "annotation.foo" && v == "bar")
+        );
         assert!(!decoded.attrs.iter().any(|(k, _)| k == "unpack"));
-        let target_name = decoded.attrs.iter().find(|(k, _)| k == "name").map(|(_, v)| v.as_str()).unwrap();
-        assert!(target_name.contains("/load/") && target_name.ends_with("/image:out"), "{target_name}");
+        let target_name = decoded
+            .attrs
+            .iter()
+            .find(|(k, _)| k == "name")
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert!(
+            target_name.contains("/load/") && target_name.ends_with("/image:out"),
+            "{target_name}"
+        );
 
         // SolveResponse rewrite restores original name and swaps digest to config_digest.
         let mut resp = Vec::new();
         pb_write_map_entry(&mut resp, 1, "image.name", target_name);
         pb_write_map_entry(&mut resp, 1, "containerimage.digest", "sha256:manifest000");
-        pb_write_map_entry(&mut resp, 1, "containerimage.config.digest", "sha256:config111");
-        let fixed = rewrite_solve_response(&resp, &state.orig_name, Some("sha256:config111")).unwrap();
+        pb_write_map_entry(
+            &mut resp,
+            1,
+            "containerimage.config.digest",
+            "sha256:config111",
+        );
+        let fixed =
+            rewrite_solve_response(&resp, &state.orig_name, Some("sha256:config111")).unwrap();
         let resp_map: HashMap<String, String> = pb_split_fields(&fixed)
             .unwrap()
             .into_iter()
             .filter(|f| f.num == 1)
             .map(|f| pb_decode_map_entry(f.val).unwrap())
             .collect();
-        assert_eq!(resp_map.get("image.name").map(String::as_str), Some("docker.io/library/probe-incontainer:latest"));
-        assert_eq!(resp_map.get("containerimage.digest").map(String::as_str), Some("sha256:config111"));
-        assert_eq!(resp_map.get("containerimage.config.digest").map(String::as_str), Some("sha256:config111"));
+        assert_eq!(
+            resp_map.get("image.name").map(String::as_str),
+            Some("docker.io/library/probe-incontainer:latest")
+        );
+        assert_eq!(
+            resp_map.get("containerimage.digest").map(String::as_str),
+            Some("sha256:config111")
+        );
+        assert_eq!(
+            resp_map
+                .get("containerimage.config.digest")
+                .map(String::as_str),
+            Some("sha256:config111")
+        );
 
         // Moby exporter with push=true rewrites to image exporter keeping the real registry target.
         let mut push_req = Vec::new();
         let push_exp = pb_encode_exporter(&ExporterSpec {
             ty: "moby".into(),
-            attrs: vec![("name".into(), "localhost:5000/app:1".into()), ("push".into(), "true".into())],
+            attrs: vec![
+                ("name".into(), "localhost:5000/app:1".into()),
+                ("push".into(), "true".into()),
+            ],
         });
         pb_write_bytes(&mut push_req, 13, &push_exp);
         let (push_out, push_state) = rewrite_solve_request(&push_req, &engine, false).unwrap();
-        assert!(push_state.is_none(), "direct push does not register a local LoadSession");
-        let push_decoded = pb_decode_exporter(pb_split_fields(&push_out).unwrap().iter().find(|f| f.num == 13).unwrap().val).unwrap();
+        assert!(
+            push_state.is_none(),
+            "direct push does not register a local LoadSession"
+        );
+        let push_decoded = pb_decode_exporter(
+            pb_split_fields(&push_out)
+                .unwrap()
+                .iter()
+                .find(|f| f.num == 13)
+                .unwrap()
+                .val,
+        )
+        .unwrap();
         assert_eq!(push_decoded.ty, "image");
-        assert!(push_decoded.attrs.iter().any(|(k, v)| k == "name" && v == "localhost:5000/app:1"));
-        assert!(push_decoded.attrs.iter().any(|(k, v)| k == "push" && v == "true"));
+        assert!(
+            push_decoded
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "name" && v == "localhost:5000/app:1")
+        );
+        assert!(
+            push_decoded
+                .attrs
+                .iter()
+                .any(|(k, v)| k == "push" && v == "true")
+        );
 
         // Non-moby exporter (`local`) passes through untouched.
         let mut local_req = Vec::new();
-        let local_exp = pb_encode_exporter(&ExporterSpec { ty: "local".into(), attrs: vec![("dest".into(), "/out".into())] });
+        let local_exp = pb_encode_exporter(&ExporterSpec {
+            ty: "local".into(),
+            attrs: vec![("dest".into(), "/out".into())],
+        });
         pb_write_bytes(&mut local_req, 13, &local_exp);
         let (local_out, local_state) = rewrite_solve_request(&local_req, &engine, false).unwrap();
         assert!(local_state.is_none());
@@ -2326,10 +2953,41 @@ mod tests {
         );
         let mut c2p = Vec::new();
         c2p.extend_from_slice(H2_PREFACE);
-        write_frame(&mut c2p, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
-        let hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
-        write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: hdr }).unwrap();
-        write_frame(&mut c2p, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 1, payload: wrap_grpc_message(&solve_req) }).unwrap();
+        write_frame(
+            &mut c2p,
+            &Frame {
+                ty: FRAME_SETTINGS,
+                flags: 0,
+                stream_id: 0,
+                payload: Vec::new(),
+            },
+        )
+        .unwrap();
+        let hdr = hpack_encode_literal(&[
+            (":method", "POST"),
+            (":path", SOLVE_PATH),
+            ("content-type", "application/grpc"),
+        ]);
+        write_frame(
+            &mut c2p,
+            &Frame {
+                ty: FRAME_HEADERS,
+                flags: FLAG_END_HEADERS,
+                stream_id: 1,
+                payload: hdr,
+            },
+        )
+        .unwrap();
+        write_frame(
+            &mut c2p,
+            &Frame {
+                ty: FRAME_DATA,
+                flags: FLAG_END_STREAM,
+                stream_id: 1,
+                payload: wrap_grpc_message(&solve_req),
+            },
+        )
+        .unwrap();
 
         // Pair sockets so fake buildkitd receives the rewritten SolveRequest, then replies SolveResponse.
         let (mut fake_srv_r, fake_srv_w) = UnixStream::pair().unwrap();
@@ -2354,7 +3012,13 @@ mod tests {
             let fields = pb_split_fields(&got_req[5..]).unwrap();
             let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
             assert_eq!(exp.ty, "image");
-            let mirror_name = exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1.clone();
+            let mirror_name = exp
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "name")
+                .unwrap()
+                .1
+                .clone();
             assert!(mirror_name.contains("/load/") && mirror_name.ends_with("/image:out"));
 
             // Reply with SolveResponse carrying the internal mirror name.
@@ -2362,9 +3026,36 @@ mod tests {
             pb_write_map_entry(&mut resp_pb, 1, "image.name", &mirror_name);
             pb_write_map_entry(&mut resp_pb, 1, "containerimage.digest", "sha256:manifest");
             let mut w = fake_reply_w;
-            write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
-            write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 1, payload: wrap_grpc_message(&resp_pb) }).unwrap();
-            write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: 1, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 1,
+                    payload: hpack_encode_literal(&[(":status", "200")]),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_DATA,
+                    flags: 0,
+                    stream_id: 1,
+                    payload: wrap_grpc_message(&resp_pb),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                    stream_id: 1,
+                    payload: hpack_encode_literal(&[("grpc-status", "0")]),
+                },
+            )
+            .unwrap();
             let _ = w.shutdown(Shutdown::Write);
         });
 
@@ -2410,7 +3101,10 @@ mod tests {
             .filter(|f| f.num == 1)
             .map(|f| pb_decode_map_entry(f.val).unwrap())
             .collect();
-        assert_eq!(resp_map.get("image.name").map(String::as_str), Some("docker.io/library/demo:v1"));
+        assert_eq!(
+            resp_map.get("image.name").map(String::as_str),
+            Some("docker.io/library/demo:v1")
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2436,7 +3130,8 @@ mod tests {
                     }
                     FRAME_DATA if f.stream_id == 1 => {
                         if f.payload.len() >= 5 {
-                            got_payload.extend_from_slice(&decode_bytes_message(&f.payload[5..]).unwrap());
+                            got_payload
+                                .extend_from_slice(&decode_bytes_message(&f.payload[5..]).unwrap());
                         }
                         if f.flags & FLAG_END_STREAM != 0 {
                             break;
@@ -2445,28 +3140,66 @@ mod tests {
                     _ => {}
                 }
             }
-            assert!(saw_headers.iter().any(|(k, v)| k == b":path" && v == SESSION_PATH.as_bytes()));
-            assert!(saw_headers.iter().any(|(k, v)| k == b"x-docker-expose-session-uuid" && v == b"sess-42"));
+            assert!(
+                saw_headers
+                    .iter()
+                    .any(|(k, v)| k == b":path" && v == SESSION_PATH.as_bytes())
+            );
+            assert!(
+                saw_headers
+                    .iter()
+                    .any(|(k, v)| k == b"x-docker-expose-session-uuid" && v == b"sess-42")
+            );
             assert_eq!(
-                saw_headers.iter().filter(|(k, _)| k == b"x-docker-expose-session-grpc-method").count(),
+                saw_headers
+                    .iter()
+                    .filter(|(k, _)| k == b"x-docker-expose-session-grpc-method")
+                    .count(),
                 2,
                 "repeated session method headers must be preserved"
             );
             assert_eq!(got_payload, b"hello-from-client");
 
             let mut w = srv_reply_w;
-            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_SETTINGS,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
             let msg = wrap_grpc_message(&encode_bytes_message(b"hello-from-buildkit"));
-            write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 1, payload: msg }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_DATA,
+                    flags: FLAG_END_STREAM,
+                    stream_id: 1,
+                    payload: msg,
+                },
+            )
+            .unwrap();
             let _ = w.shutdown(Shutdown::Write);
             // Keep reading until peer finishes writing SETTINGS ACK.
             while read_frame(&mut srv_r).ok().flatten().is_some() {}
         });
 
         let headers = vec![
-            ("x-docker-expose-session-uuid".to_owned(), "sess-42".to_owned()),
-            ("x-docker-expose-session-grpc-method".to_owned(), "/moby.filesync.v1.Auth/Credentials".to_owned()),
-            ("x-docker-expose-session-grpc-method".to_owned(), "/fsutil.filesync.FileSync/DiffCopy".to_owned()),
+            (
+                "x-docker-expose-session-uuid".to_owned(),
+                "sess-42".to_owned(),
+            ),
+            (
+                "x-docker-expose-session-grpc-method".to_owned(),
+                "/moby.filesync.v1.Auth/Credentials".to_owned(),
+            ),
+            (
+                "x-docker-expose-session-grpc-method".to_owned(),
+                "/fsutil.filesync.FileSync/DiffCopy".to_owned(),
+            ),
         ];
         let cli_send_done = cli_send.try_clone().unwrap();
         bridge_session(
@@ -2513,28 +3246,61 @@ mod tests {
         let state = state.expect("untagged moby triggers LoadSession");
         assert!(state.orig_name.is_empty());
         let fields = pb_split_fields(&out).unwrap();
-        assert!(!fields.iter().any(|f| matches!(f.num, 3 | 4)), "must not synthesize deprecated fields when absent");
-        assert!(fields.iter().any(|f| f.num == 7 && pb_decode_map_entry(f.val).unwrap() == ("target".into(), "builder".into())));
-        assert!(fields.iter().any(|f| f.num == 7 && pb_decode_map_entry(f.val).unwrap() == ("build-arg:FOO".into(), "bar".into())));
+        assert!(
+            !fields.iter().any(|f| matches!(f.num, 3 | 4)),
+            "must not synthesize deprecated fields when absent"
+        );
+        assert!(fields.iter().any(|f| f.num == 7
+            && pb_decode_map_entry(f.val).unwrap() == ("target".into(), "builder".into())));
+        assert!(fields.iter().any(|f| f.num == 7
+            && pb_decode_map_entry(f.val).unwrap() == ("build-arg:FOO".into(), "bar".into())));
         let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
         assert_eq!(exp.ty, "image");
-        assert!(!exp.attrs.iter().any(|(k, _)| k == "dangling-name-prefix" || k == "unpack"));
+        assert!(
+            !exp.attrs
+                .iter()
+                .any(|(k, _)| k == "dangling-name-prefix" || k == "unpack")
+        );
         // Untagged SolveResponse strips internal mirror `image.name` and returns committed config_digest.
         let mut resp = Vec::new();
-        pb_write_map_entry(&mut resp, 1, "image.name", &exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1);
+        pb_write_map_entry(
+            &mut resp,
+            1,
+            "image.name",
+            &exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1,
+        );
         pb_write_map_entry(&mut resp, 1, "containerimage.digest", "sha256:manifest");
         let fixed = rewrite_solve_response(&resp, &state.orig_name, Some("sha256:cfg999")).unwrap();
-        let map: HashMap<String, String> = pb_split_fields(&fixed).unwrap().into_iter().filter(|f| f.num == 1).map(|f| pb_decode_map_entry(f.val).unwrap()).collect();
-        assert!(!map.contains_key("image.name"), "untagged response must not leak mirror URL: {map:?}");
-        assert_eq!(map.get("containerimage.digest").map(String::as_str), Some("sha256:cfg999"));
+        let map: HashMap<String, String> = pb_split_fields(&fixed)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.num == 1)
+            .map(|f| pb_decode_map_entry(f.val).unwrap())
+            .collect();
+        assert!(
+            !map.contains_key("image.name"),
+            "untagged response must not leak mirror URL: {map:?}"
+        );
+        assert_eq!(
+            map.get("containerimage.digest").map(String::as_str),
+            Some("sha256:cfg999")
+        );
         drop(state);
 
         // Multi-tag (`-t probe-a:1 -t probe-b:2`) preserves all tags and rejects digest refs.
         assert_eq!(
-            parse_export_tags("docker.io/library/probe-a:1, docker.io/library/probe-b:2, probe-a:1").unwrap(),
+            parse_export_tags(
+                "docker.io/library/probe-a:1, docker.io/library/probe-b:2, probe-a:1"
+            )
+            .unwrap(),
             vec!["probe-a:1".to_owned(), "probe-b:2".to_owned()]
         );
-        assert!(parse_export_tags("alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000").is_err());
+        assert!(
+            parse_export_tags(
+                "alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            )
+            .is_err()
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2555,7 +3321,10 @@ mod tests {
             0,
             1,
         ];
-        assert_eq!(read_frame(&mut Cursor::new(head)).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            read_frame(&mut Cursor::new(head)).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // Truncated large-claim frame returns UnexpectedEof without allocating the claimed size.
         let claim = (MAX_FRAME_LIMIT - 1) as u32;
@@ -2571,13 +3340,19 @@ mod tests {
             1,
         ];
         trunc.extend_from_slice(b"short");
-        assert_eq!(read_frame(&mut Cursor::new(trunc)).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            read_frame(&mut Cursor::new(trunc)).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
 
         // HPACK dynamic table size update past MAX_HPACK_TABLE_SIZE is rejected.
         let mut dec = HpackDecoder::new();
         let mut bad_update = Vec::new();
         hpack_encode_int(&mut bad_update, 5, 0x20, MAX_HPACK_TABLE_SIZE + 1);
-        assert_eq!(dec.decode(&bad_update).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            dec.decode(&bad_update).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
 
         // HPACK decompression bomb (repeating a large indexed dynamic entry) is rejected.
         let mut bomb = Vec::new();
@@ -2589,7 +3364,10 @@ mod tests {
         bomb.extend(std::iter::repeat_n(b'a', 3500));
         // Repeat index 62 (0x80 | 62 = 0xbe) 1000 times -> ~3.5 MiB > MAX_DECODED_HEADERS (2 MiB).
         bomb.extend(std::iter::repeat_n(0xbe, 1000));
-        assert_eq!(dec.decode(&bomb).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            dec.decode(&bomb).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
@@ -2635,7 +3413,9 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn({
             let engine = engine.clone();
-            move || super::super::api::serve(server, engine, super::super::caller::Caller::Container)
+            move || {
+                super::super::api::serve(server, engine, super::super::caller::Caller::Container)
+            }
         });
         client
             .write_all(b"POST /grpc HTTP/1.1\r\nHost: \r\nContent-Length: 0\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
@@ -2645,7 +3425,11 @@ mod tests {
         let mut buf = [0u8; 512];
         while !resp.windows(4).any(|w| w == b"\r\n\r\n") {
             let n = client.read(&mut buf).unwrap();
-            assert!(n > 0, "unexpected EOF before end of 101 headers: {:?}", String::from_utf8_lossy(&resp));
+            assert!(
+                n > 0,
+                "unexpected EOF before end of 101 headers: {:?}",
+                String::from_utf8_lossy(&resp)
+            );
             resp.extend_from_slice(&buf[..n]);
         }
         let resp = String::from_utf8_lossy(&resp);
@@ -2670,28 +3454,42 @@ mod tests {
             13,
             &pb_encode_exporter(&ExporterSpec {
                 ty: "moby".into(),
-                attrs: vec![("name".into(), "docker.io/library/gzip-demo:1".into()), ("unpack".into(), "true".into())],
+                attrs: vec![
+                    ("name".into(), "docker.io/library/gzip-demo:1".into()),
+                    ("unpack".into(), "true".into()),
+                ],
             }),
         );
         let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         enc.write_all(&solve_req).unwrap();
         let compressed_req = wrap_grpc_frame(1, &enc.finish().unwrap());
 
-        let (out_grpc, state) = rewrite_grpc_solve_request(&compressed_req, &engine, false).unwrap();
+        let (out_grpc, state) =
+            rewrite_grpc_solve_request(&compressed_req, &engine, false).unwrap();
         let state = state.expect("gzipped moby SolveRequest must be rewritten");
         assert_eq!(state.orig_name, "docker.io/library/gzip-demo:1");
-        assert_eq!(out_grpc[0], 1, "rewritten frame keeps gRPC compression flag consistent with grpc-encoding: gzip");
-        let msg_len = u32::from_be_bytes([out_grpc[1], out_grpc[2], out_grpc[3], out_grpc[4]]) as usize;
+        assert_eq!(
+            out_grpc[0], 1,
+            "rewritten frame keeps gRPC compression flag consistent with grpc-encoding: gzip"
+        );
+        let msg_len =
+            u32::from_be_bytes([out_grpc[1], out_grpc[2], out_grpc[3], out_grpc[4]]) as usize;
         assert_eq!(5 + msg_len, out_grpc.len());
 
         let mut decompressed = Vec::new();
-        flate2::read::GzDecoder::new(&out_grpc[5..]).read_to_end(&mut decompressed).unwrap();
+        flate2::read::GzDecoder::new(&out_grpc[5..])
+            .read_to_end(&mut decompressed)
+            .unwrap();
         let fields = pb_split_fields(&decompressed).unwrap();
         let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
         assert_eq!(exp.ty, "image");
         assert!(exp.attrs.iter().any(|(k, v)| k == "push" && v == "true"));
         assert!(!exp.attrs.iter().any(|(k, _)| k == "unpack"));
-        assert!(exp.attrs.iter().any(|(k, v)| k == "name" && v.contains("/load/") && v.ends_with("/image:out")));
+        assert!(
+            exp.attrs
+                .iter()
+                .any(|(k, v)| k == "name" && v.contains("/load/") && v.ends_with("/image:out"))
+        );
 
         drop(state);
         drop(engine);
@@ -2707,9 +3505,27 @@ mod tests {
             let mut c2p = Vec::new();
             c2p.extend_from_slice(H2_PREFACE);
             let hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH)]);
-            write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: 0, stream_id: 1, payload: hdr }).unwrap();
+            write_frame(
+                &mut c2p,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: 0,
+                    stream_id: 1,
+                    payload: hdr,
+                },
+            )
+            .unwrap();
             for _ in 0..=MAX_CONTINUATION_FRAMES {
-                write_frame(&mut c2p, &Frame { ty: FRAME_CONTINUATION, flags: 0, stream_id: 1, payload: Vec::new() }).unwrap();
+                write_frame(
+                    &mut c2p,
+                    &Frame {
+                        ty: FRAME_CONTINUATION,
+                        flags: 0,
+                        stream_id: 1,
+                        payload: Vec::new(),
+                    },
+                )
+                .unwrap();
             }
             let (_srv_r, srv_w) = UnixStream::pair().unwrap();
             let (reply_w, reply_r) = UnixStream::pair().unwrap();
@@ -2721,7 +3537,9 @@ mod tests {
                 srv_w,
                 &engine,
                 false,
-                || { let _ = reply_w.shutdown(Shutdown::Both); },
+                || {
+                    let _ = reply_w.shutdown(Shutdown::Both);
+                },
                 || {},
             )
             .unwrap_err();
@@ -2736,12 +3554,39 @@ mod tests {
             let solve_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH)]);
             let empty_end_hdr = hpack_encode_literal(&[("grpc-status", "0")]);
             // Open stream 1, then immediately close it via END_STREAM HEADERS so its slot is freed.
-            write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: solve_hdr.clone() }).unwrap();
-            write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: 1, payload: empty_end_hdr }).unwrap();
+            write_frame(
+                &mut c2p,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 1,
+                    payload: solve_hdr.clone(),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut c2p,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                    stream_id: 1,
+                    payload: empty_end_hdr,
+                },
+            )
+            .unwrap();
             // Open MAX_CONCURRENT_SOLVE_STREAMS concurrent Solve streams, then one more to trigger the cap.
             for i in 0..=MAX_CONCURRENT_SOLVE_STREAMS {
                 let sid = (i as u32 + 1) * 2 + 1;
-                write_frame(&mut c2p, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: sid, payload: solve_hdr.clone() }).unwrap();
+                write_frame(
+                    &mut c2p,
+                    &Frame {
+                        ty: FRAME_HEADERS,
+                        flags: FLAG_END_HEADERS,
+                        stream_id: sid,
+                        payload: solve_hdr.clone(),
+                    },
+                )
+                .unwrap();
             }
             let (mut srv_r, srv_w) = UnixStream::pair().unwrap();
             let (reply_w, reply_r) = UnixStream::pair().unwrap();
@@ -2757,13 +3602,18 @@ mod tests {
                 srv_w,
                 &engine,
                 false,
-                || { let _ = reply_w.shutdown(Shutdown::Both); },
+                || {
+                    let _ = reply_w.shutdown(Shutdown::Both);
+                },
                 || {},
             )
             .unwrap_err();
             drain.join().unwrap();
             assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            assert!(err.to_string().contains("concurrent Solve streams"), "{err}");
+            assert!(
+                err.to_string().contains("concurrent Solve streams"),
+                "{err}"
+            );
         }
 
         drop(engine);
@@ -2800,7 +3650,9 @@ mod tests {
                     while let Some(f) = read_frame(&mut srv_r).unwrap() {
                         if f.ty == FRAME_DATA && f.stream_id == 1 {
                             if f.payload.len() >= 5 {
-                                got.extend_from_slice(&decode_bytes_message(&f.payload[5..]).unwrap());
+                                got.extend_from_slice(
+                                    &decode_bytes_message(&f.payload[5..]).unwrap(),
+                                );
                             }
                             if f.flags & FLAG_END_STREAM != 0 {
                                 break;
@@ -2809,13 +3661,34 @@ mod tests {
                     }
                     assert_eq!(got, expected);
                     let mut w = srv_reply_w;
-                    write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_SETTINGS,
+                            flags: 0,
+                            stream_id: 0,
+                            payload: Vec::new(),
+                        },
+                    )
+                    .unwrap();
                     let msg = wrap_grpc_message(&encode_bytes_message(&got));
-                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 1, payload: msg }).unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_DATA,
+                            flags: FLAG_END_STREAM,
+                            stream_id: 1,
+                            payload: msg,
+                        },
+                    )
+                    .unwrap();
                     let _ = w.shutdown(Shutdown::Write);
                     while read_frame(&mut srv_r).ok().flatten().is_some() {}
                 });
-                let hdrs = vec![("x-docker-expose-session-uuid".to_owned(), format!("sess-{idx}"))];
+                let hdrs = vec![(
+                    "x-docker-expose-session-uuid".to_owned(),
+                    format!("sess-{idx}"),
+                )];
                 let cli_done = cli_send.try_clone().unwrap();
                 bridge_session(
                     &hdrs,
@@ -2845,7 +3718,16 @@ mod tests {
             assert_eq!(&pref, H2_PREFACE);
 
             let mut w = fake_reply_w;
-            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_SETTINGS,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
 
             let mut dec = HpackDecoder::new();
             let mut conn_window: i64 = 65_535;
@@ -2856,10 +3738,14 @@ mod tests {
             let expected_streams = PARALLEL_SOLVES * 2 + 1;
 
             while completed_reqs.len() < expected_streams {
-                let f = read_frame(&mut fake_srv_r).unwrap().expect("expected client stream frames");
+                let f = read_frame(&mut fake_srv_r)
+                    .unwrap()
+                    .expect("expected client stream frames");
                 match f.ty {
                     FRAME_HEADERS => {
-                        let hdrs = dec.decode(headers_fragment(f.flags, &f.payload).unwrap()).unwrap();
+                        let hdrs = dec
+                            .decode(headers_fragment(f.flags, &f.payload).unwrap())
+                            .unwrap();
                         let path = hdrs
                             .iter()
                             .find(|(k, _)| k == b":path")
@@ -2875,19 +3761,31 @@ mod tests {
                     FRAME_DATA => {
                         let len = f.payload.len() as i64;
                         conn_window -= len;
-                        assert!(conn_window >= 0, "HTTP/2 connection flow-control window overrun: {conn_window}");
+                        assert!(
+                            conn_window >= 0,
+                            "HTTP/2 connection flow-control window overrun: {conn_window}"
+                        );
                         let sw = stream_windows.entry(f.stream_id).or_insert(65_535);
                         *sw -= len;
-                        assert!(*sw >= 0, "HTTP/2 stream {} flow-control window overrun: {}", f.stream_id, *sw);
+                        assert!(
+                            *sw >= 0,
+                            "HTTP/2 stream {} flow-control window overrun: {}",
+                            f.stream_id,
+                            *sw
+                        );
 
                         if len > 0 {
                             conn_window += len;
                             *sw += len;
                             write_frame(&mut w, &window_update_frame(0, len as u32)).unwrap();
-                            write_frame(&mut w, &window_update_frame(f.stream_id, len as u32)).unwrap();
+                            write_frame(&mut w, &window_update_frame(f.stream_id, len as u32))
+                                .unwrap();
                         }
                         let data = unpad_data(f.flags, &f.payload).unwrap();
-                        stream_bodies.entry(f.stream_id).or_default().extend_from_slice(data);
+                        stream_bodies
+                            .entry(f.stream_id)
+                            .or_default()
+                            .extend_from_slice(data);
                         if f.flags & FLAG_END_STREAM != 0 {
                             completed_reqs.insert(f.stream_id);
                         }
@@ -2912,21 +3810,82 @@ mod tests {
                     let msg_len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
                     assert_eq!(5 + msg_len, body.len());
                     let fields = pb_split_fields(&body[5..]).unwrap();
-                    let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
+                    let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val)
+                        .unwrap();
                     assert_eq!(exp.ty, "image");
-                    let mirror_name = exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1.clone();
+                    let mirror_name = exp
+                        .attrs
+                        .iter()
+                        .find(|(k, _)| k == "name")
+                        .unwrap()
+                        .1
+                        .clone();
                     assert!(mirror_name.contains("/load/") && mirror_name.ends_with("/image:out"));
 
                     let mut resp_pb = Vec::new();
                     pb_write_map_entry(&mut resp_pb, 1, "image.name", &mirror_name);
                     pb_write_map_entry(&mut resp_pb, 1, "containerimage.digest", "sha256:manifest");
-                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: *sid, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
-                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: *sid, payload: wrap_grpc_message(&resp_pb) }).unwrap();
-                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: *sid, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_HEADERS,
+                            flags: FLAG_END_HEADERS,
+                            stream_id: *sid,
+                            payload: hpack_encode_literal(&[(":status", "200")]),
+                        },
+                    )
+                    .unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_DATA,
+                            flags: 0,
+                            stream_id: *sid,
+                            payload: wrap_grpc_message(&resp_pb),
+                        },
+                    )
+                    .unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_HEADERS,
+                            flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                            stream_id: *sid,
+                            payload: hpack_encode_literal(&[("grpc-status", "0")]),
+                        },
+                    )
+                    .unwrap();
                 } else {
-                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: *sid, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
-                    write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: *sid, payload: wrap_grpc_message(&[]) }).unwrap();
-                    write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: *sid, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_HEADERS,
+                            flags: FLAG_END_HEADERS,
+                            stream_id: *sid,
+                            payload: hpack_encode_literal(&[(":status", "200")]),
+                        },
+                    )
+                    .unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_DATA,
+                            flags: 0,
+                            stream_id: *sid,
+                            payload: wrap_grpc_message(&[]),
+                        },
+                    )
+                    .unwrap();
+                    write_frame(
+                        &mut w,
+                        &Frame {
+                            ty: FRAME_HEADERS,
+                            flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                            stream_id: *sid,
+                            payload: hpack_encode_literal(&[("grpc-status", "0")]),
+                        },
+                    )
+                    .unwrap();
                 }
             }
             let _ = w.shutdown(Shutdown::Write);
@@ -2935,7 +3894,10 @@ mod tests {
         // Client thread respecting its own HTTP/2 send windows (starting at 65,535),
         // opening ListWorkers + 32 Solve streams (including >65 KiB multi-frame SolveRequests)
         // + 32 Status streams concurrently, while reading responses and WINDOW_UPDATEs.
-        let cli_state = Arc::new((Mutex::new((65_535i64, HashMap::<u32, i64>::new(), false)), Condvar::new()));
+        let cli_state = Arc::new((
+            Mutex::new((65_535i64, HashMap::<u32, i64>::new(), false)),
+            Condvar::new(),
+        ));
         let cli_state_reader = cli_state.clone();
 
         let client_reader = std::thread::spawn(move || {
@@ -2948,7 +3910,12 @@ mod tests {
                     FRAME_GOAWAY => saw_goaway = true,
                     FRAME_RST_STREAM => saw_rst = true,
                     FRAME_WINDOW_UPDATE if f.payload.len() == 4 => {
-                        let inc = (u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) & 0x7fff_ffff) as i64;
+                        let inc = (u32::from_be_bytes([
+                            f.payload[0],
+                            f.payload[1],
+                            f.payload[2],
+                            f.payload[3],
+                        ]) & 0x7fff_ffff) as i64;
                         let (mu, cv) = &*cli_state_reader;
                         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                         if f.stream_id == 0 {
@@ -2956,12 +3923,20 @@ mod tests {
                             assert!(st.0 <= 0x7fff_ffff, "client conn window overflow: {}", st.0);
                         } else if let Some(sw) = st.1.get_mut(&f.stream_id) {
                             *sw += inc;
-                            assert!(*sw <= 0x7fff_ffff, "client stream {} window overflow: {}", f.stream_id, *sw);
+                            assert!(
+                                *sw <= 0x7fff_ffff,
+                                "client stream {} window overflow: {}",
+                                f.stream_id,
+                                *sw
+                            );
                         }
                         cv.notify_all();
                     }
                     FRAME_DATA => {
-                        solve_resps.entry(f.stream_id).or_default().extend_from_slice(&f.payload);
+                        solve_resps
+                            .entry(f.stream_id)
+                            .or_default()
+                            .extend_from_slice(&f.payload);
                         if f.flags & FLAG_END_STREAM != 0 {
                             ended_streams.insert(f.stream_id);
                         }
@@ -2983,7 +3958,10 @@ mod tests {
             let send_data_paced = |w: &mut UnixStream, sid: u32, payload: &[u8]| {
                 {
                     let (mu, _) = &*cli_state_writer;
-                    mu.lock().unwrap_or_else(|e| e.into_inner()).1.insert(sid, 65_535);
+                    mu.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .1
+                        .insert(sid, 65_535);
                 }
                 let mut off = 0usize;
                 while off < payload.len() || off == 0 {
@@ -2992,17 +3970,34 @@ mod tests {
                     } else {
                         let (mu, cv) = &*cli_state_writer;
                         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.2 && (st.0 <= 0 || st.1.get(&sid).copied().unwrap_or(65_535) <= 0) {
+                        while !st.2 && (st.0 <= 0 || st.1.get(&sid).copied().unwrap_or(65_535) <= 0)
+                        {
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         let avail = st.0.min(st.1.get(&sid).copied().unwrap_or(65_535)) as usize;
-                        let n = (payload.len() - off).min(DEFAULT_MAX_FRAME_SIZE).min(avail).max(1);
+                        let n = (payload.len() - off)
+                            .min(DEFAULT_MAX_FRAME_SIZE)
+                            .min(avail)
+                            .max(1);
                         st.0 -= n as i64;
                         *st.1.get_mut(&sid).unwrap() -= n as i64;
                         n
                     };
-                    let flags = if off + take == payload.len() { FLAG_END_STREAM } else { 0 };
-                    write_frame(w, &Frame { ty: FRAME_DATA, flags, stream_id: sid, payload: payload[off..off + take].to_vec() }).unwrap();
+                    let flags = if off + take == payload.len() {
+                        FLAG_END_STREAM
+                    } else {
+                        0
+                    };
+                    write_frame(
+                        w,
+                        &Frame {
+                            ty: FRAME_DATA,
+                            flags,
+                            stream_id: sid,
+                            payload: payload[off..off + take].to_vec(),
+                        },
+                    )
+                    .unwrap();
                     off += take;
                     if payload.is_empty() {
                         break;
@@ -3011,16 +4006,46 @@ mod tests {
             };
 
             cli_send_req.write_all(H2_PREFACE).unwrap();
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_SETTINGS,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
 
             // Stream 1: ListWorkers
-            let lw_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", LIST_WORKERS_PATH), ("content-type", "application/grpc")]);
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: lw_hdr }).unwrap();
+            let lw_hdr = hpack_encode_literal(&[
+                (":method", "POST"),
+                (":path", LIST_WORKERS_PATH),
+                ("content-type", "application/grpc"),
+            ]);
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 1,
+                    payload: lw_hdr,
+                },
+            )
+            .unwrap();
             send_data_paced(&mut cli_send_req, 1, &wrap_grpc_message(&[]));
 
             // Open all 32 Solve + 32 Status streams concurrently.
-            let solve_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
-            let status_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", STATUS_PATH), ("content-type", "application/grpc")]);
+            let solve_hdr = hpack_encode_literal(&[
+                (":method", "POST"),
+                (":path", SOLVE_PATH),
+                ("content-type", "application/grpc"),
+            ]);
+            let status_hdr = hpack_encode_literal(&[
+                (":method", "POST"),
+                (":path", STATUS_PATH),
+                ("content-type", "application/grpc"),
+            ]);
             for i in 0..PARALLEL_SOLVES {
                 let solve_sid = (i as u32) * 4 + 3;
                 let status_sid = solve_sid + 2;
@@ -3037,16 +4062,41 @@ mod tests {
                     13,
                     &pb_encode_exporter(&ExporterSpec {
                         ty: "moby".into(),
-                        attrs: vec![("name".into(), format!("docker.io/library/parbuild-s{}:latest", i + 1))],
+                        attrs: vec![(
+                            "name".into(),
+                            format!("docker.io/library/parbuild-s{}:latest", i + 1),
+                        )],
                     }),
                 );
-                write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: solve_sid, payload: solve_hdr.clone() }).unwrap();
+                write_frame(
+                    &mut cli_send_req,
+                    &Frame {
+                        ty: FRAME_HEADERS,
+                        flags: FLAG_END_HEADERS,
+                        stream_id: solve_sid,
+                        payload: solve_hdr.clone(),
+                    },
+                )
+                .unwrap();
                 send_data_paced(&mut cli_send_req, solve_sid, &wrap_grpc_message(&solve_req));
 
                 let mut status_req = Vec::new();
                 pb_write_string(&mut status_req, 1, &format!("ref-{i}"));
-                write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: status_sid, payload: status_hdr.clone() }).unwrap();
-                send_data_paced(&mut cli_send_req, status_sid, &wrap_grpc_message(&status_req));
+                write_frame(
+                    &mut cli_send_req,
+                    &Frame {
+                        ty: FRAME_HEADERS,
+                        flags: FLAG_END_HEADERS,
+                        stream_id: status_sid,
+                        payload: status_hdr.clone(),
+                    },
+                )
+                .unwrap();
+                send_data_paced(
+                    &mut cli_send_req,
+                    status_sid,
+                    &wrap_grpc_message(&status_req),
+                );
             }
             // Wait for server EOF before closing client request stream.
             let mut drain = [0u8; 16];
@@ -3080,7 +4130,10 @@ mod tests {
             t.join().unwrap();
         }
 
-        assert!(!saw_goaway, "must not emit GOAWAY ('the connection is draining') on 32 parallel builds");
+        assert!(
+            !saw_goaway,
+            "must not emit GOAWAY ('the connection is draining') on 32 parallel builds"
+        );
         assert!(!saw_rst, "must not reset any parallel build stream");
         assert_eq!(ended_streams.len(), PARALLEL_SOLVES * 2 + 1);
         for i in 0..PARALLEL_SOLVES {
@@ -3093,7 +4146,10 @@ mod tests {
                 .map(|f| pb_decode_map_entry(f.val).unwrap())
                 .collect();
             let expected_tag = format!("docker.io/library/parbuild-s{}:latest", i + 1);
-            assert_eq!(resp_map.get("image.name").map(String::as_str), Some(expected_tag.as_str()));
+            assert_eq!(
+                resp_map.get("image.name").map(String::as_str),
+                Some(expected_tag.as_str())
+            );
         }
         // Final client connection window must match initial 65,535 (no drift or leak).
         assert_eq!(cli_state.0.lock().unwrap().0, 65_535);
@@ -3103,7 +4159,8 @@ mod tests {
     }
 
     #[test]
-    fn paced_solve_aborts_cleanly_on_rst_stream_early_trailers_and_goaway_without_poisoning_sibling_streams() {
+    fn paced_solve_aborts_cleanly_on_rst_stream_early_trailers_and_goaway_without_poisoning_sibling_streams()
+     {
         let (engine, dir) = test_engine("paced-abort-sibling");
 
         let (mut fake_srv_r, fake_srv_w) = UnixStream::pair().unwrap();
@@ -3119,7 +4176,16 @@ mod tests {
             assert_eq!(&pref, H2_PREFACE);
 
             let mut w = fake_reply_w;
-            write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_SETTINGS,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
 
             let mut dec = HpackDecoder::new();
             let mut conn_window: i64 = 65_535;
@@ -3130,7 +4196,9 @@ mod tests {
             let mut closed_by_srv: HashSet<u32> = HashSet::new();
 
             loop {
-                let f = read_frame(&mut fake_srv_r).unwrap().expect("expected frames before final PING");
+                let f = read_frame(&mut fake_srv_r)
+                    .unwrap()
+                    .expect("expected frames before final PING");
                 assert!(
                     !closed_by_srv.contains(&f.stream_id),
                     "proxy wrote frame ty={} flags={:#x} len={} onto server-closed stream {} (would trigger GOAWAY(STREAM_CLOSED))",
@@ -3141,7 +4209,9 @@ mod tests {
                 );
                 match f.ty {
                     FRAME_HEADERS => {
-                        let _ = dec.decode(headers_fragment(f.flags, &f.payload).unwrap()).unwrap();
+                        let _ = dec
+                            .decode(headers_fragment(f.flags, &f.payload).unwrap())
+                            .unwrap();
                         stream_windows.insert(f.stream_id, 65_535);
                         stream_bytes.insert(f.stream_id, 0);
                     }
@@ -3164,7 +4234,11 @@ mod tests {
 
                         match f.stream_id {
                             1 if *total == 65_535 => {
-                                assert_eq!(f.flags & FLAG_END_STREAM, 0, "80 KiB SolveRequest must still have remaining bytes");
+                                assert_eq!(
+                                    f.flags & FLAG_END_STREAM,
+                                    0,
+                                    "80 KiB SolveRequest must still have remaining bytes"
+                                );
                                 // Wake condvar via sibling stream 7 before and after RST_STREAM(1) to verify
                                 // Bug B: stream 1 must neither wake early nor resurrect a 65,535 window after removal.
                                 *stream_windows.entry(7).or_insert(65_535) += 16_384;
@@ -3172,7 +4246,12 @@ mod tests {
                                 closed_by_srv.insert(1);
                                 write_frame(
                                     &mut w,
-                                    &Frame { ty: FRAME_RST_STREAM, flags: 0, stream_id: 1, payload: 8u32.to_be_bytes().to_vec() },
+                                    &Frame {
+                                        ty: FRAME_RST_STREAM,
+                                        flags: 0,
+                                        stream_id: 1,
+                                        payload: 8u32.to_be_bytes().to_vec(),
+                                    },
                                 )
                                 .unwrap();
                                 *stream_windows.entry(7).or_insert(65_535) += 16_384;
@@ -3181,10 +4260,19 @@ mod tests {
                             3 if *total == 65_535 => {
                                 assert_eq!(f.flags & FLAG_END_STREAM, 0);
                                 closed_by_srv.insert(3);
-                                let trailers = hpack_encode_literal(&[(":status", "200"), ("grpc-status", "3"), ("grpc-message", "early abort")]);
+                                let trailers = hpack_encode_literal(&[
+                                    (":status", "200"),
+                                    ("grpc-status", "3"),
+                                    ("grpc-message", "early abort"),
+                                ]);
                                 write_frame(
                                     &mut w,
-                                    &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: 3, payload: trailers },
+                                    &Frame {
+                                        ty: FRAME_HEADERS,
+                                        flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                                        stream_id: 3,
+                                        payload: trailers,
+                                    },
                                 )
                                 .unwrap();
                                 *stream_windows.entry(7).or_insert(65_535) += 16_384;
@@ -3195,19 +4283,35 @@ mod tests {
                                 closed_by_srv.insert(5);
                                 write_frame(
                                     &mut w,
-                                    &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 5, payload: hpack_encode_literal(&[(":status", "200")]) },
+                                    &Frame {
+                                        ty: FRAME_HEADERS,
+                                        flags: FLAG_END_HEADERS,
+                                        stream_id: 5,
+                                        payload: hpack_encode_literal(&[(":status", "200")]),
+                                    },
                                 )
                                 .unwrap();
-                                write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: FLAG_END_STREAM, stream_id: 5, payload: Vec::new() }).unwrap();
+                                write_frame(
+                                    &mut w,
+                                    &Frame {
+                                        ty: FRAME_DATA,
+                                        flags: FLAG_END_STREAM,
+                                        stream_id: 5,
+                                        payload: Vec::new(),
+                                    },
+                                )
+                                .unwrap();
                                 *stream_windows.entry(7).or_insert(65_535) += 16_384;
                                 write_frame(&mut w, &window_update_frame(7, 16_384)).unwrap();
                             }
                             7 => {
                                 if len > 0 {
                                     *stream_windows.get_mut(&7).unwrap() += len;
-                                    write_frame(&mut w, &window_update_frame(7, len as u32)).unwrap();
+                                    write_frame(&mut w, &window_update_frame(7, len as u32))
+                                        .unwrap();
                                 }
-                                stream7_body.extend_from_slice(unpad_data(f.flags, &f.payload).unwrap());
+                                stream7_body
+                                    .extend_from_slice(unpad_data(f.flags, &f.payload).unwrap());
                                 if f.flags & FLAG_END_STREAM != 0 {
                                     stream7_done = true;
                                 }
@@ -3221,7 +4325,16 @@ mod tests {
                                 let mut goaway = Vec::with_capacity(8);
                                 goaway.extend_from_slice(&7u32.to_be_bytes());
                                 goaway.extend_from_slice(&0u32.to_be_bytes());
-                                write_frame(&mut w, &Frame { ty: FRAME_GOAWAY, flags: 0, stream_id: 0, payload: goaway }).unwrap();
+                                write_frame(
+                                    &mut w,
+                                    &Frame {
+                                        ty: FRAME_GOAWAY,
+                                        flags: 0,
+                                        stream_id: 0,
+                                        payload: goaway,
+                                    },
+                                )
+                                .unwrap();
                             }
                             _ => {}
                         }
@@ -3233,24 +4346,63 @@ mod tests {
                 }
             }
 
-            assert!(stream7_done, "sibling stream 7 SolveRequest must have completed");
+            assert!(
+                stream7_done,
+                "sibling stream 7 SolveRequest must have completed"
+            );
             assert_eq!(stream7_body[0], 0);
             let fields = pb_split_fields(&stream7_body[5..]).unwrap();
             let exp = pb_decode_exporter(fields.iter().find(|f| f.num == 13).unwrap().val).unwrap();
             assert_eq!(exp.ty, "image");
-            let mirror_name = exp.attrs.iter().find(|(k, _)| k == "name").unwrap().1.clone();
+            let mirror_name = exp
+                .attrs
+                .iter()
+                .find(|(k, _)| k == "name")
+                .unwrap()
+                .1
+                .clone();
             assert!(mirror_name.contains("/load/") && mirror_name.ends_with("/image:out"));
 
             let mut resp_pb = Vec::new();
             pb_write_map_entry(&mut resp_pb, 1, "image.name", &mirror_name);
             pb_write_map_entry(&mut resp_pb, 1, "containerimage.digest", "sha256:manifest7");
-            write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 7, payload: hpack_encode_literal(&[(":status", "200")]) }).unwrap();
-            write_frame(&mut w, &Frame { ty: FRAME_DATA, flags: 0, stream_id: 7, payload: wrap_grpc_message(&resp_pb) }).unwrap();
-            write_frame(&mut w, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS | FLAG_END_STREAM, stream_id: 7, payload: hpack_encode_literal(&[("grpc-status", "0")]) }).unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 7,
+                    payload: hpack_encode_literal(&[(":status", "200")]),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_DATA,
+                    flags: 0,
+                    stream_id: 7,
+                    payload: wrap_grpc_message(&resp_pb),
+                },
+            )
+            .unwrap();
+            write_frame(
+                &mut w,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS | FLAG_END_STREAM,
+                    stream_id: 7,
+                    payload: hpack_encode_literal(&[("grpc-status", "0")]),
+                },
+            )
+            .unwrap();
             let _ = w.shutdown(Shutdown::Write);
         });
 
-        let cli_state = Arc::new((Mutex::new((65_535i64, HashMap::<u32, i64>::new(), false)), Condvar::new()));
+        let cli_state = Arc::new((
+            Mutex::new((65_535i64, HashMap::<u32, i64>::new(), false)),
+            Condvar::new(),
+        ));
         let cli_state_reader = cli_state.clone();
 
         let client_reader = std::thread::spawn(move || {
@@ -3264,12 +4416,22 @@ mod tests {
                         rst_sids.push(f.stream_id);
                     }
                     FRAME_GOAWAY if f.payload.len() >= 8 => {
-                        let last = u32::from_be_bytes([f.payload[0] & 0x7f, f.payload[1], f.payload[2], f.payload[3]]);
+                        let last = u32::from_be_bytes([
+                            f.payload[0] & 0x7f,
+                            f.payload[1],
+                            f.payload[2],
+                            f.payload[3],
+                        ]);
                         goaway_last = Some(last);
                         let _ = goaway_tx.send(());
                     }
                     FRAME_WINDOW_UPDATE if f.payload.len() == 4 => {
-                        let inc = (u32::from_be_bytes([f.payload[0], f.payload[1], f.payload[2], f.payload[3]]) & 0x7fff_ffff) as i64;
+                        let inc = (u32::from_be_bytes([
+                            f.payload[0],
+                            f.payload[1],
+                            f.payload[2],
+                            f.payload[3],
+                        ]) & 0x7fff_ffff) as i64;
                         let (mu, cv) = &*cli_state_reader;
                         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
                         if f.stream_id == 0 {
@@ -3277,7 +4439,12 @@ mod tests {
                             assert!(st.0 <= 0x7fff_ffff, "client conn window overflow: {}", st.0);
                         } else if let Some(sw) = st.1.get_mut(&f.stream_id) {
                             *sw += inc;
-                            assert!(*sw <= 0x7fff_ffff, "client stream {} window overflow: {}", f.stream_id, *sw);
+                            assert!(
+                                *sw <= 0x7fff_ffff,
+                                "client stream {} window overflow: {}",
+                                f.stream_id,
+                                *sw
+                            );
                         }
                         cv.notify_all();
                     }
@@ -3323,28 +4490,67 @@ mod tests {
                     let take = {
                         let (mu, cv) = &*cli_state_writer;
                         let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-                        while !st.2 && (st.0 <= 0 || st.1.get(&sid).copied().unwrap_or(65_535) <= 0) {
+                        while !st.2 && (st.0 <= 0 || st.1.get(&sid).copied().unwrap_or(65_535) <= 0)
+                        {
                             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
                         }
                         let avail = st.0.min(st.1.get(&sid).copied().unwrap_or(65_535)) as usize;
-                        let n = (payload.len() - off).min(DEFAULT_MAX_FRAME_SIZE).min(avail).max(1);
+                        let n = (payload.len() - off)
+                            .min(DEFAULT_MAX_FRAME_SIZE)
+                            .min(avail)
+                            .max(1);
                         st.0 -= n as i64;
                         *st.1.get_mut(&sid).unwrap() -= n as i64;
                         n
                     };
-                    let flags = if off + take == payload.len() { FLAG_END_STREAM } else { 0 };
-                    write_frame(w, &Frame { ty: FRAME_DATA, flags, stream_id: sid, payload: payload[off..off + take].to_vec() }).unwrap();
+                    let flags = if off + take == payload.len() {
+                        FLAG_END_STREAM
+                    } else {
+                        0
+                    };
+                    write_frame(
+                        w,
+                        &Frame {
+                            ty: FRAME_DATA,
+                            flags,
+                            stream_id: sid,
+                            payload: payload[off..off + take].to_vec(),
+                        },
+                    )
+                    .unwrap();
                     off += take;
                 }
             };
 
             cli_send_req.write_all(H2_PREFACE).unwrap();
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_SETTINGS,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: Vec::new(),
+                },
+            )
+            .unwrap();
 
-            let solve_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
+            let solve_hdr = hpack_encode_literal(&[
+                (":method", "POST"),
+                (":path", SOLVE_PATH),
+                ("content-type", "application/grpc"),
+            ]);
             for sid in [1u32, 3, 5, 7, 9] {
                 cli_state_writer.0.lock().unwrap().1.insert(sid, 65_535);
-                write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: sid, payload: solve_hdr.clone() }).unwrap();
+                write_frame(
+                    &mut cli_send_req,
+                    &Frame {
+                        ty: FRAME_HEADERS,
+                        flags: FLAG_END_HEADERS,
+                        stream_id: sid,
+                        payload: solve_hdr.clone(),
+                    },
+                )
+                .unwrap();
             }
 
             send_data_paced(&mut cli_send_req, 1, &make_solve("rst-victim", 80));
@@ -3356,11 +4562,31 @@ mod tests {
             // Wait until GOAWAY(last_stream_id = 7) has traversed s2c -> client, then verify a
             // pipelined stream 11 (> 7, within its initial 65,535 stream window) is absorbed
             // cleanly without touching the backend or leaking client connection window.
-            goaway_rx.recv_timeout(Duration::from_secs(5)).expect("must receive forwarded GOAWAY(7)");
+            goaway_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("must receive forwarded GOAWAY(7)");
             cli_state_writer.0.lock().unwrap().1.insert(11, 65_535);
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 11, payload: solve_hdr }).unwrap();
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 11,
+                    payload: solve_hdr,
+                },
+            )
+            .unwrap();
             send_data_paced(&mut cli_send_req, 11, &make_solve("post-goaway-victim", 32));
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_PING, flags: 0, stream_id: 0, payload: b"doneping".to_vec() }).unwrap();
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_PING,
+                    flags: 0,
+                    stream_id: 0,
+                    payload: b"doneping".to_vec(),
+                },
+            )
+            .unwrap();
 
             let mut drain = [0u8; 16];
             let _ = cli_send_req.read(&mut drain);
@@ -3391,7 +4617,10 @@ mod tests {
         let (rst_sids, ended_sids, goaway_last, solve7_resp) = client_reader.join().unwrap();
 
         assert_eq!(rst_sids, vec![1]);
-        assert!(ended_sids.contains(&3) && ended_sids.contains(&5) && ended_sids.contains(&7), "ended_sids={ended_sids:?}");
+        assert!(
+            ended_sids.contains(&3) && ended_sids.contains(&5) && ended_sids.contains(&7),
+            "ended_sids={ended_sids:?}"
+        );
         assert_eq!(goaway_last, Some(7));
 
         let resp_map: HashMap<String, String> = pb_split_fields(&solve7_resp[5..])
@@ -3400,8 +4629,15 @@ mod tests {
             .filter(|f| f.num == 1)
             .map(|f| pb_decode_map_entry(f.val).unwrap())
             .collect();
-        assert_eq!(resp_map.get("image.name").map(String::as_str), Some("docker.io/library/sibling-ok:latest"));
-        assert_eq!(cli_state.0.lock().unwrap().0, 65_535, "client connection window must return to 65,535 without drift");
+        assert_eq!(
+            resp_map.get("image.name").map(String::as_str),
+            Some("docker.io/library/sibling-ok:latest")
+        );
+        assert_eq!(
+            cli_state.0.lock().unwrap().0,
+            65_535,
+            "client connection window must return to 65,535 without drift"
+        );
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -3426,21 +4662,36 @@ mod tests {
                 fake_srv_r.read_exact(&mut pref).unwrap();
                 assert_eq!(&pref, H2_PREFACE);
                 let mut w = fake_reply_w;
-                write_frame(&mut w, &Frame { ty: FRAME_SETTINGS, flags: 0, stream_id: 0, payload: Vec::new() }).unwrap();
+                write_frame(
+                    &mut w,
+                    &Frame {
+                        ty: FRAME_SETTINGS,
+                        flags: 0,
+                        stream_id: 0,
+                        payload: Vec::new(),
+                    },
+                )
+                .unwrap();
 
                 let mut data_seen = 0usize;
                 let mut notified = false;
                 while let Some(f) = read_frame(&mut fake_srv_r).unwrap() {
                     if f.ty == FRAME_DATA {
                         data_seen += f.payload.len();
-                        assert!(data_seen <= 65_535, "must not exceed 65,535 connection window: {data_seen}");
+                        assert!(
+                            data_seen <= 65_535,
+                            "must not exceed 65,535 connection window: {data_seen}"
+                        );
                         if data_seen == 65_535 && !notified {
                             notified = true;
                             parked_tx.send(()).unwrap();
                         }
                     }
                 }
-                assert!(notified, "stream 1 must have filled the 65,535 window before disconnect");
+                assert!(
+                    notified,
+                    "stream 1 must have filled the 65,535 window before disconnect"
+                );
                 let _ = w.shutdown(Shutdown::Write);
             });
 
@@ -3450,7 +4701,11 @@ mod tests {
             let resp_drainer = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 while stop_drain_rx.try_recv().is_err() {
-                    let mut pfd = libc::pollfd { fd: cli_recv_resp.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                    let mut pfd = libc::pollfd {
+                        fd: cli_recv_resp.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
                     if unsafe { libc::poll(&mut pfd, 1, 10) } > 0
                         && cli_recv_resp.read(&mut buf).unwrap_or(0) == 0
                     {
@@ -3498,15 +4753,40 @@ mod tests {
             });
 
             cli_send_req.write_all(H2_PREFACE).unwrap();
-            let solve_hdr = hpack_encode_literal(&[(":method", "POST"), (":path", SOLVE_PATH), ("content-type", "application/grpc")]);
-            write_frame(&mut cli_send_req, &Frame { ty: FRAME_HEADERS, flags: FLAG_END_HEADERS, stream_id: 1, payload: solve_hdr }).unwrap();
-            write_data_frames(&mut cli_send_req, 1, &raw_msg, DEFAULT_MAX_FRAME_SIZE, true).unwrap();
+            let solve_hdr = hpack_encode_literal(&[
+                (":method", "POST"),
+                (":path", SOLVE_PATH),
+                ("content-type", "application/grpc"),
+            ]);
+            write_frame(
+                &mut cli_send_req,
+                &Frame {
+                    ty: FRAME_HEADERS,
+                    flags: FLAG_END_HEADERS,
+                    stream_id: 1,
+                    payload: solve_hdr,
+                },
+            )
+            .unwrap();
+            write_data_frames(&mut cli_send_req, 1, &raw_msg, DEFAULT_MAX_FRAME_SIZE, true)
+                .unwrap();
             if with_pipelined_trailing_frame {
                 // Simulate buildx sending a trailing Status/PING frame before exiting on SIGINT.
-                write_frame(&mut cli_send_req, &Frame { ty: FRAME_PING, flags: 0, stream_id: 0, payload: b"12345678".to_vec() }).unwrap();
+                write_frame(
+                    &mut cli_send_req,
+                    &Frame {
+                        ty: FRAME_PING,
+                        flags: 0,
+                        stream_id: 0,
+                        payload: b"12345678".to_vec(),
+                    },
+                )
+                .unwrap();
             }
 
-            parked_rx.recv_timeout(Duration::from_secs(5)).expect("proxy must fill 65,535 window and park");
+            parked_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("proxy must fill 65,535 window and park");
             let t0 = std::time::Instant::now();
             drop(cli_send_req);
             let _ = stop_drain_tx.send(());
@@ -3520,7 +4800,10 @@ mod tests {
                 elapsed < Duration::from_secs(1),
                 "proxy_grpc took {elapsed:?} (>= 1s) to exit on client disconnect (pipelined={with_pipelined_trailing_frame})"
             );
-            assert!(res.is_err(), "expected client disconnect error, got {res:?}");
+            assert!(
+                res.is_err(),
+                "expected client disconnect error, got {res:?}"
+            );
             proxy_thread.join().unwrap();
             fake_buildkit.join().unwrap();
         }

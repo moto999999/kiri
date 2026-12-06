@@ -159,7 +159,10 @@ struct NatPort(u16);
 
 impl Drop for NatPort {
     fn drop(&mut self) {
-        NAT_IN_USE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        NAT_IN_USE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
     }
 }
 
@@ -194,8 +197,13 @@ fn nat_budget() -> bool {
 /// A token bucket: `NAT_BURST` full, `NAT_RATE` a second back.
 fn take_budget(state: Option<(f64, Instant)>, now: Instant) -> ((f64, Instant), bool) {
     let (tokens, at) = state.unwrap_or((NAT_BURST, now));
-    let tokens = (tokens + now.saturating_duration_since(at).as_secs_f64() * NAT_RATE).min(NAT_BURST);
-    if tokens >= 1.0 { ((tokens - 1.0, now), true) } else { ((tokens, now), false) }
+    let tokens =
+        (tokens + now.saturating_duration_since(at).as_secs_f64() * NAT_RATE).min(NAT_BURST);
+    if tokens >= 1.0 {
+        ((tokens - 1.0, now), true)
+    } else {
+        ((tokens, now), false)
+    }
 }
 
 /// One relayed connection; `peer` is set for one from another machine.
@@ -220,9 +228,12 @@ impl Drop for TcpPermit {
 
 fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
     let peer = peer.to_canonical();
-    let mut remote = (!peer.is_loopback()).then(|| REMOTE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut remote =
+        (!peer.is_loopback()).then(|| REMOTE_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()));
     if let Some(peers) = &remote {
-        if peers.get(&peer).copied().unwrap_or(0) >= MAX_PEER_SESSIONS || peers.values().sum::<usize>() >= MAX_REMOTE_SESSIONS {
+        if peers.get(&peer).copied().unwrap_or(0) >= MAX_PEER_SESSIONS
+            || peers.values().sum::<usize>() >= MAX_REMOTE_SESSIONS
+        {
             return None;
         }
     }
@@ -231,7 +242,12 @@ fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
         if current >= MAX_TCP_SESSIONS {
             return None;
         }
-        match TCP_SESSIONS.compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Relaxed) {
+        match TCP_SESSIONS.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
             Ok(_) => break,
             Err(actual) => current = actual,
         }
@@ -239,7 +255,9 @@ fn tcp_permit(peer: IpAddr) -> Option<TcpPermit> {
     if let Some(peers) = &mut remote {
         *peers.entry(peer).or_default() += 1;
     }
-    Some(TcpPermit { peer: remote.map(|_| peer) })
+    Some(TcpPermit {
+        peer: remote.map(|_| peer),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,7 +308,10 @@ struct KnownHostIps {
 
 impl KnownHostIps {
     fn clean_addresses(ips: &[String]) -> BTreeSet<IpAddr> {
-        let loopback = [IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)];
+        let loopback = [
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ];
         let mut addresses = BTreeSet::from(loopback);
         addresses.extend(
             ips.iter()
@@ -342,9 +363,16 @@ impl KnownHostIps {
 /// Parses a bare or bracketed IPv4/IPv6 host address, stripping any `%scope`
 /// suffix and canonicalising IPv4-mapped IPv6 addresses.
 pub fn parse_host_ip(s: &str) -> Option<IpAddr> {
-    let bare = s.trim().strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(s.trim());
+    let bare = s
+        .trim()
+        .strip_prefix('[')
+        .and_then(|i| i.strip_suffix(']'))
+        .unwrap_or(s.trim());
     let bare = bare.split('%').next().unwrap_or(bare);
-    let bare = bare.strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(bare);
+    let bare = bare
+        .strip_prefix('[')
+        .and_then(|i| i.strip_suffix(']'))
+        .unwrap_or(bare);
     bare.parse::<IpAddr>().ok().map(|a| a.to_canonical())
 }
 
@@ -408,7 +436,9 @@ fn set_windows_host_ips_at(
     }
 }
 
-fn load_persisted_windows_host_ips_from(state_dir: Option<&std::path::Path>) -> Option<KnownHostIps> {
+fn load_persisted_windows_host_ips_from(
+    state_dir: Option<&std::path::Path>,
+) -> Option<KnownHostIps> {
     let path = state_dir?.join("win-host-ips.json");
     let bytes = std::fs::read(path).ok()?;
     let list: Vec<String> = serde_json::from_slice(&bytes).ok()?;
@@ -496,7 +526,10 @@ fn wsl_interop_enabled_in(
             if in_interop
                 && let Some((k, v)) = line.split_once('=')
                 && k.trim().eq_ignore_ascii_case("enabled")
-                && matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off")
+                && matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "false" | "0" | "no" | "off"
+                )
             {
                 return false;
             }
@@ -570,7 +603,12 @@ pub fn is_windows_host_ip(ip: &str) -> bool {
     if addr.is_unspecified() || addr.is_multicast() {
         return false;
     }
-    lookup_host_ip(&WINDOWS_HOST_IPS, addr, true, probe_windows_host_ips_from_wsl)
+    lookup_host_ip(
+        &WINDOWS_HOST_IPS,
+        addr,
+        true,
+        probe_windows_host_ips_from_wsl,
+    )
 }
 
 /// Whether WSL's own `eth0` IPv4 address belongs to the Windows host
@@ -686,7 +724,9 @@ fn lookup_host_ip_with(
         }
         if !can_probe {
             return addr.is_loopback()
-                || guard.as_ref().is_some_and(|ips| ips.addresses.contains(&addr));
+                || guard
+                    .as_ref()
+                    .is_some_and(|ips| ips.addresses.contains(&addr));
         }
         if let Some(ips) = guard.as_ref()
             && let Some(answer) = host_ip_cache_decision(ips, addr, explicit_bind, now)
@@ -817,7 +857,11 @@ pub struct Forwards {
 impl Forwards {
     /// Test helper: builds a `Forwards` that runs `on_drop` (after joining any
     /// listener thread and closing any bound socket) when dropped.
-    pub(super) fn test_dummy(bound: Vec<(Binding, String, u16)>, listener: Option<TcpListener>, on_drop: impl FnOnce() + Send + 'static) -> Forwards {
+    pub(super) fn test_dummy(
+        bound: Vec<(Binding, String, u16)>,
+        listener: Option<TcpListener>,
+        on_drop: impl FnOnce() + Send + 'static,
+    ) -> Forwards {
         let mut wake = Vec::new();
         let mut threads = Vec::new();
         if let Some(l) = listener {
@@ -828,7 +872,11 @@ impl Forwards {
                     .name("kiri-test-port".into())
                     .spawn(move || {
                         let _keep = l;
-                        let mut pfd = libc::pollfd { fd: wake_r.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                        let mut pfd = libc::pollfd {
+                            fd: wake_r.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
                         // SAFETY: polling a single owned pipe descriptor until its write end closes.
                         unsafe { libc::poll(&mut pfd, 1, -1) };
                     })
@@ -850,7 +898,9 @@ impl Forwards {
 
 impl std::fmt::Debug for Forwards {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Forwards").field("bound", &self.bound).finish()
+        f.debug_struct("Forwards")
+            .field("bound", &self.bound)
+            .finish()
     }
 }
 
@@ -909,7 +959,11 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
 }
 
 fn kernel_host_ip(ip: &str) -> Option<[u8; 4]> {
-    if ip.is_empty() || ip == "0.0.0.0" { Some([0; 4]) } else { ip.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets()) }
+    if ip.is_empty() || ip == "0.0.0.0" {
+        Some([0; 4])
+    } else {
+        ip.parse::<std::net::Ipv4Addr>().ok().map(|a| a.octets())
+    }
 }
 
 /// Linux host: whether the kernel forwards a binding on `ip`. Every IPv4
@@ -939,7 +993,16 @@ fn bind_loopback_interface(fd: std::os::fd::RawFd, is_ipv6: bool) -> io::Result<
         (libc::IPPROTO_IP, libc::IP_BOUND_IF)
     };
     // SAFETY: `idx` is a `c_uint` interface index matching `setsockopt`.
-    if unsafe { libc::setsockopt(fd, level, opt, (&idx as *const libc::c_uint).cast(), std::mem::size_of::<libc::c_uint>() as libc::socklen_t) } != 0 {
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            opt,
+            (&idx as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     Ok(())
@@ -958,8 +1021,16 @@ fn bind_socket(addr: SocketAddr, udp: bool) -> io::Result<OwnedFd> {
 }
 
 fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<OwnedFd> {
-    let family = if addr.is_ipv6() { libc::AF_INET6 } else { libc::AF_INET };
-    let base_ty = if udp { libc::SOCK_DGRAM } else { libc::SOCK_STREAM };
+    let family = if addr.is_ipv6() {
+        libc::AF_INET6
+    } else {
+        libc::AF_INET
+    };
+    let base_ty = if udp {
+        libc::SOCK_DGRAM
+    } else {
+        libc::SOCK_STREAM
+    };
     // Close-on-exec, as std's sockets are: a child the daemon starts while
     // the port is published (the kiri-forge worker, a credential helper)
     // would otherwise keep a copy and hold the port after its container is
@@ -984,7 +1055,15 @@ fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<
     let one: libc::c_int = 1;
     let set = |level, opt| {
         // SAFETY: setsockopt with an int of the stated size.
-        unsafe { libc::setsockopt(sock.as_raw_fd(), level, opt, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) }
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                level,
+                opt,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        }
     };
     // As std's TcpListener::bind does: a port in TIME_WAIT can be bound again.
     if !udp {
@@ -998,7 +1077,14 @@ fn bind_socket_on_if(addr: SocketAddr, udp: bool, bind_lo0: bool) -> io::Result<
     }
     // SAFETY: the sockaddr storage is filled for `addr`'s family and sized to match.
     let (storage, len) = sockaddr_of(addr);
-    if unsafe { libc::bind(sock.as_raw_fd(), (&storage as *const libc::sockaddr_storage).cast(), len) } != 0 {
+    if unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&storage as *const libc::sockaddr_storage).cast(),
+            len,
+        )
+    } != 0
+    {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: listen on a bound stream socket we own.
@@ -1014,7 +1100,9 @@ fn sockaddr_of(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
     let len = match addr {
         SocketAddr::V4(a) => {
             // SAFETY: sockaddr_storage is large and aligned enough for a sockaddr_in.
-            let sin = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
+            let sin = unsafe {
+                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in>()
+            };
             sin.sin_family = libc::AF_INET as libc::sa_family_t;
             sin.sin_port = a.port().to_be();
             sin.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
@@ -1026,7 +1114,9 @@ fn sockaddr_of(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
         }
         SocketAddr::V6(a) => {
             // SAFETY: as above, for a sockaddr_in6.
-            let sin6 = unsafe { &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
+            let sin6 = unsafe {
+                &mut *(&mut storage as *mut libc::sockaddr_storage).cast::<libc::sockaddr_in6>()
+            };
             sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sin6.sin6_port = a.port().to_be();
             sin6.sin6_addr.s6_addr = a.ip().octets();
@@ -1044,8 +1134,18 @@ fn sockaddr_of(addr: SocketAddr) -> (libc::sockaddr_storage, libc::socklen_t) {
 /// `host_ip` and `port` as a socket address: `::1` and `[::1]` both work,
 /// as the CLI sends `-p [::1]:8080:80` bare and the API may bracket it.
 fn host_addr(ip: &str, port: u16) -> io::Result<SocketAddr> {
-    let bare = ip.strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(ip);
-    bare.parse::<IpAddr>().map(|a| SocketAddr::new(a, port)).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad host address {ip}")))
+    let bare = ip
+        .strip_prefix('[')
+        .and_then(|i| i.strip_suffix(']'))
+        .unwrap_or(ip);
+    bare.parse::<IpAddr>()
+        .map(|a| SocketAddr::new(a, port))
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("bad host address {ip}"),
+            )
+        })
 }
 
 /// What one binding listens on: its own address, or with no address the
@@ -1055,9 +1155,17 @@ fn host_addr(ip: &str, port: u16) -> io::Result<SocketAddr> {
 /// of `::` binds IPv6 alone; any other address binds only itself.
 fn listen_addrs(b: &Binding, default: Option<IpAddr>) -> Vec<(String, bool)> {
     match (b.host_ip.as_str(), default) {
-        ("", Some(ip)) if ip != IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) => vec![(ip.to_string(), true)],
+        ("", Some(ip)) if ip != IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) => {
+            vec![(ip.to_string(), true)]
+        }
         ("", _) => vec![("0.0.0.0".to_owned(), true), ("::".to_owned(), false)],
-        (ip, _) => vec![(ip.strip_prefix('[').and_then(|i| i.strip_suffix(']')).unwrap_or(ip).to_owned(), true)],
+        (ip, _) => vec![(
+            ip.strip_prefix('[')
+                .and_then(|i| i.strip_suffix(']'))
+                .unwrap_or(ip)
+                .to_owned(),
+            true,
+        )],
     }
 }
 
@@ -1068,7 +1176,11 @@ fn listen_addrs(b: &Binding, default: Option<IpAddr>) -> Vec<(String, bool)> {
 /// Kiri itself has it, or when neither `lsof` nor `netstat -anv` finds a holder.
 #[cfg(target_os = "macos")]
 fn holder(port: u16, udp: bool) -> Option<String> {
-    let spec = if udp { format!("-iUDP:{port}") } else { format!("-iTCP:{port}") };
+    let spec = if udp {
+        format!("-iUDP:{port}")
+    } else {
+        format!("-iTCP:{port}")
+    };
     let mut cmd = std::process::Command::new("/usr/sbin/lsof");
     cmd.args(["-nP", &spec, "-Fc"]);
     if !udp {
@@ -1085,7 +1197,13 @@ fn holder(port: u16, udp: bool) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    holder_in_netstat(&String::from_utf8_lossy(&out.stdout), port, udp, std::process::id(), super::vmnet::process_name)
+    holder_in_netstat(
+        &String::from_utf8_lossy(&out.stdout),
+        port,
+        udp,
+        std::process::id(),
+        super::vmnet::process_name,
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1097,7 +1215,11 @@ fn holder(_port: u16, _udp: bool) -> Option<String> {
 /// lines) that is not Kiri's own.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 fn holder_in(lsof: &str) -> Option<String> {
-    lsof.lines().filter_map(|l| l.strip_prefix('c')).map(str::trim).find(|c| !c.is_empty() && !c.to_ascii_lowercase().starts_with("kiri")).map(str::to_owned)
+    lsof.lines()
+        .filter_map(|l| l.strip_prefix('c'))
+        .map(str::trim)
+        .find(|c| !c.is_empty() && !c.to_ascii_lowercase().starts_with("kiri"))
+        .map(str::to_owned)
 }
 
 /// Fallback holder lookup from `netstat -anv` when unprivileged `lsof` cannot
@@ -1114,7 +1236,9 @@ fn holder_in_netstat(
         if pid == self_pid {
             continue;
         }
-        let Some(resolved) = name.or_else(|| resolve_pid(pid)) else { continue };
+        let Some(resolved) = name.or_else(|| resolve_pid(pid)) else {
+            continue;
+        };
         let trimmed = resolved.trim();
         if !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("kiri") {
             return Some(trimmed.to_owned());
@@ -1124,7 +1248,8 @@ fn holder_in_netstat(
 }
 
 fn is_non_default_ipv4_loopback(ip: &str) -> bool {
-    ip.parse::<std::net::Ipv4Addr>().is_ok_and(|v4| v4.is_loopback() && v4 != std::net::Ipv4Addr::LOCALHOST)
+    ip.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|v4| v4.is_loopback() && v4 != std::net::Ipv4Addr::LOCALHOST)
 }
 
 fn format_bind_error(
@@ -1137,20 +1262,30 @@ fn format_bind_error(
     shared_nat_active: bool,
 ) -> io::Error {
     if e.kind() == io::ErrorKind::AddrInUse {
-        let by = holder_name.map(|name| format!(" (in use by {name})")).unwrap_or_default();
-        let mut msg = format!("Bind for {shown_ip}:{host_port} failed: port is already allocated{by}");
-        if is_macos && host_port == 53 && (shared_nat_active || holder_name.is_some_and(|n| n.eq_ignore_ascii_case("mDNSResponder"))) {
+        let by = holder_name
+            .map(|name| format!(" (in use by {name})"))
+            .unwrap_or_default();
+        let mut msg =
+            format!("Bind for {shown_ip}:{host_port} failed: port is already allocated{by}");
+        if is_macos
+            && host_port == 53
+            && (shared_nat_active
+                || holder_name.is_some_and(|n| n.eq_ignore_ascii_case("mDNSResponder")))
+        {
             msg.push_str("; macOS shared NAT uses port 53 (mDNSResponder): run `kiri vm set --shared-nat off` and restart Kiri, or bind a high port with `/etc/resolver/<domain>` (`port <N>`)");
         }
         return io::Error::new(e.kind(), msg);
     }
     if is_macos
-        && (e.kind() == io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
+        && (e.kind() == io::ErrorKind::AddrNotAvailable
+            || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
         && is_non_default_ipv4_loopback(bare_ip)
     {
         return io::Error::new(
             e.kind(),
-            format!("Bind for {shown_ip}:{host_port} failed: address is not assigned on macOS (run `sudo ifconfig lo0 alias {bare_ip}` or use `127.0.0.1`)"),
+            format!(
+                "Bind for {shown_ip}:{host_port} failed: address is not assigned on macOS (run `sudo ifconfig lo0 alias {bare_ip}` or use `127.0.0.1`)"
+            ),
         );
     }
     e
@@ -1183,7 +1318,14 @@ fn bind_with_macos_low_loopback(
         let bind_lo0 = addr.ip().is_loopback() && a.ip().is_unspecified();
         bind_socket_on_if(a, u, bind_lo0)
     };
-    bind_with_macos_low_loopback_with(addr, port, is_udp, cfg!(target_os = "macos"), bind, step_aside)
+    bind_with_macos_low_loopback_with(
+        addr,
+        port,
+        is_udp,
+        cfg!(target_os = "macos"),
+        bind,
+        step_aside,
+    )
 }
 
 fn bind_with_macos_low_loopback_with<T>(
@@ -1253,7 +1395,10 @@ fn publish_linux_host<T, U>(
     let all = udp
         .iter()
         .map(|(b, _, bind_ip, port, _, _)| (b, bind_ip, *port, true))
-        .chain(tcp.iter().map(|(b, _, bind_ip, port, _, _)| (b, bind_ip, *port, false)));
+        .chain(
+            tcp.iter()
+                .map(|(b, _, bind_ip, port, _, _)| (b, bind_ip, *port, false)),
+        );
     let mut published = Ok(false);
     for (b, bind_ip, port, is_udp) in all.filter(|(_, bind_ip, ..)| kernel_forwards(bind_ip)) {
         let p = kiri_proto::Publish {
@@ -1272,11 +1417,19 @@ fn publish_linux_host<T, U>(
     match published {
         Ok(any_published) => {
             // Sockets only the kernel serves stay bound, so the ports read as taken.
-            let (kernel_udp, relay_udp): (Vec<_>, Vec<_>) = udp.into_iter().partition(|(_, _, bind_ip, ..)| !relays_too(bind_ip));
-            let (kernel_tcp, relay_tcp): (Vec<_>, Vec<_>) = tcp.into_iter().partition(|(_, _, bind_ip, ..)| !relays_too(bind_ip));
+            let (kernel_udp, relay_udp): (Vec<_>, Vec<_>) = udp
+                .into_iter()
+                .partition(|(_, _, bind_ip, ..)| !relays_too(bind_ip));
+            let (kernel_tcp, relay_tcp): (Vec<_>, Vec<_>) = tcp
+                .into_iter()
+                .partition(|(_, _, bind_ip, ..)| !relays_too(bind_ip));
             let mut kernel_bound = Vec::with_capacity(kernel_udp.len() + kernel_tcp.len());
-            kernel_bound.extend(kernel_udp.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_ref().map(|ip| (b.clone(), ip.clone(), *port))));
-            kernel_bound.extend(kernel_tcp.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_ref().map(|ip| (b.clone(), ip.clone(), *port))));
+            kernel_bound.extend(kernel_udp.iter().filter_map(|(b, rep_ip, _, port, _, _)| {
+                rep_ip.as_ref().map(|ip| (b.clone(), ip.clone(), *port))
+            }));
+            kernel_bound.extend(kernel_tcp.iter().filter_map(|(b, rep_ip, _, port, _, _)| {
+                rep_ip.as_ref().map(|ip| (b.clone(), ip.clone(), *port))
+            }));
             LinuxPublish {
                 any_published,
                 kernel_bound,
@@ -1305,7 +1458,13 @@ fn publish_linux_host<T, U>(
 /// Binds every port first (so a clash fails the start cleanly), then starts
 /// one accept thread per listener. `default_ip` is the address a binding
 /// with none of its own listens on (the network's `host_binding_ipv4`).
-pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4], default_ip: Option<IpAddr>) -> io::Result<Forwards> {
+pub fn start(
+    vm: Arc<VmLink>,
+    id: &str,
+    bindings: &[Binding],
+    target_ip: [u8; 4],
+    default_ip: Option<IpAddr>,
+) -> io::Result<Forwards> {
     let in_wsl = super::binds::wsl().is_some();
     // In WSL 2 NAT mode, `wsl_ipv4()` is WSL's dedicated internal `eth0` IP.
     // In mirrored/bridged mode, `wsl_ipv4()` is itself one of the Windows host
@@ -1316,7 +1475,8 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
     } else {
         None
     };
-    let mut listeners: Vec<(Binding, Option<String>, String, u16, bool, TcpListener)> = Vec::with_capacity(bindings.len());
+    let mut listeners: Vec<(Binding, Option<String>, String, u16, bool, TcpListener)> =
+        Vec::with_capacity(bindings.len());
     let mut udp: Vec<(Binding, Option<String>, String, u16, bool, UdpSocket)> = Vec::new();
     for b in bindings {
         // A port picked by the kernel (0) is picked once: the `::` listener
@@ -1325,13 +1485,32 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         for (ip, required) in listen_addrs(b, default_ip) {
             let addr = host_addr(&ip, port)?;
             let taken = |e: io::Error| {
-                let shown = if addr.is_ipv6() { format!("[{ip}]") } else { ip.clone() };
+                let shown = if addr.is_ipv6() {
+                    format!("[{ip}]")
+                } else {
+                    ip.clone()
+                };
                 // Docker's words, then who has the port when it is not Kiri.
-                let by = (e.kind() == io::ErrorKind::AddrInUse).then(|| holder(b.host_port, b.proto == "udp")).flatten();
-                format_bind_error(e, &shown, &ip, b.host_port, by.as_deref(), cfg!(target_os = "macos"), shared_nat_active())
+                let by = (e.kind() == io::ErrorKind::AddrInUse)
+                    .then(|| holder(b.host_port, b.proto == "udp"))
+                    .flatten();
+                format_bind_error(
+                    e,
+                    &shown,
+                    &ip,
+                    b.host_port,
+                    by.as_deref(),
+                    cfg!(target_os = "macos"),
+                    shared_nat_active(),
+                )
             };
             let is_udp = b.proto == "udp";
-            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback(addr, port, is_udp, super::domains::step_aside) {
+            let (bound, bind_ip, loopback_only) = match bind_with_macos_low_loopback(
+                addr,
+                port,
+                is_udp,
+                super::domains::step_aside,
+            ) {
                 Ok((s, true)) => (Ok(s), wildcard_of(addr).ip().to_string(), true),
                 Ok((s, false)) => (Ok(s), ip.clone(), false),
                 // In WSL 2, a Windows host interface IP (`-p <WinLANIP>:port:cport`)
@@ -1343,13 +1522,20 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
                 // forwards to `<wsl_eth0>:<port>`.
                 Err(e)
                     if in_wsl
-                        && (e.kind() == io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
+                        && (e.kind() == io::ErrorKind::AddrNotAvailable
+                            || e.raw_os_error() == Some(libc::EADDRNOTAVAIL))
                         && is_windows_host_ip(&ip) =>
                 {
                     if let Some(fallback_ip) = wsl_eth0 {
                         let fallback_addr = SocketAddr::new(IpAddr::V4(fallback_ip), port);
                         (
-                            bind_with_macos_low_loopback(fallback_addr, port, is_udp, super::domains::step_aside).map(|(s, _)| s),
+                            bind_with_macos_low_loopback(
+                                fallback_addr,
+                                port,
+                                is_udp,
+                                super::domains::step_aside,
+                            )
+                            .map(|(s, _)| s),
                             fallback_ip.to_string(),
                             false,
                         )
@@ -1365,7 +1551,11 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
                 // No IPv6 on this host, or `::` of this port held by something
                 // else: IPv4 alone, as Docker does without IPv6.
                 Err(e) => {
-                    crate::diag::debug!("published port has no IPv6 listener", port = port, error = e);
+                    crate::diag::debug!(
+                        "published port has no IPv6 listener",
+                        port = port,
+                        error = e
+                    );
                     continue;
                 }
             };
@@ -1383,8 +1573,11 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
                     let eth0_str = eth0.to_string();
                     if bind_ip != "0.0.0.0"
                         && bind_ip != eth0_str
-                        && !udp.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
-                        && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
+                        && !udp.iter().any(|(_, _, bip, p, _, _)| {
+                            *p == port && (bip == "0.0.0.0" || bip == &eth0_str)
+                        })
+                        && let Ok(aux_fd) =
+                            bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), true)
                     {
                         let aux = UdpSocket::from(aux_fd);
                         let _ = aux.set_nonblocking(true);
@@ -1396,11 +1589,20 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
             let l = TcpListener::from(sock);
             l.set_nonblocking(true)?;
             port = l.local_addr()?.port();
-            listeners.push((b.clone(), Some(ip.clone()), bind_ip.clone(), port, loopback_only, l));
+            listeners.push((
+                b.clone(),
+                Some(ip.clone()),
+                bind_ip.clone(),
+                port,
+                loopback_only,
+                l,
+            ));
             if let Some(eth0) = wsl_eth0 {
                 let eth0_str = eth0.to_string();
                 if ip == "::"
-                    && !listeners.iter().any(|(_, _, bip, p, _, _)| *p == port && (bip == "0.0.0.0" || bip == &eth0_str))
+                    && !listeners.iter().any(|(_, _, bip, p, _, _)| {
+                        *p == port && (bip == "0.0.0.0" || bip == &eth0_str)
+                    })
                     && let Ok(aux_fd) = bind_socket(SocketAddr::new(IpAddr::V4(eth0), port), false)
                 {
                     let aux = TcpListener::from(aux_fd);
@@ -1439,11 +1641,20 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
             },
         );
         if let Some(e) = res.fallback_error {
-            crate::diag::warn!("kernel port forwarding failed; relaying in user space", id = &id[..id.len().min(12)], error = e);
+            crate::diag::warn!(
+                "kernel port forwarding failed; relaying in user space",
+                id = &id[..id.len().min(12)],
+                error = e
+            );
         } else {
             fw.bound.extend(res.kernel_bound);
             if res.any_published {
-                fw.kernel = Some((vm.clone(), publish_id.clone(), res.kernel_tcp, res.kernel_udp));
+                fw.kernel = Some((
+                    vm.clone(),
+                    publish_id.clone(),
+                    res.kernel_tcp,
+                    res.kernel_udp,
+                ));
             }
         }
         udp = res.relay_udp;
@@ -1454,9 +1665,20 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
-        fw.threads.push(std::thread::Builder::new().name(format!("kiri-udp-{port}")).spawn(move || {
-            udp_loop(&sock, &wake_r, &vm, target_ip, container_port, loopback_only);
-        })?);
+        fw.threads.push(
+            std::thread::Builder::new()
+                .name(format!("kiri-udp-{port}"))
+                .spawn(move || {
+                    udp_loop(
+                        &sock,
+                        &wake_r,
+                        &vm,
+                        target_ip,
+                        container_port,
+                        loopback_only,
+                    );
+                })?,
+        );
         if let Some(ip) = rep_ip {
             fw.bound.push((b, ip, port));
         }
@@ -1465,13 +1687,29 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
     // its own on the NAT network. A target on loopback (or a VM booted without
     // shared NAT) stays relayed over vsock.
     let mut nat = vec![None; listeners.len()];
-    if cfg!(target_os = "macos") && shared_nat_active() && target_ip != [127, 0, 0, 1] && !listeners.is_empty() {
-        match publish_nat(&vm, &publish_id, &listeners.iter().map(|(b, ..)| b.container_port).collect::<Vec<_>>(), target_ip) {
+    if cfg!(target_os = "macos")
+        && shared_nat_active()
+        && target_ip != [127, 0, 0, 1]
+        && !listeners.is_empty()
+    {
+        match publish_nat(
+            &vm,
+            &publish_id,
+            &listeners
+                .iter()
+                .map(|(b, ..)| b.container_port)
+                .collect::<Vec<_>>(),
+            target_ip,
+        ) {
             Ok((addrs, ports)) => {
                 nat = addrs.into_iter().map(Some).collect();
                 fw.nat = Some((vm.clone(), publish_id.clone(), ports));
             }
-            Err(e) => crate::diag::warn!("NAT port forwarding unavailable; relaying over vsock", id = &id[..id.len().min(12)], error = e),
+            Err(e) => crate::diag::warn!(
+                "NAT port forwarding unavailable; relaying over vsock",
+                id = &id[..id.len().min(12)],
+                error = e
+            ),
         }
     }
     // In the VM: a `--network host` container shares the VM's network, not
@@ -1481,27 +1719,54 @@ pub fn start(vm: Arc<VmLink>, id: &str, bindings: &[Binding], target_ip: [u8; 4]
     // listener. As on Docker, where a published port is bound in the host's
     // namespace. A target on loopback is itself a host-network container.
     if cfg!(target_os = "macos") && target_ip != [127, 0, 0, 1] {
-        let ports = loopback_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))));
+        let ports = loopback_ports(listeners.iter().filter_map(|(b, rep_ip, _, port, _, _)| {
+            rep_ip.as_deref().map(|ip| (b.container_port, ip, *port))
+        }));
         let mut published = false;
         for (to_port, host_port) in ports {
-            let p = kiri_proto::Publish { id: &publish_id, udp: false, host_ip: [127, 0, 0, 1], host_port, to_ip: target_ip, to_port };
+            let p = kiri_proto::Publish {
+                id: &publish_id,
+                udp: false,
+                host_ip: [127, 0, 0, 1],
+                host_port,
+                to_ip: target_ip,
+                to_port,
+            };
             match vm.publish(p) {
                 Ok(()) => published = true,
-                Err(e) => crate::diag::warn!("published port not reachable from host-network containers", port = host_port, error = e),
+                Err(e) => crate::diag::warn!(
+                    "published port not reachable from host-network containers",
+                    port = host_port,
+                    error = e
+                ),
             }
         }
         if published {
             fw.loopback = Some((vm.clone(), publish_id.clone()));
         }
     }
-    for ((b, rep_ip, _bind_ip, port, loopback_only, listener), nat) in listeners.into_iter().zip(nat) {
+    for ((b, rep_ip, _bind_ip, port, loopback_only, listener), nat) in
+        listeners.into_iter().zip(nat)
+    {
         let (wake_r, wake_w) = pipe()?;
         fw.wake.push(wake_w);
         let vm = vm.clone();
         let container_port = b.container_port;
-        fw.threads.push(std::thread::Builder::new().name(format!("kiri-port-{port}")).spawn(move || {
-            accept_loop(&listener, &wake_r, &vm, target_ip, container_port, nat, loopback_only);
-        })?);
+        fw.threads.push(
+            std::thread::Builder::new()
+                .name(format!("kiri-port-{port}"))
+                .spawn(move || {
+                    accept_loop(
+                        &listener,
+                        &wake_r,
+                        &vm,
+                        target_ip,
+                        container_port,
+                        nat,
+                        loopback_only,
+                    );
+                })?,
+        );
         if let Some(ip) = rep_ip {
             fw.bound.push((b, ip, port));
         }
@@ -1527,7 +1792,12 @@ fn loopback_ports<'a>(bound: impl Iterator<Item = (u16, &'a str, u16)>) -> Vec<(
 
 /// Asks the agent to forward a guest port to each container port, from the
 /// Mac only; returns the address the Mac dials for each. All or nothing.
-fn publish_nat(vm: &VmLink, id: &str, container_ports: &[u16], target_ip: [u8; 4]) -> io::Result<(Vec<SocketAddr>, Vec<NatPort>)> {
+fn publish_nat(
+    vm: &VmLink,
+    id: &str,
+    container_ports: &[u16],
+    target_ip: [u8; 4],
+) -> io::Result<(Vec<SocketAddr>, Vec<NatPort>)> {
     let (guest_ip, gateway) = vm.uplink()?;
     set_vm_subnet(gateway, VM_UPLINK_PREFIX);
     let mut addrs = Vec::with_capacity(container_ports.len());
@@ -1537,7 +1807,14 @@ fn publish_nat(vm: &VmLink, id: &str, container_ports: &[u16], target_ip: [u8; 4
             let _ = vm.unpublish(id);
             return Err(io::Error::other("no free guest port"));
         };
-        let publish = kiri_proto::Publish { id, udp: false, host_ip: guest_ip, host_port: p.0, to_ip: target_ip, to_port };
+        let publish = kiri_proto::Publish {
+            id,
+            udp: false,
+            host_ip: guest_ip,
+            host_port: p.0,
+            to_ip: target_ip,
+            to_port,
+        };
         if let Err(e) = vm.publish(publish) {
             let _ = vm.unpublish(id);
             return Err(e);
@@ -1566,16 +1843,31 @@ impl UdpSession {
 }
 
 fn udp_idle_timeout(host_port: u16, container_port: u16) -> Duration {
-    if host_port == 53 || container_port == 53 { UDP_DNS_IDLE } else { UDP_IDLE }
+    if host_port == 53 || container_port == 53 {
+        UDP_DNS_IDLE
+    } else {
+        UDP_IDLE
+    }
 }
 
 /// Datagrams from each client go to the container over its own session;
 /// replies come back to that client. Quiet sessions close.
-fn udp_loop(sock: &UdpSocket, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], port: u16, loopback_only: bool) {
+fn udp_loop(
+    sock: &UdpSocket,
+    wake: &OwnedFd,
+    vm: &Arc<VmLink>,
+    ip: [u8; 4],
+    port: u16,
+    loopback_only: bool,
+) {
     let host_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    udp_loop_with(sock, wake, loopback_only, udp_idle_timeout(host_port, port), |s, peer| {
-        open_udp_session(s, vm, ip, port, peer)
-    });
+    udp_loop_with(
+        sock,
+        wake,
+        loopback_only,
+        udp_idle_timeout(host_port, port),
+        |s, peer| open_udp_session(s, vm, ip, port, peer),
+    );
 }
 
 fn udp_loop_with(
@@ -1590,7 +1882,8 @@ fn udp_loop_with(
         let _ = bind_loopback_interface(sock.as_raw_fd(), is_v6);
     }
     let poll_ms = (idle.as_millis() / 2).clamp(100, 5_000) as libc::c_int;
-    let mut sessions: std::collections::HashMap<SocketAddr, UdpSession> = std::collections::HashMap::new();
+    let mut sessions: std::collections::HashMap<SocketAddr, UdpSession> =
+        std::collections::HashMap::new();
     let mut buf = vec![0u8; 65_536];
     loop {
         let mut fds = [
@@ -1621,7 +1914,8 @@ fn udp_loop_with(
                 // Cap sessions so a source-spoofing flood cannot exhaust
                 // threads and guest connections; drop the oldest to make room.
                 if sessions.len() >= 1024 {
-                    if let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| *p) {
+                    if let Some(old) = sessions.iter().min_by_key(|(_, s)| s.last).map(|(p, _)| *p)
+                    {
                         if let Some(s) = sessions.remove(&old) {
                             s.close();
                         }
@@ -1645,7 +1939,11 @@ fn udp_loop_with(
                 }
             }
         }
-        let idle_peers: Vec<SocketAddr> = sessions.iter().filter(|(_, s)| s.last.elapsed() >= idle || s.reader.is_finished()).map(|(a, _)| *a).collect();
+        let idle_peers: Vec<SocketAddr> = sessions
+            .iter()
+            .filter(|(_, s)| s.last.elapsed() >= idle || s.reader.is_finished())
+            .map(|(a, _)| *a)
+            .collect();
         for a in idle_peers {
             if let Some(s) = sessions.remove(&a) {
                 s.close();
@@ -1657,7 +1955,13 @@ fn udp_loop_with(
     }
 }
 
-fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer: SocketAddr) -> io::Result<UdpSession> {
+fn open_udp_session(
+    sock: &UdpSocket,
+    vm: &VmLink,
+    ip: [u8; 4],
+    port: u16,
+    peer: SocketAddr,
+) -> io::Result<UdpSession> {
     let guest = vm.connect(UDP_RELAY_PORT)?;
     let mut to_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut header = [0u8; 6];
@@ -1668,17 +1972,19 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
     // A clone shares the socket (and its non-blocking mode); a send to a
     // client rarely has to wait, and a dropped reply is UDP's to lose.
     let reply = sock.try_clone()?;
-    let reader = std::thread::Builder::new().name("kiri-udp-reply".into()).spawn(move || {
-        let mut len = [0u8; 2];
-        let mut data = vec![0u8; 65_536];
-        while from_guest.read_exact(&mut len).is_ok() {
-            let n = u16::from_be_bytes(len) as usize;
-            if from_guest.read_exact(&mut data[..n]).is_err() {
-                break;
+    let reader = std::thread::Builder::new()
+        .name("kiri-udp-reply".into())
+        .spawn(move || {
+            let mut len = [0u8; 2];
+            let mut data = vec![0u8; 65_536];
+            while from_guest.read_exact(&mut len).is_ok() {
+                let n = u16::from_be_bytes(len) as usize;
+                if from_guest.read_exact(&mut data[..n]).is_err() {
+                    break;
+                }
+                let _ = reply.send_to(&data[..n], peer);
             }
-            let _ = reply.send_to(&data[..n], peer);
-        }
-    })?;
+        })?;
     Ok(UdpSession {
         to_guest,
         last: Instant::now(),
@@ -1687,7 +1993,15 @@ fn open_udp_session(sock: &UdpSocket, vm: &VmLink, ip: [u8; 4], port: u16, peer:
     })
 }
 
-fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8; 4], port: u16, nat: Option<SocketAddr>, loopback_only: bool) {
+fn accept_loop(
+    listener: &TcpListener,
+    wake: &OwnedFd,
+    vm: &Arc<VmLink>,
+    ip: [u8; 4],
+    port: u16,
+    nat: Option<SocketAddr>,
+    loopback_only: bool,
+) {
     loop {
         let mut fds = [
             libc::pollfd {
@@ -1713,7 +2027,10 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
         }
         while let Ok((client, from)) = listener.accept() {
             if !peer_allowed(from.ip(), loopback_only)
-                || (loopback_only && !client.local_addr().is_ok_and(|a| peer_allowed(a.ip(), true)))
+                || (loopback_only
+                    && !client
+                        .local_addr()
+                        .is_ok_and(|a| peer_allowed(a.ip(), true)))
             {
                 continue;
             }
@@ -1721,11 +2038,13 @@ fn accept_loop(listener: &TcpListener, wake: &OwnedFd, vm: &Arc<VmLink>, ip: [u8
                 continue;
             };
             let vm = vm.clone();
-            let _ = std::thread::Builder::new().name("kiri-conn".into()).spawn(move || {
-                // Held until the connection is done.
-                let _permit = permit;
-                let _ = relay(client, &vm, ip, port, nat);
-            });
+            let _ = std::thread::Builder::new()
+                .name("kiri-conn".into())
+                .spawn(move || {
+                    // Held until the connection is done.
+                    let _permit = permit;
+                    let _ = relay(client, &vm, ip, port, nat);
+                });
         }
     }
 }
@@ -1743,7 +2062,11 @@ pub fn open_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<kiri_vmm::V
 }
 
 /// `open_relay` on the agent's framed port, where it has one; true if so.
-fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vmm::VsockStream, bool)> {
+fn open_framed_relay(
+    vm: &VmLink,
+    ip: [u8; 4],
+    port: u16,
+) -> io::Result<(kiri_vmm::VsockStream, bool)> {
     if !NO_FRAMED_RELAY.load(Ordering::Relaxed) {
         match vm.connect(RELAY_FRAMED_PORT) {
             Ok(guest) => {
@@ -1754,14 +2077,22 @@ fn open_framed_relay(vm: &VmLink, ip: [u8; 4], port: u16) -> io::Result<(kiri_vm
                 return Ok((guest, true));
             }
             // An older agent: nothing listens there.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => NO_FRAMED_RELAY.store(true, Ordering::Relaxed),
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                NO_FRAMED_RELAY.store(true, Ordering::Relaxed)
+            }
             Err(e) => return Err(e),
         }
     }
     Ok((open_relay(vm, ip, port)?, false))
 }
 
-fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<SocketAddr>) -> io::Result<()> {
+fn relay(
+    client: TcpStream,
+    vm: &VmLink,
+    ip: [u8; 4],
+    port: u16,
+    nat: Option<SocketAddr>,
+) -> io::Result<()> {
     client.set_nonblocking(false)?;
     relayed_tcp(&client)?;
     // A Linux host reaches the container's address itself.
@@ -1781,13 +2112,22 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
                 let timed_out = e.kind() == io::ErrorKind::TimedOut;
                 if !timed_out || NAT_TIMEOUTS.fetch_add(1, Ordering::Relaxed) >= 1 {
                     NAT_TIMEOUTS.store(0, Ordering::Relaxed);
-                    *NAT_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + NAT_RETRY);
+                    *NAT_DOWN_UNTIL.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + NAT_RETRY);
                     // Once a run as a warning, with what usually causes it;
                     // each retry after that only notes it.
                     if NAT_WARNED.swap(true, Ordering::Relaxed) {
-                        crate::diag::info!("the VM's NAT network is still unreachable; published ports keep going over vsock", to = addr, error = e);
+                        crate::diag::info!(
+                            "the VM's NAT network is still unreachable; published ports keep going over vsock",
+                            to = addr,
+                            error = e
+                        );
                     } else {
-                        crate::diag::warn!("the VM's NAT network is unreachable, so published ports go over vsock (they still work); a VPN, or Kiri not allowed under Local Network in Privacy & Security, usually causes this", to = addr, error = e);
+                        crate::diag::warn!(
+                            "the VM's NAT network is unreachable, so published ports go over vsock (they still work); a VPN, or Kiri not allowed under Local Network in Privacy & Security, usually causes this",
+                            to = addr,
+                            error = e
+                        );
                     }
                 }
             }
@@ -1800,15 +2140,21 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
     let mut from_guest = std::fs::File::from(guest.fd.try_clone()?);
     let mut client_read = client.try_clone()?;
     let mut client_write = client;
-    let up = std::thread::Builder::new().name("kiri-conn-up".into()).spawn(move || {
-        let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
-            Shutdown::Write => libc::SHUT_WR,
-            _ => libc::SHUT_RDWR,
-        };
-        // SAFETY: shutting down a socket we own.
-        unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
-    })?;
-    let down = if framed { copy_frames(&mut from_guest, &mut client_write) } else { copy(&mut from_guest, &mut client_write) };
+    let up = std::thread::Builder::new()
+        .name("kiri-conn-up".into())
+        .spawn(move || {
+            let how = match pass_on(copy(&mut client_read, &mut to_guest)) {
+                Shutdown::Write => libc::SHUT_WR,
+                _ => libc::SHUT_RDWR,
+            };
+            // SAFETY: shutting down a socket we own.
+            unsafe { libc::shutdown(to_guest.as_raw_fd(), how) };
+        })?;
+    let down = if framed {
+        copy_frames(&mut from_guest, &mut client_write)
+    } else {
+        copy(&mut from_guest, &mut client_write)
+    };
     let _ = client_write.shutdown(pass_on(down));
     let _ = up.join();
     // `guest` drops here: the vsock connection is released on the VM's queue.
@@ -1821,10 +2167,12 @@ fn relay(client: TcpStream, vm: &VmLink, ip: [u8; 4], port: u16, nat: Option<Soc
 fn relay_tcp(client: TcpStream, guest: TcpStream) -> io::Result<()> {
     relayed_tcp(&guest)?;
     let (mut client_read, mut guest_write) = (client.try_clone()?, guest.try_clone()?);
-    let up = std::thread::Builder::new().name("kiri-conn-up".into()).spawn(move || {
-        let how = pass_on(copy(&mut client_read, &mut guest_write));
-        let _ = guest_write.shutdown(how);
-    })?;
+    let up = std::thread::Builder::new()
+        .name("kiri-conn-up".into())
+        .spawn(move || {
+            let how = pass_on(copy(&mut client_read, &mut guest_write));
+            let _ = guest_write.shutdown(how);
+        })?;
     let (mut guest_read, mut client_write) = (guest, client);
     let how = pass_on(copy(&mut guest_read, &mut client_write));
     let _ = client_write.shutdown(how);
@@ -1847,9 +2195,11 @@ fn relay_direct(client: TcpStream, ip: [u8; 4], port: u16) -> io::Result<()> {
     let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), DIRECT_CONNECT)?;
     relayed_tcp(&target)?;
     let (client_read, target_write) = (client.try_clone()?, target.try_clone()?);
-    let up = std::thread::Builder::new().name("kiri-conn-up".into()).spawn(move || {
-        let _ = target_write.shutdown(pass_on(splice_all(&client_read, &target_write)));
-    })?;
+    let up = std::thread::Builder::new()
+        .name("kiri-conn-up".into())
+        .spawn(move || {
+            let _ = target_write.shutdown(pass_on(splice_all(&client_read, &target_write)));
+        })?;
     let _ = client.shutdown(pass_on(splice_all(&target, &client)));
     let _ = up.join();
     Ok(())
@@ -1880,7 +2230,16 @@ fn splice_all(from: &TcpStream, to: &TcpStream) -> io::Result<()> {
     };
     let splice = |from: i32, to: i32, len: usize| loop {
         // SAFETY: splice between descriptors we own, no offsets.
-        let n = unsafe { libc::splice(from, std::ptr::null_mut(), to, std::ptr::null_mut(), len, libc::SPLICE_F_MOVE) };
+        let n = unsafe {
+            libc::splice(
+                from,
+                std::ptr::null_mut(),
+                to,
+                std::ptr::null_mut(),
+                len,
+                libc::SPLICE_F_MOVE,
+            )
+        };
         if n >= 0 {
             return Ok(n as usize);
         }
@@ -1972,7 +2331,11 @@ fn copy_frames(from: &mut impl Read, to: &mut impl Write) -> io::Result<()> {
 /// opposite direction: with no read deadline it would otherwise wait on a
 /// quiet peer forever, holding the session.
 fn pass_on(copied: io::Result<()>) -> Shutdown {
-    if copied.is_ok() { Shutdown::Write } else { Shutdown::Both }
+    if copied.is_ok() {
+        Shutdown::Write
+    } else {
+        Shutdown::Both
+    }
 }
 
 /// Either end of a relayed TCP connection: no read deadline, a write one, and
@@ -1987,12 +2350,28 @@ fn relayed_tcp(s: &TcpStream) -> io::Result<()> {
     let fd = s.as_raw_fd();
     let set = |level, name, v: libc::c_int| {
         // SAFETY: setting an int option on a socket we own, from a local.
-        let r = unsafe { libc::setsockopt(fd, level, name, (&v as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
-        if r == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+        let r = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                (&v as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
     };
     set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1)?;
     set(libc::IPPROTO_TCP, idle, KEEPALIVE_IDLE.as_secs() as _)?;
-    set(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, KEEPALIVE_INTERVAL.as_secs() as _)?;
+    set(
+        libc::IPPROTO_TCP,
+        libc::TCP_KEEPINTVL,
+        KEEPALIVE_INTERVAL.as_secs() as _,
+    )?;
     set(libc::IPPROTO_TCP, libc::TCP_KEEPCNT, KEEPALIVE_PROBES)
 }
 
@@ -2004,8 +2383,20 @@ fn vsock_stall(fd: std::os::fd::RawFd) -> io::Result<()> {
         tv_usec: 0,
     };
     // SAFETY: timeout is valid for the duration of the call on an owned socket.
-    let result = unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, (&timeout as *const libc::timeval).cast(), std::mem::size_of::<libc::timeval>() as libc::socklen_t) };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// What containers reach as `host.docker.internal`.
@@ -2017,13 +2408,20 @@ pub const HOST_BOUND_PORT: u32 = 1026;
 /// `ip[4] port[2]` (always 127.0.0.1 today), and we connect to the Mac's
 /// loopback at that port.
 pub fn serve_host_bound(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-host-bound".into()).spawn(move || {
-        let _ = host_bound(stream);
-    });
+    let _ = std::thread::Builder::new()
+        .name("kiri-host-bound".into())
+        .spawn(move || {
+            let _ = host_bound(stream);
+        });
 }
 
 fn host_bound(stream: kiri_vmm::VsockStream) -> io::Result<()> {
-    let res = host_bound_fd(stream.fd.as_raw_fd(), super::domains::routes, host_loopback(), |p| super::mirror::port() == Some(p));
+    let res = host_bound_fd(
+        stream.fd.as_raw_fd(),
+        super::domains::routes,
+        host_loopback(),
+        |p| super::mirror::port() == Some(p),
+    );
     shutdown_fd(stream.fd.as_raw_fd(), libc::SHUT_RDWR);
     drop(stream);
     res
@@ -2040,15 +2438,27 @@ fn host_bound_fd(
     let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
     let port = u16::from_be_bytes([header[4], header[5]]);
     if !host_bound_allowed(ip, port, router) {
-        crate::diag::warn!("refused a host-bound connection; only 127.0.0.1 is relayed, and never to a container-domain router", to = format!("{ip}:{port}"));
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not relayed"));
+        crate::diag::warn!(
+            "refused a host-bound connection; only 127.0.0.1 is relayed, and never to a container-domain router",
+            to = format!("{ip}:{port}")
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not relayed",
+        ));
     }
     if !loopback_relayed(loopback_on, port, kiris_own) {
         // Once a daemon: a CI job probing host.docker.internal would fill the log.
         if !LOOPBACK_REFUSAL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            crate::diag::info!("refused a container's connection to this Mac's loopback: KIRI_HOST_LOOPBACK is off (logged once)", port = port);
+            crate::diag::info!(
+                "refused a container's connection to this Mac's loopback: KIRI_HOST_LOOPBACK is off (logged once)",
+                port = port
+            );
         }
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "host loopback is off"));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "host loopback is off",
+        ));
     }
     // Refused or unreachable: dropping closes the container's connection,
     // which is what it would see from a real host too.
@@ -2059,7 +2469,8 @@ fn host_bound_fd(
 
 /// The Mac's loopback at `port`: IPv4, then IPv6 for a server on `::1` only (#258).
 fn dial_loopback(port: u16) -> io::Result<TcpStream> {
-    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).or_else(|e| TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).map_err(|_| e))
+    TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+        .or_else(|e| TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).map_err(|_| e))
 }
 
 /// Whether containers reach this Mac's loopback through `host.docker.internal`
@@ -2077,10 +2488,15 @@ pub fn host_loopback() -> bool {
 /// `KIRI_HOST_LOOPBACK`'s value: only an explicit off turns it off, so a
 /// typo leaves Kiri as it was.
 fn host_loopback_from(v: Option<&str>) -> bool {
-    !v.map(str::trim).is_some_and(|v| ["off", "0", "false", "no"].iter().any(|o| v.eq_ignore_ascii_case(o)))
+    !v.map(str::trim).is_some_and(|v| {
+        ["off", "0", "false", "no"]
+            .iter()
+            .any(|o| v.eq_ignore_ascii_case(o))
+    })
 }
 
-static LOOPBACK_REFUSAL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOOPBACK_REFUSAL_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Whether a host-bound connection to `port` is relayed to the Mac's
 /// loopback. With it off, only Kiri's own server there is: the image
@@ -2138,7 +2554,9 @@ pub fn egress_allowed(ip: std::net::Ipv4Addr, port: u16, vm_subnets: &[([u8; 4],
         || o[0] >= 224
         || o == [198, 19, 248, 254]
         || cidr_contains(DEFAULT_VM_SUBNET.0, DEFAULT_VM_SUBNET.1, o)
-        || vm_subnets.iter().any(|&(net, prefix)| cidr_contains(net, prefix, o))
+        || vm_subnets
+            .iter()
+            .any(|&(net, prefix)| cidr_contains(net, prefix, o))
     {
         return false;
     }
@@ -2177,10 +2595,12 @@ pub fn serve_egress(stream: kiri_vmm::VsockStream) {
     let Some(permit) = tcp_permit(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)) else {
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-egress".into()).spawn(move || {
-        let _permit = permit;
-        let _ = egress(stream);
-    });
+    let _ = std::thread::Builder::new()
+        .name("kiri-egress".into())
+        .spawn(move || {
+            let _permit = permit;
+            let _ = egress(stream);
+        });
 }
 
 fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
@@ -2191,8 +2611,14 @@ fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
         let ip = std::net::Ipv4Addr::new(header[0], header[1], header[2], header[3]);
         let port = u16::from_be_bytes([header[4], header[5]]);
         if !egress_target_allowed(ip, port) {
-            crate::diag::warn!("refused an outbound egress connection to a restricted address", to = format!("{ip}:{port}"));
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "egress target not allowed"));
+            crate::diag::warn!(
+                "refused an outbound egress connection to a restricted address",
+                to = format!("{ip}:{port}")
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "egress target not allowed",
+            ));
         }
         let target = TcpStream::connect_timeout(&SocketAddr::from((ip, port)), EGRESS_CONNECT)?;
         relayed_tcp(&target)?;
@@ -2208,7 +2634,10 @@ fn egress(stream: kiri_vmm::VsockStream) -> io::Result<()> {
 pub fn is_tunnel_iface(name: &str) -> bool {
     ["utun", "ipsec", "ppp", "gpd", "feth"]
         .iter()
-        .any(|prefix| name.strip_prefix(prefix).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())))
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// Collapses a set of IPv4 CIDRs, removing duplicates, sub-prefixes already
@@ -2226,7 +2655,9 @@ pub fn collapse_cidrs(cidrs: impl IntoIterator<Item = ([u8; 4], u8)>) -> Vec<([u
     list.dedup();
     let mut disjoint: Vec<([u8; 4], u8)> = Vec::with_capacity(list.len());
     for (net, prefix) in list {
-        if !disjoint.iter().any(|&(broader_net, broader_prefix)| broader_prefix <= prefix && cidr_contains(broader_net, broader_prefix, net)) {
+        if !disjoint.iter().any(|&(broader_net, broader_prefix)| {
+            broader_prefix <= prefix && cidr_contains(broader_net, broader_prefix, net)
+        }) {
             disjoint.push((net, prefix));
         }
     }
@@ -2249,7 +2680,10 @@ pub fn collapse_cidrs(cidrs: impl IntoIterator<Item = ([u8; 4], u8)>) -> Vec<([u
         }
         merged.push(cur);
     }
-    let mut out: Vec<([u8; 4], u8)> = merged.into_iter().map(|(net, prefix)| (net.to_be_bytes(), prefix)).collect();
+    let mut out: Vec<([u8; 4], u8)> = merged
+        .into_iter()
+        .map(|(net, prefix)| (net.to_be_bytes(), prefix))
+        .collect();
     out.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     out
 }
@@ -2283,7 +2717,10 @@ fn is_tunnel_route_skippable(dst: [u8; 4], prefix: u8) -> bool {
 /// whose outgoing interface is a tunnel (`is_tunnel_iface`), skipping
 /// loopback, link-local and multicast/reserved destinations.
 #[cfg(test)]
-pub fn parse_macos_routes(buf: &[u8], ifname_of: impl Fn(u16) -> Option<String>) -> Vec<([u8; 4], u8)> {
+pub fn parse_macos_routes(
+    buf: &[u8],
+    ifname_of: impl Fn(u16) -> Option<String>,
+) -> Vec<([u8; 4], u8)> {
     parse_macos_routes_with_tunnels(buf, ifname_of, &[])
 }
 
@@ -2378,7 +2815,11 @@ pub fn parse_macos_egress_plan(
             }
             let sa_len = msg[pos];
             let sa_family = msg[pos + 1];
-            let step = if sa_len == 0 { 4 } else { ((sa_len as usize) + 3) & !3 };
+            let step = if sa_len == 0 {
+                4
+            } else {
+                ((sa_len as usize) + 3) & !3
+            };
             if bit == 0 {
                 if sa_family != AF_INET_U8 || sa_len < 8 || pos + 8 > msg.len() {
                     ok = false;
@@ -2387,7 +2828,10 @@ pub fn parse_macos_egress_plan(
                 dst = Some([msg[pos + 4], msg[pos + 5], msg[pos + 6], msg[pos + 7]]);
             } else if bit == 2 {
                 let mut mask = [0u8; 4];
-                let avail = (sa_len as usize).min(msg.len().saturating_sub(pos)).saturating_sub(4).min(4);
+                let avail = (sa_len as usize)
+                    .min(msg.len().saturating_sub(pos))
+                    .saturating_sub(4)
+                    .min(4);
                 if avail > 0 {
                     mask[..avail].copy_from_slice(&msg[pos + 4..pos + 4 + avail]);
                 }
@@ -2407,7 +2851,9 @@ pub fn parse_macos_egress_plan(
         } else {
             mask_prefix.unwrap_or(0)
         };
-        let Some(ifname) = ifname_of(ifindex).filter(|s| !s.is_empty()) else { continue };
+        let Some(ifname) = ifname_of(ifindex).filter(|s| !s.is_empty()) else {
+            continue;
+        };
         let net = mask_ipv4(dst_ip, prefix);
         if is_tunnel_route_skippable(net, prefix) {
             continue;
@@ -2423,7 +2869,11 @@ pub fn parse_macos_egress_plan(
         }
     }
 
-    let is_active_tunnel = |name: &str| active_tunnels.iter().any(|t| t.name == name && is_tunnel_iface(&t.name) && is_routable_tunnel_ipv4(t.ip));
+    let is_active_tunnel = |name: &str| {
+        active_tunnels
+            .iter()
+            .any(|t| t.name == name && is_tunnel_iface(&t.name) && is_routable_tunnel_ipv4(t.ip))
+    };
     let mut routes = Vec::new();
     for &(dst, prefix, ref ifname, is_ifscope) in &entries {
         if !is_ifscope || (prefix > 0 && is_active_tunnel(ifname)) {
@@ -2434,7 +2884,8 @@ pub fn parse_macos_egress_plan(
         if !is_tunnel_iface(&t.name) || !is_routable_tunnel_ipv4(t.ip) {
             continue;
         }
-        let is_endpoint = |dst: [u8; 4], prefix: u8| prefix == 32 && (dst == t.ip || t.peer == Some(dst));
+        let is_endpoint =
+            |dst: [u8; 4], prefix: u8| prefix == 32 && (dst == t.ip || t.peer == Some(dst));
         let mut has_unscoped_default = false;
         let mut has_ifscope_default = false;
         let mut has_explicit_narrower = false;
@@ -2477,22 +2928,29 @@ pub fn parse_macos_egress_plan(
         Vec::new()
     } else {
         let kept = non_tunnel_raw.into_iter().filter(|&(b_net, b_prefix)| {
-            tunnel_routes.iter().any(|&(t_net, t_prefix)| t_prefix < b_prefix && cidr_contains(t_net, t_prefix, b_net))
-                && !routes.iter().any(|&(t_net, t_prefix)| t_prefix >= b_prefix && cidr_contains(t_net, t_prefix, b_net))
+            tunnel_routes.iter().any(|&(t_net, t_prefix)| {
+                t_prefix < b_prefix && cidr_contains(t_net, t_prefix, b_net)
+            }) && !routes.iter().any(|&(t_net, t_prefix)| {
+                t_prefix >= b_prefix && cidr_contains(t_net, t_prefix, b_net)
+            })
         });
         collapse_cidrs(kept)
     };
     if !bypass_routes.is_empty() {
         for &(t_net, t_prefix) in &routes {
-            if bypass_routes.iter().any(|&(b_net, b_prefix)| b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net))
-                && !tunnel_routes.contains(&(t_net, t_prefix))
+            if bypass_routes.iter().any(|&(b_net, b_prefix)| {
+                b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net)
+            }) && !tunnel_routes.contains(&(t_net, t_prefix))
             {
                 tunnel_routes.push((t_net, t_prefix));
             }
         }
         tunnel_routes.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     }
-    MacosEgressPlan { tunnel_routes, bypass_routes }
+    MacosEgressPlan {
+        tunnel_routes,
+        bypass_routes,
+    }
 }
 
 /// Whether `identifier` is a split-tunnel/mesh packet-tunnel extension known to
@@ -2511,7 +2969,8 @@ fn is_pure_packet_tunnel_ext(identifier: &str) -> bool {
 fn is_network_ext_category(cat: &str) -> bool {
     matches!(
         cat,
-        "com.apple.system_extension.network_extension" | "com.apple.developer.networking.networkextension"
+        "com.apple.system_extension.network_extension"
+            | "com.apple.developer.networking.networkextension"
     )
 }
 
@@ -2537,8 +2996,12 @@ fn has_active_network_extension_xml(xml: &str) -> bool {
         None => xml,
     };
     for dict in xml_extension_dicts(scope) {
-        let Some(id) = xml_key_string(dict, "identifier") else { continue };
-        let Some(state) = xml_key_string(dict, "state") else { continue };
+        let Some(id) = xml_key_string(dict, "identifier") else {
+            continue;
+        };
+        let Some(state) = xml_key_string(dict, "state") else {
+            continue;
+        };
         if state != "activated_enabled" || id.is_empty() || id.starts_with("com.apple.") {
             continue;
         }
@@ -2560,7 +3023,11 @@ fn has_active_network_extension_xml(xml: &str) -> bool {
 /// `stagedBundleURL`) stay inside their parent extension block.
 fn xml_extension_dicts(xml: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    let base_depth = if xml.trim_start().starts_with("<key>extensions</key>") { 1 } else { 2 };
+    let base_depth = if xml.trim_start().starts_with("<key>extensions</key>") {
+        1
+    } else {
+        2
+    };
     let mut depth = 0usize;
     let mut start: Option<usize> = None;
     let mut i = 0;
@@ -2741,7 +3208,9 @@ fn parse_bplist(buf: &[u8]) -> Option<(usize, Vec<BplistObj<'_>>)> {
 }
 
 fn has_active_network_extension_bplist(buf: &[u8]) -> bool {
-    let Some((top, objs)) = parse_bplist(buf) else { return false };
+    let Some((top, objs)) = parse_bplist(buf) else {
+        return false;
+    };
     let get_dict_field = |pairs: &[(usize, usize)], key: &str| -> Option<usize> {
         pairs.iter().find_map(|&(k, v)| match objs.get(k) {
             Some(BplistObj::Str(s)) if *s == key => Some(v),
@@ -2754,20 +3223,35 @@ fn has_active_network_extension_bplist(buf: &[u8]) -> bool {
             _ => None,
         }
     };
-    let Some(BplistObj::Dict(root)) = objs.get(top) else { return false };
-    let Some(ext_idx) = get_dict_field(root, "extensions") else { return false };
-    let Some(BplistObj::Array(items)) = objs.get(ext_idx) else { return false };
+    let Some(BplistObj::Dict(root)) = objs.get(top) else {
+        return false;
+    };
+    let Some(ext_idx) = get_dict_field(root, "extensions") else {
+        return false;
+    };
+    let Some(BplistObj::Array(items)) = objs.get(ext_idx) else {
+        return false;
+    };
     for &item in items {
-        let Some(BplistObj::Dict(pairs)) = objs.get(item) else { continue };
-        let Some(id) = get_dict_field(pairs, "identifier").and_then(get_str) else { continue };
-        let Some(state) = get_dict_field(pairs, "state").and_then(get_str) else { continue };
+        let Some(BplistObj::Dict(pairs)) = objs.get(item) else {
+            continue;
+        };
+        let Some(id) = get_dict_field(pairs, "identifier").and_then(get_str) else {
+            continue;
+        };
+        let Some(state) = get_dict_field(pairs, "state").and_then(get_str) else {
+            continue;
+        };
         if state != "activated_enabled" || id.is_empty() || id.starts_with("com.apple.") {
             continue;
         }
-        let has_net_cat = get_dict_field(pairs, "categories").is_some_and(|cidx| match objs.get(cidx) {
-            Some(BplistObj::Array(cats)) => cats.iter().any(|&c| get_str(c).is_some_and(is_network_ext_category)),
-            _ => false,
-        });
+        let has_net_cat =
+            get_dict_field(pairs, "categories").is_some_and(|cidx| match objs.get(cidx) {
+                Some(BplistObj::Array(cats)) => cats
+                    .iter()
+                    .any(|&c| get_str(c).is_some_and(is_network_ext_category)),
+                _ => false,
+            });
         if !has_net_cat {
             continue;
         }
@@ -2800,7 +3284,14 @@ pub fn host_egress_routes_with_nat(
     tunnel_routes: &[([u8; 4], u8)],
     is_macos: bool,
 ) -> Vec<String> {
-    host_egress_routes_with_bypass(env_mode, shared_nat, has_net_ext, tunnel_routes, &[], is_macos)
+    host_egress_routes_with_bypass(
+        env_mode,
+        shared_nat,
+        has_net_ext,
+        tunnel_routes,
+        &[],
+        is_macos,
+    )
 }
 
 pub fn host_egress_routes_with_bypass(
@@ -2812,10 +3303,18 @@ pub fn host_egress_routes_with_bypass(
     is_macos: bool,
 ) -> Vec<String> {
     let mode = env_mode.map(str::trim).unwrap_or("auto");
-    if mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("0") || mode.eq_ignore_ascii_case("false") || mode.eq_ignore_ascii_case("no") {
+    if mode.eq_ignore_ascii_case("off")
+        || mode.eq_ignore_ascii_case("0")
+        || mode.eq_ignore_ascii_case("false")
+        || mode.eq_ignore_ascii_case("no")
+    {
         return Vec::new();
     }
-    if mode.eq_ignore_ascii_case("always") || mode.eq_ignore_ascii_case("1") || mode.eq_ignore_ascii_case("true") || mode.eq_ignore_ascii_case("all") {
+    if mode.eq_ignore_ascii_case("always")
+        || mode.eq_ignore_ascii_case("1")
+        || mode.eq_ignore_ascii_case("true")
+        || mode.eq_ignore_ascii_case("all")
+    {
         return vec!["0.0.0.0/0".into()];
     }
     if mode.contains('/') {
@@ -2855,8 +3354,9 @@ pub fn host_egress_routes_with_bypass(
     let mut collapsed = collapse_cidrs(all);
     if !bypass_routes.is_empty() {
         for &(t_net, t_prefix) in tunnel_routes {
-            if bypass_routes.iter().any(|&(b_net, b_prefix)| b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net))
-                && !collapsed.contains(&(t_net, t_prefix))
+            if bypass_routes.iter().any(|&(b_net, b_prefix)| {
+                b_prefix < t_prefix && cidr_contains(b_net, b_prefix, t_net)
+            }) && !collapsed.contains(&(t_net, t_prefix))
             {
                 collapsed.push((t_net, t_prefix));
             }
@@ -2887,17 +3387,45 @@ pub fn host_egress_routes_for(
 
 #[cfg(target_os = "macos")]
 fn dump_macos_route_table() -> Option<Vec<u8>> {
-    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, libc::AF_INET, libc::NET_RT_DUMP, 0];
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_INET,
+        libc::NET_RT_DUMP,
+        0,
+    ];
     let mut len: libc::size_t = 0;
     // SAFETY: sysctl with null oldp queries the required buffer size.
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 6, std::ptr::null_mut(), &mut len, std::ptr::null_mut(), 0) } != 0 || len == 0 {
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            6,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || len == 0
+    {
         return None;
     }
     // Add headroom in case a route is added between the two calls.
     len = len.saturating_add(4096);
     let mut buf = vec![0u8; len];
     // SAFETY: sysctl writes at most `len` bytes into `buf`.
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 6, buf.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } != 0 {
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            6,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+    {
         return None;
     }
     buf.truncate(len);
@@ -2913,7 +3441,11 @@ fn macos_ifname(index: u16) -> Option<String> {
         return None;
     }
     // SAFETY: if_indextoname NUL-terminates `buf` on success.
-    Some(unsafe { std::ffi::CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+    Some(
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -2943,12 +3475,19 @@ fn macos_active_ipv4_tunnels() -> Vec<ActiveTunnel> {
             continue;
         }
         // SAFETY: `ifa_name` is NUL-terminated by `getifaddrs`.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
         if !is_tunnel_iface(&name) {
             continue;
         }
         // SAFETY: `sa_family == AF_INET` guarantees a `sockaddr_in`.
-        let ip = unsafe { (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr }.to_ne_bytes();
+        let ip = unsafe {
+            (*(ifa.ifa_addr as *const libc::sockaddr_in))
+                .sin_addr
+                .s_addr
+        }
+        .to_ne_bytes();
         if !is_routable_tunnel_ipv4(ip) {
             continue;
         }
@@ -2961,7 +3500,8 @@ fn macos_active_ipv4_tunnels() -> Vec<ActiveTunnel> {
                 let mut mask = [0u8; 4];
                 if avail > 0 {
                     // SAFETY: `4 + avail <= sa_len`, within the kernel-allocated sockaddr.
-                    let bytes = unsafe { std::slice::from_raw_parts(ifa.ifa_netmask.cast::<u8>(), sa_len) };
+                    let bytes =
+                        unsafe { std::slice::from_raw_parts(ifa.ifa_netmask.cast::<u8>(), sa_len) };
                     mask[..avail].copy_from_slice(&bytes[4..4 + avail]);
                 }
                 u32::from_be_bytes(mask).leading_ones() as u8
@@ -2986,7 +3526,13 @@ fn macos_active_ipv4_tunnels() -> Vec<ActiveTunnel> {
         } else {
             None
         };
-        let tunnel = ActiveTunnel { name, ip, prefix, peer, point_to_point };
+        let tunnel = ActiveTunnel {
+            name,
+            ip,
+            prefix,
+            peer,
+            point_to_point,
+        };
         if !out.contains(&tunnel) {
             out.push(tunnel);
         }
@@ -3031,9 +3577,11 @@ pub fn sync_egress_routes(vm: &Arc<VmLink>) {
     #[cfg(target_os = "macos")]
     {
         let weak = Arc::downgrade(vm);
-        let _ = std::thread::Builder::new().name("kiri-route-watch".into()).spawn(move || {
-            watch_macos_routes(weak, initial);
-        });
+        let _ = std::thread::Builder::new()
+            .name("kiri-route-watch".into())
+            .spawn(move || {
+                watch_macos_routes(weak, initial);
+            });
     }
 }
 
@@ -3045,7 +3593,10 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
         // SAFETY: `fd` is a fresh descriptor owned only here.
         unsafe {
             libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            let tv = libc::timeval { tv_sec: 2, tv_usec: 0 };
+            let tv = libc::timeval {
+                tv_sec: 2,
+                tv_usec: 0,
+            };
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
@@ -3067,7 +3618,15 @@ fn watch_macos_routes(weak: std::sync::Weak<VmLink>, mut last: Vec<String>) {
                 if n > 0 {
                     // Drain any burst of route messages before dumping once.
                     // SAFETY: non-blocking recv into a local buffer.
-                    while unsafe { libc::recv(s.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT) } > 0 {}
+                    while unsafe {
+                        libc::recv(
+                            s.as_raw_fd(),
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                            libc::MSG_DONTWAIT,
+                        )
+                    } > 0
+                    {}
                     // Refresh `scutil --dns` split-DNS resolvers immediately when
                     // a VPN connects or disconnects, even if a security network
                     // extension already kept `current_egress_routes()` at 0.0.0.0/0 (#1067).
@@ -3168,7 +3727,10 @@ pub(crate) fn is_kiri_socket_path(path: &std::path::Path) -> bool {
     }
     let clean = std::path::PathBuf::from(lexical_clean_path(s));
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| clean.clone());
-    for own in [super::socket_path().ok(), super::home_socket_path().ok()].into_iter().flatten() {
+    for own in [super::socket_path().ok(), super::home_socket_path().ok()]
+        .into_iter()
+        .flatten()
+    {
         let own_clean = std::path::PathBuf::from(lexical_clean_path(&own.to_string_lossy()));
         let own_canon = std::fs::canonicalize(&own).unwrap_or_else(|_| own_clean.clone());
         if canon == own_canon || clean == own_clean {
@@ -3220,7 +3782,10 @@ pub(crate) fn is_known_mac_ssh_agent_sock_path(path: &std::path::Path) -> bool {
         for var in ["HOME", "GNUPGHOME"] {
             if let Some(dir) = std::env::var_os(var).filter(|v| !v.is_empty()) {
                 let base = lexical_clean_path(&dir.to_string_lossy());
-                if clean.strip_prefix(&base).is_some_and(|r| r.starts_with('/')) {
+                if clean
+                    .strip_prefix(&base)
+                    .is_some_and(|r| r.starts_with('/'))
+                {
                     return true;
                 }
             }
@@ -3362,7 +3927,9 @@ fn is_executable_file(path: &std::path::Path) -> bool {
 }
 
 fn gpgconf_agent_ssh_socket(gnupg_home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
-    let bin = gpgconf_candidates().into_iter().find(|p| is_executable_file(p))?;
+    let bin = gpgconf_candidates()
+        .into_iter()
+        .find(|p| is_executable_file(p))?;
     let mut cmd = std::process::Command::new(bin);
     cmd.args(["--list-dirs", "agent-ssh-socket"])
         .stdin(std::process::Stdio::null())
@@ -3386,7 +3953,9 @@ fn gather_gpg_ssh_info(
     home: Option<&std::path::Path>,
     gpgconf_sock: impl FnOnce(Option<&std::path::Path>) -> Option<std::path::PathBuf>,
 ) -> (bool, Vec<std::path::PathBuf>) {
-    let conf_dir = gnupg_home.map(std::path::Path::to_path_buf).or_else(|| home.map(|h| h.join(".gnupg")));
+    let conf_dir = gnupg_home
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| home.map(|h| h.join(".gnupg")));
     let enabled = conf_dir
         .as_deref()
         .and_then(|d| std::fs::read_to_string(d.join("gpg-agent.conf")).ok())
@@ -3436,7 +4005,11 @@ fn resolve_ssh_auth_sock_candidates(
 ) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut push_unique = |p: &std::path::Path| {
-        if !p.as_os_str().is_empty() && !out.iter().any(|existing: &std::path::PathBuf| existing == p) {
+        if !p.as_os_str().is_empty()
+            && !out
+                .iter()
+                .any(|existing: &std::path::PathBuf| existing == p)
+        {
             out.push(p.to_path_buf());
         }
     };
@@ -3469,7 +4042,10 @@ fn resolve_ssh_auth_sock_candidates(
         }
     }
     // 5) Fallback to launchd's Listeners socket from env or launchctl.
-    for p in [inputs.env_sock.as_deref(), inputs.launchctl_sock.as_deref()].into_iter().flatten() {
+    for p in [inputs.env_sock.as_deref(), inputs.launchctl_sock.as_deref()]
+        .into_iter()
+        .flatten()
+    {
         if is_live(p) {
             push_unique(p);
         }
@@ -3482,12 +4058,17 @@ fn resolve_ssh_auth_sock(
     inputs: &SshAuthInputs,
     is_live: impl Fn(&std::path::Path) -> bool,
 ) -> Option<std::path::PathBuf> {
-    resolve_ssh_auth_sock_candidates(inputs, is_live).into_iter().next()
+    resolve_ssh_auth_sock_candidates(inputs, is_live)
+        .into_iter()
+        .next()
 }
 
 fn gather_ssh_auth_inputs(include_preferred: bool) -> SshAuthInputs {
     let preferred = if include_preferred {
-        PREFERRED_SSH_AUTH_SOCK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        PREFERRED_SSH_AUTH_SOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     } else {
         None
     };
@@ -3545,7 +4126,9 @@ pub(crate) fn default_ssh_auth_sock() -> Option<std::path::PathBuf> {
 /// Whether `canon` (already canonicalized) matches the daemon's discovered
 /// host SSH agent socket (`default_ssh_auth_sock()`).
 pub(crate) fn matches_default_ssh_auth_sock(canon: &std::path::Path) -> bool {
-    let Some(default) = default_ssh_auth_sock() else { return false };
+    let Some(default) = default_ssh_auth_sock() else {
+        return false;
+    };
     let default_canon = std::fs::canonicalize(&default).unwrap_or(default);
     canon == default_canon
 }
@@ -3570,15 +4153,21 @@ fn set_preferred_ssh_auth_sock_inner(path: &std::path::Path, strict: bool) -> bo
             .is_some_and(|n| n == "S.gpg-agent.ssh")
             .then(|| gpgconf_agent_ssh_socket(gnupg_home.as_deref()))
             .flatten();
-        is_strict_mac_ssh_agent_sock_path_for(&canon, home.as_deref(), gnupg_home.as_deref(), gpgconf_sock.as_deref())
-            || matches_default_ssh_auth_sock(&canon)
+        is_strict_mac_ssh_agent_sock_path_for(
+            &canon,
+            home.as_deref(),
+            gnupg_home.as_deref(),
+            gpgconf_sock.as_deref(),
+        ) || matches_default_ssh_auth_sock(&canon)
     } else {
         is_known_mac_ssh_agent_sock_path(&canon) || matches_default_ssh_auth_sock(&canon)
     };
     if !allowed {
         return false;
     }
-    *PREFERRED_SSH_AUTH_SOCK.lock().unwrap_or_else(|e| e.into_inner()) = Some(canon);
+    *PREFERRED_SSH_AUTH_SOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(canon);
     true
 }
 
@@ -3602,27 +4191,34 @@ pub(crate) static PREFERRED_SSH_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn current_preferred_ssh_auth_sock() -> Option<std::path::PathBuf> {
-    PREFERRED_SSH_AUTH_SOCK.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    PREFERRED_SSH_AUTH_SOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 #[cfg(test)]
 pub(crate) fn clear_preferred_ssh_auth_sock() {
-    *PREFERRED_SSH_AUTH_SOCK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *PREFERRED_SSH_AUTH_SOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// One container connection to the SSH agent, relayed to the Mac's agent.
 pub fn serve_ssh_agent(stream: kiri_vmm::VsockStream) {
-    let _ = std::thread::Builder::new().name("kiri-ssh-agent".into()).spawn(move || {
-        let guest_fd = stream.fd.as_raw_fd();
-        if let Some(agent) = ssh_auth_sock_candidates_for(true)
-            .into_iter()
-            .find_map(|path| std::os::unix::net::UnixStream::connect(path).ok())
-        {
-            let _ = relay_guest_target(guest_fd, agent.as_raw_fd());
-        }
-        shutdown_fd(guest_fd, libc::SHUT_RDWR);
-        drop(stream);
-    });
+    let _ = std::thread::Builder::new()
+        .name("kiri-ssh-agent".into())
+        .spawn(move || {
+            let guest_fd = stream.fd.as_raw_fd();
+            if let Some(agent) = ssh_auth_sock_candidates_for(true)
+                .into_iter()
+                .find_map(|path| std::os::unix::net::UnixStream::connect(path).ok())
+            {
+                let _ = relay_guest_target(guest_fd, agent.as_raw_fd());
+            }
+            shutdown_fd(guest_fd, libc::SHUT_RDWR);
+            drop(stream);
+        });
 }
 
 /// vsock port the guest dials for the engine's API: containers that mount
@@ -3631,21 +4227,28 @@ pub const ENGINE_API_PORT: u32 = 1036;
 
 /// One container connection to the engine's API, served like any other
 /// client's, marked as a container's.
-pub fn serve_engine_api(stream: kiri_vmm::VsockStream, engine: std::sync::Weak<super::engine::Engine>) {
+pub fn serve_engine_api(
+    stream: kiri_vmm::VsockStream,
+    engine: std::sync::Weak<super::engine::Engine>,
+) {
     let Some(permit) = super::try_acquire_container_conn() else {
         drop(stream);
         return;
     };
-    let _ = std::thread::Builder::new().name("kiri-engine-api".into()).spawn(move || {
-        let _permit = permit;
-        // Served here rather than through the daemon's socket, so the API
-        // knows these requests are a container's (caller.rs).
-        let Some(engine) = engine.upgrade() else { return };
-        let _ = relay_engine_api(&stream.fd, move |ours| {
-            let _ = super::api::serve(ours, engine, super::caller::Caller::Container);
+    let _ = std::thread::Builder::new()
+        .name("kiri-engine-api".into())
+        .spawn(move || {
+            let _permit = permit;
+            // Served here rather than through the daemon's socket, so the API
+            // knows these requests are a container's (caller.rs).
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let _ = relay_engine_api(&stream.fd, move |ours| {
+                let _ = super::api::serve(ours, engine, super::caller::Caller::Container);
+            });
+            drop(stream);
         });
-        drop(stream);
-    });
 }
 
 fn set_nonblocking_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
@@ -3668,7 +4271,15 @@ fn set_nonblocking_cloexec(fd: std::os::fd::RawFd) -> io::Result<()> {
     {
         let one: libc::c_int = 1;
         // SAFETY: best-effort SO_NOSIGPIPE on a descriptor we own.
-        unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_NOSIGPIPE, (&one as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&one as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
     }
     Ok(())
 }
@@ -3710,9 +4321,16 @@ fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration)
         }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest relay header"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out reading guest relay header",
+            ));
         }
-        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
         let wait_ms = rem.as_millis().clamp(1, 5_000) as libc::c_int;
         // SAFETY: polling single descriptor owned by the caller.
         let r = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
@@ -3724,7 +4342,10 @@ fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration)
             return Err(pe);
         }
         if r == 0 && Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out reading guest relay header"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out reading guest relay header",
+            ));
         }
     }
     Ok(())
@@ -3733,7 +4354,10 @@ fn read_exact_timeout(fd: std::os::fd::RawFd, buf: &mut [u8], timeout: Duration)
 /// Single-thread `O_NONBLOCK` `poll()` bidirectional relay between a guest
 /// `VsockStream` descriptor and a host TCP or Unix stream, with zero `dup()`s
 /// of either descriptor (#1077).
-fn relay_guest_target(guest_fd: std::os::fd::RawFd, target_fd: std::os::fd::RawFd) -> io::Result<()> {
+fn relay_guest_target(
+    guest_fd: std::os::fd::RawFd,
+    target_fd: std::os::fd::RawFd,
+) -> io::Result<()> {
     relay_guest_target_with(guest_fd, target_fd, TCP_STALL, POST_TARGET_EOF_GRACE)
 }
 
@@ -3844,7 +4468,11 @@ fn relay_guest_target_with(
         let mut pushed_g2t = false;
         let mut pushed_t2g = false;
 
-        if !g_eof && !t_write_closed && g2t.len() < CAP && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !g_eof
+            && !t_write_closed
+            && g2t.len() < CAP
+            && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             let before = g2t.len();
             match drain_nonblock(guest_fd, &mut g2t, CAP, &mut tmp) {
                 Ok(eof) => {
@@ -3855,7 +4483,10 @@ fn relay_guest_target_with(
             }
         }
 
-        if !t_eof && t2g.len() < CAP && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !t_eof
+            && t2g.len() < CAP
+            && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             let before = t2g.len();
             match drain_nonblock(target_fd, &mut t2g, CAP, &mut tmp) {
                 Ok(eof) => {
@@ -3866,7 +4497,10 @@ fn relay_guest_target_with(
             }
         }
 
-        if !g2t.is_empty() && !t_write_closed && (pushed_g2t || fds[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+        if !g2t.is_empty()
+            && !t_write_closed
+            && (pushed_g2t || fds[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0)
+        {
             match flush_nonblock(target_fd, &mut g2t, CAP) {
                 Ok(wrote) => {
                     if g2t.is_empty() {
@@ -3883,7 +4517,10 @@ fn relay_guest_target_with(
             }
         }
 
-        if !guest_dead && !t2g.is_empty() && (pushed_t2g || fds[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+        if !guest_dead
+            && !t2g.is_empty()
+            && (pushed_t2g || fds[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0)
+        {
             match flush_nonblock(guest_fd, &mut t2g, CAP) {
                 Ok(wrote) => {
                     if t2g.is_empty() {
@@ -3920,7 +4557,12 @@ fn relay_guest_target_with(
 }
 
 /// Non-blocking drain into `buf` up to `cap`; returns `Ok(true)` on EOF.
-fn drain_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, cap: usize, tmp: &mut [u8]) -> io::Result<bool> {
+fn drain_nonblock(
+    fd: std::os::fd::RawFd,
+    buf: &mut VecDeque<u8>,
+    cap: usize,
+    tmp: &mut [u8],
+) -> io::Result<bool> {
     while buf.len() < cap {
         let want = (cap - buf.len()).min(tmp.len());
         // SAFETY: `tmp` has at least `want` writable bytes and `fd` is open.
@@ -3942,7 +4584,11 @@ fn drain_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, cap: usize, tm
 }
 
 /// Non-blocking flush from `buf` (`<= chunk_cap` per write); returns bytes written.
-fn flush_nonblock(fd: std::os::fd::RawFd, buf: &mut VecDeque<u8>, chunk_cap: usize) -> io::Result<usize> {
+fn flush_nonblock(
+    fd: std::os::fd::RawFd,
+    buf: &mut VecDeque<u8>,
+    chunk_cap: usize,
+) -> io::Result<usize> {
     let mut wrote = 0;
     while !buf.is_empty() {
         let (head, _) = buf.as_slices();
@@ -4012,10 +4658,12 @@ fn relay_engine_api_with(
         ours: ours.try_clone()?,
         _done_w: done_w,
     };
-    let served = match std::thread::Builder::new().name("kiri-api".into()).spawn(move || {
-        let _signal = signal;
-        serve(ours);
-    }) {
+    let served = match std::thread::Builder::new()
+        .name("kiri-api".into())
+        .spawn(move || {
+            let _signal = signal;
+            serve(ours);
+        }) {
         Ok(t) => t,
         Err(e) => {
             shutdown_fd(guest_fd, libc::SHUT_RDWR);
@@ -4113,7 +4761,11 @@ fn relay_engine_api_with(
         let mut pushed_g2a = false;
         let mut pushed_a2g = false;
 
-        if !g_eof && !a_write_closed && g2a.len() < CAP && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !g_eof
+            && !a_write_closed
+            && g2a.len() < CAP
+            && fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             let before = g2a.len();
             match drain_nonblock(guest_fd, &mut g2a, CAP, &mut tmp) {
                 Ok(eof) => {
@@ -4124,7 +4776,10 @@ fn relay_engine_api_with(
             }
         }
 
-        if !a_eof && a2g.len() < CAP && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if !a_eof
+            && a2g.len() < CAP
+            && fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
+        {
             let before = a2g.len();
             match drain_nonblock(api_fd, &mut a2g, CAP, &mut tmp) {
                 Ok(eof) => {
@@ -4135,14 +4790,20 @@ fn relay_engine_api_with(
             }
         }
 
-        if !g2a.is_empty() && !a_write_closed && (pushed_g2a || fds[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+        if !g2a.is_empty()
+            && !a_write_closed
+            && (pushed_g2a || fds[1].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0)
+        {
             if flush_nonblock(api_fd, &mut g2a, CAP).is_err() {
                 a_write_closed = true;
                 g2a.clear();
             }
         }
 
-        if !guest_dead && !a2g.is_empty() && (pushed_a2g || fds[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0) {
+        if !guest_dead
+            && !a2g.is_empty()
+            && (pushed_a2g || fds[0].revents & (libc::POLLOUT | libc::POLLHUP | libc::POLLERR) != 0)
+        {
             match flush_nonblock(guest_fd, &mut a2g, CAP) {
                 Ok(wrote) => {
                     if a2g.is_empty() {
@@ -4194,11 +4855,21 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
         if f.get(3) != Some(&"0A") {
             continue;
         }
-        let Some((addr, port)) = f.get(1).and_then(|a| a.split_once(':')) else { continue };
-        let Ok(port) = u16::from_str_radix(port, 16) else { continue };
+        let Some((addr, port)) = f.get(1).and_then(|a| a.split_once(':')) else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port, 16) else {
+            continue;
+        };
         // The kernel prints each 32-bit word of the address in the guest's
         // own byte order, which is little-endian on every guest we run.
-        let words: Option<Vec<[u8; 4]>> = (0..addr.len() / 8).map(|i| addr.get(i * 8..i * 8 + 8).and_then(|w| u32::from_str_radix(w, 16).ok()).map(u32::to_le_bytes)).collect();
+        let words: Option<Vec<[u8; 4]>> = (0..addr.len() / 8)
+            .map(|i| {
+                addr.get(i * 8..i * 8 + 8)
+                    .and_then(|w| u32::from_str_radix(w, 16).ok())
+                    .map(u32::to_le_bytes)
+            })
+            .collect();
         let ok = match (addr.len(), words) {
             (8, Some(w)) => v4_reach(Ipv4Addr::from(w[0])),
             (32, Some(w)) => {
@@ -4208,7 +4879,11 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
             _ => continue,
         };
         if port != 0 {
-            if ok { reach.insert(port) } else { local.insert(port) };
+            if ok {
+                reach.insert(port)
+            } else {
+                local.insert(port)
+            };
         }
     }
     let local = local.difference(&reach).copied().collect();
@@ -4217,7 +4892,11 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS, TCP_SESSIONS, dial_loopback, host_bound_allowed, host_loopback_from, kernel_forwards, kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit};
+    use super::{
+        MAX_PEER_SESSIONS, MAX_REMOTE_SESSIONS, MAX_TCP_SESSIONS, NAT_PORTS, REMOTE_SESSIONS,
+        TCP_SESSIONS, dial_loopback, host_bound_allowed, host_loopback_from, kernel_forwards,
+        kernel_host_ip, listening, loopback_relayed, nat_port, relays_too, tcp_permit,
+    };
     use std::net::IpAddr;
     use std::sync::atomic::Ordering;
 
@@ -4226,19 +4905,50 @@ mod tests {
     /// is the usual dual-stack wildcard; `::` is IPv6 alone.
     #[test]
     fn the_network_default_host_address_applies_only_to_bindings_without_one() {
-        let b = |ip: &str| super::Binding { container_port: 80, proto: "tcp".into(), host_ip: ip.into(), host_port: 8080 };
-        let b_udp = |ip: &str| super::Binding { container_port: 80, proto: "udp".into(), host_ip: ip.into(), host_port: 8080 };
+        let b = |ip: &str| super::Binding {
+            container_port: 80,
+            proto: "tcp".into(),
+            host_ip: ip.into(),
+            host_port: 8080,
+        };
+        let b_udp = |ip: &str| super::Binding {
+            container_port: 80,
+            proto: "udp".into(),
+            host_ip: ip.into(),
+            host_port: 8080,
+        };
         let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
         let both = vec![("0.0.0.0".to_owned(), true), ("::".to_owned(), false)];
         assert_eq!(super::listen_addrs(&b(""), None), both);
         assert_eq!(super::listen_addrs(&b(""), ip("0.0.0.0")), both);
-        assert_eq!(super::listen_addrs(&b(""), ip("127.0.0.1")), vec![("127.0.0.1".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b_udp(""), ip("127.0.0.1")), vec![("127.0.0.1".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b(""), ip("::")), vec![("::".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b(""), ip("::1")), vec![("::1".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b("0.0.0.0"), ip("127.0.0.1")), vec![("0.0.0.0".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b("[::1]"), ip("127.0.0.1")), vec![("::1".to_owned(), true)]);
-        assert_eq!(super::listen_addrs(&b("10.0.0.2"), None), vec![("10.0.0.2".to_owned(), true)]);
+        assert_eq!(
+            super::listen_addrs(&b(""), ip("127.0.0.1")),
+            vec![("127.0.0.1".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b_udp(""), ip("127.0.0.1")),
+            vec![("127.0.0.1".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b(""), ip("::")),
+            vec![("::".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b(""), ip("::1")),
+            vec![("::1".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b("0.0.0.0"), ip("127.0.0.1")),
+            vec![("0.0.0.0".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b("[::1]"), ip("127.0.0.1")),
+            vec![("::1".to_owned(), true)]
+        );
+        assert_eq!(
+            super::listen_addrs(&b("10.0.0.2"), None),
+            vec![("10.0.0.2".to_owned(), true)]
+        );
     }
 
     /// host.docker.internal reaches the Mac's loopback, but never the
@@ -4250,8 +4960,14 @@ mod tests {
         let router = |p: u16| p == 80 || p == 443;
         assert!(!host_bound_allowed(local, 80, router));
         assert!(!host_bound_allowed(local, 443, router));
-        assert!(host_bound_allowed(local, 5432, router), "other loopback services stay reachable");
-        assert!(!host_bound_allowed(std::net::Ipv4Addr::new(10, 0, 0, 1), 5432, router), "loopback only");
+        assert!(
+            host_bound_allowed(local, 5432, router),
+            "other loopback services stay reachable"
+        );
+        assert!(
+            !host_bound_allowed(std::net::Ipv4Addr::new(10, 0, 0, 1), 5432, router),
+            "loopback only"
+        );
     }
 
     /// `KIRI_HOST_LOOPBACK=off` keeps containers away from the Mac's
@@ -4262,14 +4978,30 @@ mod tests {
         for off in ["off", "OFF", " 0 ", "false", "FALSE", "no", "NO"] {
             assert!(!host_loopback_from(Some(off)), "{off:?}");
         }
-        for on in [None, Some(""), Some("on"), Some("1"), Some("yes"), Some("of")] {
+        for on in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("1"),
+            Some("yes"),
+            Some("of"),
+        ] {
             assert!(host_loopback_from(on), "{on:?}");
         }
         let mirror = |p: u16| p == 5050;
         assert!(loopback_relayed(true, 5432, mirror), "on: every port");
-        assert!(!loopback_relayed(false, 5432, mirror), "off: a Mac service is refused");
-        assert!(loopback_relayed(false, 5050, mirror), "off: Kiri's own mirror still answers builds");
-        assert!(!loopback_relayed(false, 5050, |_| false), "off, with no mirror: nothing");
+        assert!(
+            !loopback_relayed(false, 5432, mirror),
+            "off: a Mac service is refused"
+        );
+        assert!(
+            loopback_relayed(false, 5050, mirror),
+            "off: Kiri's own mirror still answers builds"
+        );
+        assert!(
+            !loopback_relayed(false, 5050, |_| false),
+            "off, with no mirror: nothing"
+        );
     }
 
     /// A published port's socket and wake pipe are close-on-exec, so a child
@@ -4284,31 +5016,59 @@ mod tests {
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
             flags >= 0 && flags & libc::FD_CLOEXEC != 0
         };
-        for (addr, udp) in [("127.0.0.1:0", false), ("127.0.0.1:0", true), ("[::1]:0", false), ("[::1]:0", true)] {
-            let Ok(fd) = super::bind_socket(addr.parse().unwrap(), udp) else { continue };
+        for (addr, udp) in [
+            ("127.0.0.1:0", false),
+            ("127.0.0.1:0", true),
+            ("[::1]:0", false),
+            ("[::1]:0", true),
+        ] {
+            let Ok(fd) = super::bind_socket(addr.parse().unwrap(), udp) else {
+                continue;
+            };
             assert!(cloexec(&fd), "{addr} udp={udp}");
         }
         #[cfg(target_os = "macos")]
         for udp in [false, true] {
-            assert!(cloexec(&super::bind_socket_on_if("127.0.0.1:0".parse().unwrap(), udp, true).unwrap()));
+            assert!(cloexec(
+                &super::bind_socket_on_if("127.0.0.1:0".parse().unwrap(), udp, true).unwrap()
+            ));
         }
 
         let (pipe_r, pipe_w) = super::pipe().unwrap();
         assert!(cloexec(&pipe_r) && cloexec(&pipe_w));
 
         let fd = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let port = std::net::TcpListener::from(fd.try_clone().unwrap()).local_addr().unwrap().port();
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let port = std::net::TcpListener::from(fd.try_clone().unwrap())
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
         drop(fd);
         drop(pipe_w);
-        let again = super::bind_socket(("127.0.0.1:".to_owned() + &port.to_string()).parse().unwrap(), false);
+        let again = super::bind_socket(
+            ("127.0.0.1:".to_owned() + &port.to_string())
+                .parse()
+                .unwrap(),
+            false,
+        );
         let mut pipe_file = std::fs::File::from(pipe_r);
         let mut buf = [0u8; 1];
         let eof = pipe_file.read(&mut buf);
         let _ = child.kill();
         let _ = child.wait();
-        assert!(again.is_ok(), "port {port} still held by the child: {:?}", again.err());
-        assert_eq!(eof.unwrap(), 0, "wake pipe write end must not be inherited by child");
+        assert!(
+            again.is_ok(),
+            "port {port} still held by the child: {:?}",
+            again.err()
+        );
+        assert_eq!(
+            eof.unwrap(),
+            0,
+            "wake pipe write end must not be inherited by child"
+        );
     }
 
     /// A Mac server on `::1` only (Node's `localhost`) is reached; one on
@@ -4317,19 +5077,34 @@ mod tests {
     fn host_docker_internal_reaches_a_server_on_either_loopback() {
         let v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
         let port = v6.local_addr().unwrap().port();
-        assert_eq!(dial_loopback(port).unwrap().peer_addr().unwrap().ip(), IpAddr::from(std::net::Ipv6Addr::LOCALHOST));
+        assert_eq!(
+            dial_loopback(port).unwrap().peer_addr().unwrap().ip(),
+            IpAddr::from(std::net::Ipv6Addr::LOCALHOST)
+        );
         let v4 = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
-        assert_eq!(dial_loopback(port).unwrap().peer_addr().unwrap().ip(), IpAddr::from(std::net::Ipv4Addr::LOCALHOST));
+        assert_eq!(
+            dial_loopback(port).unwrap().peer_addr().unwrap().ip(),
+            IpAddr::from(std::net::Ipv4Addr::LOCALHOST)
+        );
         drop((v4, v6));
-        assert_eq!(dial_loopback(port).unwrap_err().kind(), std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(
+            dial_loopback(port).unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
     }
 
     /// A clash names the other program holding the port, never Kiri itself.
     #[test]
     fn a_taken_port_names_the_program_that_has_it() {
         use super::holder_in;
-        assert_eq!(holder_in("p85299\ncPython\nf3\n").as_deref(), Some("Python"));
-        assert_eq!(holder_in("p10\nckiri\nf7\np11\ncOrbStack Helper\nf9\n").as_deref(), Some("OrbStack Helper"));
+        assert_eq!(
+            holder_in("p85299\ncPython\nf3\n").as_deref(),
+            Some("Python")
+        );
+        assert_eq!(
+            holder_in("p10\nckiri\nf7\np11\ncOrbStack Helper\nf9\n").as_deref(),
+            Some("OrbStack Helper")
+        );
         assert_eq!(holder_in("p10\nckiri\nf7\n"), None);
         assert_eq!(holder_in("p10\ncKiri Dev\n"), None);
         assert_eq!(holder_in(""), None);
@@ -4396,11 +5171,24 @@ mod tests {
     #[test]
     fn a_port_on_both_families_counts_once() {
         let both: Vec<&str> = TCP.iter().chain(TCP6.iter()).copied().collect();
-        assert_eq!(listening(&both, false), (vec![80, 443, 4567], vec![3306, 8080, 9090]));
+        assert_eq!(
+            listening(&both, false),
+            (vec![80, 443, 4567], vec![3306, 8080, 9090])
+        );
         // Bound to loopback and to every address: reachable, not listed twice.
-        let lines = [TCP[1], TCP[3].replace("0200A8C0:11D7", "0100007F:11D7").replace(" 01 ", " 0A ").as_str()].map(str::to_owned);
+        let lines = [
+            TCP[1],
+            TCP[3]
+                .replace("0200A8C0:11D7", "0100007F:11D7")
+                .replace(" 01 ", " 0A ")
+                .as_str(),
+        ]
+        .map(str::to_owned);
         assert_eq!(listening(&lines, false), (vec![4567], vec![]));
-        assert_eq!(listening(&["garbage", "1: zz:11D7 0:0 0A", ""], false), (vec![], vec![]));
+        assert_eq!(
+            listening(&["garbage", "1: zz:11D7 0:0 0A", ""], false),
+            (vec![], vec![])
+        );
     }
 
     /// A quiet connection stays open, as through docker-proxy (#388); keepalive
@@ -4419,7 +5207,18 @@ mod tests {
             let mut v: libc::c_int = 0;
             let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
             // SAFETY: reading an int option of a socket we own into a local.
-            assert_eq!(unsafe { libc::getsockopt(s.as_raw_fd(), level, name, (&mut v as *mut libc::c_int).cast(), &mut len) }, 0);
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        s.as_raw_fd(),
+                        level,
+                        name,
+                        (&mut v as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                },
+                0
+            );
             v
         };
         assert_ne!(opt(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
@@ -4427,13 +5226,18 @@ mod tests {
         let idle = libc::TCP_KEEPALIVE;
         #[cfg(not(target_os = "macos"))]
         let idle = libc::TCP_KEEPIDLE;
-        assert_eq!(opt(libc::IPPROTO_TCP, idle), KEEPALIVE_IDLE.as_secs() as libc::c_int);
+        assert_eq!(
+            opt(libc::IPPROTO_TCP, idle),
+            KEEPALIVE_IDLE.as_secs() as libc::c_int
+        );
     }
 
     #[test]
     fn tcp_permits_are_bounded_and_released() {
         let local: IpAddr = "127.0.0.1".parse().unwrap();
-        let held: Vec<_> = (0..MAX_TCP_SESSIONS).map(|_| tcp_permit(local).expect("permit below limit")).collect();
+        let held: Vec<_> = (0..MAX_TCP_SESSIONS)
+            .map(|_| tcp_permit(local).expect("permit below limit"))
+            .collect();
         assert!(tcp_permit(local).is_none());
         drop(held);
         assert_eq!(TCP_SESSIONS.load(Ordering::Relaxed), 0);
@@ -4442,9 +5246,14 @@ mod tests {
 
         // One LAN host: its own share only, and the Mac still gets in.
         let lan: IpAddr = "192.168.2.50".parse().unwrap();
-        let flood: Vec<_> = (0..MAX_PEER_SESSIONS).map(|_| tcp_permit(lan).expect("below the peer limit")).collect();
+        let flood: Vec<_> = (0..MAX_PEER_SESSIONS)
+            .map(|_| tcp_permit(lan).expect("below the peer limit"))
+            .collect();
         assert!(tcp_permit(lan).is_none());
-        assert!(tcp_permit("::ffff:192.168.2.50".parse().unwrap()).is_none(), "a v4-mapped address is the same peer");
+        assert!(
+            tcp_permit("::ffff:192.168.2.50".parse().unwrap()).is_none(),
+            "a v4-mapped address is the same peer"
+        );
         assert!(tcp_permit("192.168.2.51".parse().unwrap()).is_some());
         assert!(tcp_permit(local).is_some());
         assert!(tcp_permit("::1".parse().unwrap()).is_some());
@@ -4454,7 +5263,9 @@ mod tests {
             .collect();
         assert_eq!(flood.len() + many.len(), MAX_REMOTE_SESSIONS);
         assert!(tcp_permit("10.9.9.9".parse().unwrap()).is_none());
-        let mac: Vec<_> = (0..MAX_TCP_SESSIONS - MAX_REMOTE_SESSIONS).map(|_| tcp_permit(local).expect("the Mac's share")).collect();
+        let mac: Vec<_> = (0..MAX_TCP_SESSIONS - MAX_REMOTE_SESSIONS)
+            .map(|_| tcp_permit(local).expect("the Mac's share"))
+            .collect();
         assert!(tcp_permit(local).is_none());
         drop((flood, many, mac));
         assert_eq!(TCP_SESSIONS.load(Ordering::Relaxed), 0);
@@ -4480,8 +5291,14 @@ mod tests {
         // A second later, `NAT_RATE` more; never more than the burst.
         let later = |secs| t0 + Duration::from_secs(secs);
         assert_eq!(drain(Some(state), later(1)).0, super::NAT_RATE as usize);
-        assert_eq!(super::take_budget(None, later(3600)).0 .0, super::NAT_BURST - 1.0);
-        assert_eq!(super::take_budget(Some(state), later(3600)).0 .0, super::NAT_BURST - 1.0);
+        assert_eq!(
+            super::take_budget(None, later(3600)).0.0,
+            super::NAT_BURST - 1.0
+        );
+        assert_eq!(
+            super::take_budget(Some(state), later(3600)).0.0,
+            super::NAT_BURST - 1.0
+        );
     }
 
     #[test]
@@ -4494,7 +5311,8 @@ mod tests {
         // Whole, and cut at every byte: frames and lengths split across reads.
         for cut in 0..stream.len() {
             let (mut d, mut out) = (super::Deframer::default(), Vec::new());
-            let ended = d.feed(&stream[..cut], &mut out).unwrap() || d.feed(&stream[cut..], &mut out).unwrap();
+            let ended = d.feed(&stream[..cut], &mut out).unwrap()
+                || d.feed(&stream[cut..], &mut out).unwrap();
             assert!(ended, "cut at {cut}");
             assert_eq!(out, b"HTTP/1.0 200 OK\r\n", "cut at {cut}");
         }
@@ -4509,8 +5327,19 @@ mod tests {
 
     #[test]
     fn loopback_ports_are_the_ones_on_the_macs_loopback() {
-        let bound = [(80, "0.0.0.0", 8080), (80, "::", 8080), (81, "", 8081), (5000, "127.0.0.1", 5999), (5000, "127.0.0.1", 5999), (443, "192.168.1.5", 8443), (53, "::1", 5353)];
-        assert_eq!(super::loopback_ports(bound.into_iter()), vec![(80, 8080), (81, 8081), (5000, 5999)]);
+        let bound = [
+            (80, "0.0.0.0", 8080),
+            (80, "::", 8080),
+            (81, "", 8081),
+            (5000, "127.0.0.1", 5999),
+            (5000, "127.0.0.1", 5999),
+            (443, "192.168.1.5", 8443),
+            (53, "::1", 5353),
+        ];
+        assert_eq!(
+            super::loopback_ports(bound.into_iter()),
+            vec![(80, 8080), (81, 8081), (5000, 5999)]
+        );
     }
 
     #[test]
@@ -4553,7 +5382,10 @@ mod tests {
         ] {
             assert!(!egress_allowed(bad, 443, &extra), "{bad} must be rejected");
         }
-        assert!(!egress_allowed(Ipv4Addr::new(10, 0, 5, 10), 0, &extra), "port 0 must be rejected");
+        assert!(
+            !egress_allowed(Ipv4Addr::new(10, 0, 5, 10), 0, &extra),
+            "port 0 must be rejected"
+        );
 
         // Split-tunnel VPN RFC1918 targets, Tailscale CGNAT, NetworkExtension
         // Fake-IP (198.18.0.0/15), and public internet targets are allowed.
@@ -4580,10 +5412,25 @@ mod tests {
         assert!(super::egress_target_allowed(inside, 443), "not learned yet");
         super::set_vm_subnet(gateway.octets(), super::VM_UPLINK_PREFIX);
         super::set_vm_subnet(gateway.octets(), super::VM_UPLINK_PREFIX);
-        assert_eq!(super::current_vm_subnets().iter().filter(|&&s| s == ([192, 168, 205, 0], 24)).count(), 1);
-        assert!(!super::egress_target_allowed(inside, 443), "{inside} is in the VM's NAT subnet");
-        assert!(!super::egress_target_allowed(gateway, 443), "{gateway} is the Mac's side of the NAT");
-        assert!(super::egress_target_allowed(outside, 443), "{outside} is outside it");
+        assert_eq!(
+            super::current_vm_subnets()
+                .iter()
+                .filter(|&&s| s == ([192, 168, 205, 0], 24))
+                .count(),
+            1
+        );
+        assert!(
+            !super::egress_target_allowed(inside, 443),
+            "{inside} is in the VM's NAT subnet"
+        );
+        assert!(
+            !super::egress_target_allowed(gateway, 443),
+            "{gateway} is the Mac's side of the NAT"
+        );
+        assert!(
+            super::egress_target_allowed(outside, 443),
+            "{outside} is outside it"
+        );
     }
 
     /// Builds a BSD `rt_msghdr` (92 bytes) followed by `RTA_DST`, optional
@@ -4644,23 +5491,53 @@ mod tests {
 
         let mut dump = Vec::new();
         // Primary default route on en0 (index 1): 0.0.0.0/0
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_GATEWAY | RTF_STATIC, [0, 0, 0, 0], Some(&[])));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP | RTF_GATEWAY | RTF_STATIC,
+            [0, 0, 0, 0],
+            Some(&[]),
+        ));
         // Interface-scoped default route on utun4 (index 2): must be ignored!
         dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_IFSCOPE, [0, 0, 0, 0], Some(&[])));
         // OpenVPN split-tunnel route 10.0.5.0/24 on utun4 (index 2), truncated 3-byte radix mask
-        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_STATIC, [10, 0, 5, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(
+            2,
+            RTF_UP | RTF_STATIC,
+            [10, 0, 5, 0],
+            Some(&[255, 255, 255]),
+        ));
         // Redundant /32 host route inside 10.0.5.0/24 on utun4: collapsed into 10.0.5.0/24
         dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_HOST, [10, 0, 5, 10], None));
         // Corporate /16 route on ipsec0 (index 3), truncated 2-byte radix mask
-        dump.extend_from_slice(&bsd_rtm(3, RTF_UP | RTF_STATIC, [172, 20, 0, 0], Some(&[255, 255])));
+        dump.extend_from_slice(&bsd_rtm(
+            3,
+            RTF_UP | RTF_STATIC,
+            [172, 20, 0, 0],
+            Some(&[255, 255]),
+        ));
         // Tailscale CGNAT 100.64.0.0/10 on utun5 (index 4), truncated 2-byte radix mask
-        dump.extend_from_slice(&bsd_rtm(4, RTF_UP | RTF_STATIC, [100, 64, 0, 0], Some(&[255, 192])));
+        dump.extend_from_slice(&bsd_rtm(
+            4,
+            RTF_UP | RTF_STATIC,
+            [100, 64, 0, 0],
+            Some(&[255, 192]),
+        ));
         // Multicast 224.0.0.0/4 and loopback on utun4: must be ignored
         dump.extend_from_slice(&bsd_rtm(2, RTF_UP, [224, 0, 0, 0], Some(&[240])));
         dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_HOST, [127, 0, 0, 1], None));
         // Cloned ARP entry on utun4 and regular LAN route on en0: must be ignored
-        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_WASCLONED | RTF_LLINFO, [10, 99, 0, 1], None));
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP, [192, 168, 1, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(
+            2,
+            RTF_UP | RTF_WASCLONED | RTF_LLINFO,
+            [10, 99, 0, 1],
+            None,
+        ));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP,
+            [192, 168, 1, 0],
+            Some(&[255, 255, 255]),
+        ));
 
         let ifname = |idx: u16| match idx {
             1 => Some("en0".into()),
@@ -4681,7 +5558,8 @@ mod tests {
     }
 
     #[test]
-    fn system_extensions_plist_detects_active_security_extensions_and_ignores_inactive_or_tailscale() {
+    fn system_extensions_plist_detects_active_security_extensions_and_ignores_inactive_or_tailscale()
+     {
         let active_kaspersky_and_forticlient = br#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -4716,7 +5594,9 @@ mod tests {
     </array>
 </dict>
 </plist>"#;
-        assert!(super::has_active_network_extension(active_kaspersky_and_forticlient));
+        assert!(super::has_active_network_extension(
+            active_kaspersky_and_forticlient
+        ));
 
         let deactivated_or_tailscale = br#"<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -4756,7 +5636,9 @@ mod tests {
     </array>
 </dict>
 </plist>"#;
-        assert!(!super::has_active_network_extension(deactivated_or_tailscale));
+        assert!(!super::has_active_network_extension(
+            deactivated_or_tailscale
+        ));
 
         assert_eq!(
             super::host_egress_routes_for(Some("auto"), false, &[([10, 0, 5, 0], 24)], true),
@@ -4770,7 +5652,10 @@ mod tests {
             super::host_egress_routes_for(Some("always"), false, &[], false),
             vec!["0.0.0.0/0"]
         );
-        assert!(super::host_egress_routes_for(Some("off"), true, &[([10, 0, 5, 0], 24)], true).is_empty());
+        assert!(
+            super::host_egress_routes_for(Some("off"), true, &[([10, 0, 5, 0], 24)], true)
+                .is_empty()
+        );
         assert_eq!(
             super::host_egress_routes_for(Some("10.254.99.0/24"), false, &[], false),
             vec!["10.254.99.0/24"]
@@ -4780,18 +5665,51 @@ mod tests {
     #[test]
     fn a_list_from_windows_answers_without_running_ipconfig() {
         let probe = || panic!("ipconfig.exe must not run while Windows' list is known");
-        let online = std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(&["192.0.2.50".into()])));
-        assert!(super::lookup_host_ip_in(&online, None, "192.0.2.50".parse().unwrap(), probe));
-        assert!(super::lookup_host_ip_in(&online, None, "127.0.0.1".parse().unwrap(), probe));
-        assert!(!super::lookup_host_ip_in(&online, None, "198.51.100.1".parse().unwrap(), probe));
+        let online = std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(&[
+            "192.0.2.50".into(),
+        ])));
+        assert!(super::lookup_host_ip_in(
+            &online,
+            None,
+            "192.0.2.50".parse().unwrap(),
+            probe
+        ));
+        assert!(super::lookup_host_ip_in(
+            &online,
+            None,
+            "127.0.0.1".parse().unwrap(),
+            probe
+        ));
+        assert!(!super::lookup_host_ip_in(
+            &online,
+            None,
+            "198.51.100.1".parse().unwrap(),
+            probe
+        ));
 
         // Offline / Airplane-mode laptops report only loopback (or empty); kiri-win's
         // report is still authoritative and must not trigger an ipconfig.exe probe.
         for offline_ips in [&["127.0.0.1".to_owned(), "::1".to_owned()][..], &[][..]] {
-            let offline = std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(offline_ips)));
-            assert!(super::lookup_host_ip_in(&offline, None, "127.0.0.1".parse().unwrap(), probe));
-            assert!(super::lookup_host_ip_in(&offline, None, "::1".parse().unwrap(), probe));
-            assert!(!super::lookup_host_ip_in(&offline, None, "172.24.5.99".parse().unwrap(), probe));
+            let offline =
+                std::sync::Mutex::new(Some(super::KnownHostIps::reported_by_windows(offline_ips)));
+            assert!(super::lookup_host_ip_in(
+                &offline,
+                None,
+                "127.0.0.1".parse().unwrap(),
+                probe
+            ));
+            assert!(super::lookup_host_ip_in(
+                &offline,
+                None,
+                "::1".parse().unwrap(),
+                probe
+            ));
+            assert!(!super::lookup_host_ip_in(
+                &offline,
+                None,
+                "172.24.5.99".parse().unwrap(),
+                probe
+            ));
         }
     }
 
@@ -4810,19 +5728,63 @@ mod tests {
         super::set_windows_host_ips_in(
             &writer,
             Some(&dir),
-            &["192.0.2.50".into(), "[2001:db8::42]%12".into(), "0.0.0.0".into()],
+            &[
+                "192.0.2.50".into(),
+                "[2001:db8::42]%12".into(),
+                "0.0.0.0".into(),
+            ],
         );
         assert!(dir.join("win-host-ips.json").is_file());
 
         // After a daemon restart (`None` in memory), persisted win-host-ips.json answers directly
         // when WSL interop cannot run `ipconfig.exe` (such as Kiri's own distro).
         let restarted = std::sync::Mutex::new(None);
-        let probe = || panic!("persisted win-host-ips.json must answer without probing ipconfig.exe when interop is off");
+        let probe = || {
+            panic!(
+                "persisted win-host-ips.json must answer without probing ipconfig.exe when interop is off"
+            )
+        };
         let now = std::time::Instant::now();
-        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "192.0.2.50".parse().unwrap(), true, false, now, probe));
-        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "2001:db8::42".parse().unwrap(), true, false, now, probe));
-        assert!(super::lookup_host_ip_with(&restarted, None, Some(&dir), "127.0.0.1".parse().unwrap(), true, false, now, probe));
-        assert!(!super::lookup_host_ip_with(&restarted, None, Some(&dir), "172.24.5.99".parse().unwrap(), false, false, now, probe));
+        assert!(super::lookup_host_ip_with(
+            &restarted,
+            None,
+            Some(&dir),
+            "192.0.2.50".parse().unwrap(),
+            true,
+            false,
+            now,
+            probe
+        ));
+        assert!(super::lookup_host_ip_with(
+            &restarted,
+            None,
+            Some(&dir),
+            "2001:db8::42".parse().unwrap(),
+            true,
+            false,
+            now,
+            probe
+        ));
+        assert!(super::lookup_host_ip_with(
+            &restarted,
+            None,
+            Some(&dir),
+            "127.0.0.1".parse().unwrap(),
+            true,
+            false,
+            now,
+            probe
+        ));
+        assert!(!super::lookup_host_ip_with(
+            &restarted,
+            None,
+            Some(&dir),
+            "172.24.5.99".parse().unwrap(),
+            false,
+            false,
+            now,
+            probe
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4831,8 +5793,8 @@ mod tests {
     fn wifi_ip_change_replaces_stale_host_ips_without_spawning_ipconfig_on_wildcard_ports() {
         use std::collections::BTreeSet;
         use std::net::IpAddr;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
         let dir = std::env::temp_dir().join(format!(
             "kiri-win-wifi-switch-{}-{}",
@@ -4865,7 +5827,12 @@ mod tests {
 
         // Unchanged `kiri-win` heartbeats refresh `updated_at` in memory so `from_windows`
         // stays live past `LIVE_HOST_IPS_TTL` without spawning `ipconfig.exe`.
-        super::set_windows_host_ips_at(&known, Some(&dir), &["192.168.1.50".into()], t0 + Duration::from_secs(9));
+        super::set_windows_host_ips_at(
+            &known,
+            Some(&dir),
+            &["192.168.1.50".into()],
+            t0 + Duration::from_secs(9),
+        );
         assert!(!super::lookup_host_ip_with(
             &known,
             None,
@@ -4978,14 +5945,21 @@ mod tests {
         ));
         assert_eq!(probes.load(Ordering::SeqCst), 1);
 
-        let on_disk: Vec<String> = serde_json::from_slice(&std::fs::read(dir.join("win-host-ips.json")).unwrap()).unwrap();
+        let on_disk: Vec<String> =
+            serde_json::from_slice(&std::fs::read(dir.join("win-host-ips.json")).unwrap()).unwrap();
         assert!(on_disk.iter().any(|ip| ip == "10.0.0.25"), "{on_disk:?}");
-        assert!(!on_disk.iter().any(|ip| ip == "192.168.1.50"), "{on_disk:?}");
+        assert!(
+            !on_disk.iter().any(|ip| ip == "192.168.1.50"),
+            "{on_disk:?}"
+        );
 
         // 4. `kiri-win` was open (`192.168.1.50`), then closed so `LIVE_HOST_IPS_TTL`
         //    expired (`+ 15 s`), and Wi-Fi changed to `10.0.0.25`: expired `from_windows`
         //    re-probes and evicts `192.168.1.50`.
-        let expired = Mutex::new(Some(super::KnownHostIps::reported_by_windows_at(&["192.168.1.50".into()], t0)));
+        let expired = Mutex::new(Some(super::KnownHostIps::reported_by_windows_at(
+            &["192.168.1.50".into()],
+            t0,
+        )));
         assert!(!super::lookup_host_ip_with(
             &expired,
             None,
@@ -5014,10 +5988,19 @@ mod tests {
     fn ipconfig_runs_while_windows_has_sent_no_list() {
         let known = std::sync::Mutex::new(None);
         let found: std::net::IpAddr = "192.0.2.50".parse().unwrap();
-        assert!(super::lookup_host_ip_in(&known, None, found, || Some([found].into())));
+        assert!(super::lookup_host_ip_in(&known, None, found, || Some(
+            [found].into()
+        )));
         // What the probe found is kept: no second run for the same address.
-        assert!(super::lookup_host_ip_in(&known, None, found, || panic!("already known")));
-        assert!(!super::lookup_host_ip_in(&known, None, "198.51.100.1".parse().unwrap(), || None));
+        assert!(super::lookup_host_ip_in(&known, None, found, || panic!(
+            "already known"
+        )));
+        assert!(!super::lookup_host_ip_in(
+            &known,
+            None,
+            "198.51.100.1".parse().unwrap(),
+            || None
+        ));
     }
 
     #[test]
@@ -5037,14 +6020,39 @@ mod tests {
         ));
         for val in ["0", "no", "OFF"] {
             let conf = format!("[interop]\nenabled = {val}\n");
-            assert!(!super::wsl_interop_enabled_in(Some(&conf), &[Some(enabled_rule)], true, None));
+            assert!(!super::wsl_interop_enabled_in(
+                Some(&conf),
+                &[Some(enabled_rule)],
+                true,
+                None
+            ));
         }
 
         // Disabled or missing binfmt_misc handler, or missing interop socket, must also skip.
-        assert!(!super::wsl_interop_enabled_in(None, &[Some(disabled_rule), None], true, Some(&["1_interop"])));
-        assert!(!super::wsl_interop_enabled_in(None, &[None, None], true, Some(&["1_interop"])));
-        assert!(!super::wsl_interop_enabled_in(None, &[Some(enabled_rule)], false, Some(&["other.sock"])));
-        assert!(!super::wsl_interop_enabled_in(None, &[Some(enabled_rule)], false, None));
+        assert!(!super::wsl_interop_enabled_in(
+            None,
+            &[Some(disabled_rule), None],
+            true,
+            Some(&["1_interop"])
+        ));
+        assert!(!super::wsl_interop_enabled_in(
+            None,
+            &[None, None],
+            true,
+            Some(&["1_interop"])
+        ));
+        assert!(!super::wsl_interop_enabled_in(
+            None,
+            &[Some(enabled_rule)],
+            false,
+            Some(&["other.sock"])
+        ));
+        assert!(!super::wsl_interop_enabled_in(
+            None,
+            &[Some(enabled_rule)],
+            false,
+            None
+        ));
 
         // User WSL distro with interop on (via $WSL_INTEROP or /run/WSL/1_interop) permits probing.
         assert!(super::wsl_interop_enabled_in(
@@ -5112,14 +6120,20 @@ Wireless LAN adapter Wi-Fi:\r\n\
         {
             let permit = cap.try_acquire_for_test().unwrap();
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-            guest_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            guest_client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let guest_fd = OwnedFd::from(guest_server);
             let t0 = Instant::now();
             let t = std::thread::spawn(move || {
                 let _permit = permit;
                 super::relay_engine_api(&guest_fd, |ours| {
                     let mut r = BufReader::new(ours);
-                    let _ = super::super::http::read_request_with_timeout(&mut r, Duration::from_millis(60), |_, _| false);
+                    let _ = super::super::http::read_request_with_timeout(
+                        &mut r,
+                        Duration::from_millis(60),
+                        |_, _| false,
+                    );
                 })
                 .unwrap();
             });
@@ -5128,8 +6142,16 @@ Wireless LAN adapter Wi-Fi:\r\n\
             guest_client.read_to_end(&mut reply).unwrap();
             t.join().unwrap();
             assert!(reply.is_empty());
-            assert!(t0.elapsed() < Duration::from_secs(2), "idle relay hung for {:?}", t0.elapsed());
-            assert_eq!(cap.open(), 0, "container permit must be released after timeout");
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "idle relay hung for {:?}",
+                t0.elapsed()
+            );
+            assert_eq!(
+                cap.open(),
+                0,
+                "container permit must be released after timeout"
+            );
             drop(guest_client);
         }
 
@@ -5139,7 +6161,9 @@ Wireless LAN adapter Wi-Fi:\r\n\
         {
             let permit = cap.try_acquire_for_test().unwrap();
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-            guest_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            guest_client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let guest_fd = OwnedFd::from(guest_server);
             let t0 = Instant::now();
             let t = std::thread::spawn(move || {
@@ -5147,15 +6171,21 @@ Wireless LAN adapter Wi-Fi:\r\n\
                 super::relay_engine_api(&guest_fd, |ours| {
                     let mut w = ours.try_clone().unwrap();
                     let mut r = BufReader::new(ours);
-                    let req = super::super::http::read_request_with_timeout(&mut r, Duration::from_secs(2), |_, _| false)
-                        .unwrap()
-                        .unwrap();
+                    let req = super::super::http::read_request_with_timeout(
+                        &mut r,
+                        Duration::from_secs(2),
+                        |_, _| false,
+                    )
+                    .unwrap()
+                    .unwrap();
                     super::super::http::serving(&req);
                     super::super::http::error(&mut w, 403, "forbidden").unwrap();
                 })
                 .unwrap();
             });
-            guest_client.write_all(b"POST /kiri/stop HTTP/1.1\r\nHost: d\r\n\r\n").unwrap();
+            guest_client
+                .write_all(b"POST /kiri/stop HTTP/1.1\r\nHost: d\r\n\r\n")
+                .unwrap();
             // Intentionally do NOT shut down guest_client's write half.
             let mut reply = Vec::new();
             guest_client.read_to_end(&mut reply).unwrap();
@@ -5163,7 +6193,11 @@ Wireless LAN adapter Wi-Fi:\r\n\
             let text = String::from_utf8_lossy(&reply);
             assert!(text.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{text}");
             assert!(text.contains("forbidden"), "{text}");
-            assert!(t0.elapsed() < Duration::from_secs(2), "403 relay hung for {:?}", t0.elapsed());
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "403 relay hung for {:?}",
+                t0.elapsed()
+            );
             assert_eq!(cap.open(), 0, "container permit must be released after 403");
             drop(guest_client);
         }
@@ -5174,7 +6208,9 @@ Wireless LAN adapter Wi-Fi:\r\n\
         {
             let permit = cap.try_acquire_for_test().unwrap();
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-            guest_client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            guest_client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
             let guest_fd = OwnedFd::from(guest_server);
             let t0 = Instant::now();
             let t = std::thread::spawn(move || {
@@ -5182,9 +6218,13 @@ Wireless LAN adapter Wi-Fi:\r\n\
                 super::relay_engine_api(&guest_fd, |ours| {
                     let mut w = ours.try_clone().unwrap();
                     let mut r = BufReader::new(ours);
-                    let req = super::super::http::read_request_with_timeout(&mut r, Duration::from_secs(2), |_, _| false)
-                        .unwrap()
-                        .unwrap();
+                    let req = super::super::http::read_request_with_timeout(
+                        &mut r,
+                        Duration::from_secs(2),
+                        |_, _| false,
+                    )
+                    .unwrap()
+                    .unwrap();
                     assert!(req.too_large());
                     let _ = super::super::http::refuse_too_large(&req, &mut w, &mut r);
                 })
@@ -5198,8 +6238,15 @@ Wireless LAN adapter Wi-Fi:\r\n\
             guest_client.read_to_end(&mut reply).unwrap();
             t.join().unwrap();
             let text = String::from_utf8_lossy(&reply);
-            assert!(text.starts_with("HTTP/1.1 413 Request Entity Too Large\r\n"), "{text}");
-            assert!(t0.elapsed() < Duration::from_secs(3), "413 relay hung for {:?}", t0.elapsed());
+            assert!(
+                text.starts_with("HTTP/1.1 413 Request Entity Too Large\r\n"),
+                "{text}"
+            );
+            assert!(
+                t0.elapsed() < Duration::from_secs(3),
+                "413 relay hung for {:?}",
+                t0.elapsed()
+            );
             assert_eq!(cap.open(), 0, "container permit must be released after 413");
             drop(guest_client);
         }
@@ -5209,29 +6256,48 @@ Wireless LAN adapter Wi-Fi:\r\n\
         {
             let permit = cap.try_acquire_for_test().unwrap();
             let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
-            guest_client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            guest_client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let guest_fd = OwnedFd::from(guest_server);
             let t = std::thread::spawn(move || {
                 let _permit = permit;
                 super::relay_engine_api(&guest_fd, |ours| {
                     let mut w = ours.try_clone().unwrap();
                     let mut r = BufReader::new(ours);
-                    let req = super::super::http::read_request_with_timeout(&mut r, Duration::from_secs(2), |_, _| false)
-                        .unwrap()
-                        .unwrap();
+                    let req = super::super::http::read_request_with_timeout(
+                        &mut r,
+                        Duration::from_secs(2),
+                        |_, _| false,
+                    )
+                    .unwrap()
+                    .unwrap();
                     super::super::http::serving(&req);
                     super::super::http::respond(&mut w, 200, "text/plain", b"OK").unwrap();
-                    assert!(super::super::http::read_request_with_timeout(&mut r, Duration::from_secs(2), |_, _| false).unwrap().is_none());
+                    assert!(
+                        super::super::http::read_request_with_timeout(
+                            &mut r,
+                            Duration::from_secs(2),
+                            |_, _| false
+                        )
+                        .unwrap()
+                        .is_none()
+                    );
                 })
                 .unwrap();
             });
-            guest_client.write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n").unwrap();
+            guest_client
+                .write_all(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n")
+                .unwrap();
             guest_client.shutdown(std::net::Shutdown::Write).unwrap();
             let mut reply = Vec::new();
             guest_client.read_to_end(&mut reply).unwrap();
             t.join().unwrap();
             let text = String::from_utf8_lossy(&reply);
-            assert!(text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("\r\n\r\nOK"), "{text}");
+            assert!(
+                text.starts_with("HTTP/1.1 200 OK\r\n") && text.ends_with("\r\n\r\nOK"),
+                "{text}"
+            );
             assert_eq!(cap.open(), 0);
         }
     }
@@ -5256,9 +6322,16 @@ Wireless LAN adapter Wi-Fi:\r\n\
                 gpg_ssh_enabled: true,
                 gpg_sockets: vec![gpg.clone()],
             };
-            assert_eq!(super::resolve_ssh_auth_sock(&inputs, all_live), Some(gpg.clone()), "{launchd:?}");
+            assert_eq!(
+                super::resolve_ssh_auth_sock(&inputs, all_live),
+                Some(gpg.clone()),
+                "{launchd:?}"
+            );
             // Launchd remains as fallback candidate behind GPG if GPG's socket is stale.
-            assert_eq!(super::resolve_ssh_auth_sock_candidates(&inputs, all_live), vec![gpg.clone(), launchd.clone()]);
+            assert_eq!(
+                super::resolve_ssh_auth_sock_candidates(&inputs, all_live),
+                vec![gpg.clone(), launchd.clone()]
+            );
         }
 
         // 2) Without enable-ssh-support, launchd stays selected even if S.gpg-agent.ssh exists.
@@ -5269,7 +6342,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             gpg_ssh_enabled: false,
             gpg_sockets: vec![gpg.clone()],
         };
-        assert_eq!(super::resolve_ssh_auth_sock(&disabled_gpg, all_live), Some(launchd_tmp.clone()));
+        assert_eq!(
+            super::resolve_ssh_auth_sock(&disabled_gpg, all_live),
+            Some(launchd_tmp.clone())
+        );
 
         // 3) Explicit non-launchd `launchctl getenv SSH_AUTH_SOCK` wins over launchd env and GPG.
         let launchctl_override = super::SshAuthInputs {
@@ -5279,7 +6355,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             gpg_ssh_enabled: true,
             gpg_sockets: vec![gpg.clone()],
         };
-        assert_eq!(super::resolve_ssh_auth_sock(&launchctl_override, all_live), Some(onepass.clone()));
+        assert_eq!(
+            super::resolve_ssh_auth_sock(&launchctl_override, all_live),
+            Some(onepass.clone())
+        );
 
         // 4) Explicit non-launchd process env `$SSH_AUTH_SOCK` wins over launchctl and GPG.
         let env_override = super::SshAuthInputs {
@@ -5289,7 +6368,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             gpg_ssh_enabled: true,
             gpg_sockets: vec![gpg.clone()],
         };
-        assert_eq!(super::resolve_ssh_auth_sock(&env_override, all_live), Some(custom.clone()));
+        assert_eq!(
+            super::resolve_ssh_auth_sock(&env_override, all_live),
+            Some(custom.clone())
+        );
 
         // 5) Recorded bind-mount `preferred` wins over everything when live,
         //    and falls through cleanly when missing/dead.
@@ -5300,7 +6382,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             gpg_ssh_enabled: true,
             gpg_sockets: vec![gpg.clone()],
         };
-        assert_eq!(super::resolve_ssh_auth_sock(&with_preferred, all_live), Some(gpg.clone()));
+        assert_eq!(
+            super::resolve_ssh_auth_sock(&with_preferred, all_live),
+            Some(gpg.clone())
+        );
         assert_eq!(
             super::resolve_ssh_auth_sock(&with_preferred, |cand| cand != gpg.as_path()),
             Some(custom.clone())
@@ -5324,13 +6409,19 @@ Wireless LAN adapter Wi-Fi:\r\n\
     fn gpg_agent_conf_parsing_and_socket_discovery() {
         use std::path::PathBuf;
         assert!(super::gpg_agent_ssh_enabled("enable-ssh-support\n"));
-        assert!(super::gpg_agent_ssh_enabled("  enable-ssh-support  # for git\n"));
-        assert!(super::gpg_agent_ssh_enabled("default-cache-ttl 600\nenable-ssh-support\n"));
+        assert!(super::gpg_agent_ssh_enabled(
+            "  enable-ssh-support  # for git\n"
+        ));
+        assert!(super::gpg_agent_ssh_enabled(
+            "default-cache-ttl 600\nenable-ssh-support\n"
+        ));
         assert!(!super::gpg_agent_ssh_enabled("# enable-ssh-support\n"));
         assert!(!super::gpg_agent_ssh_enabled("#enable-ssh-support\n"));
         assert!(!super::gpg_agent_ssh_enabled("   # enable-ssh-support\n"));
         assert!(!super::gpg_agent_ssh_enabled("enable-ssh-support-extra\n"));
-        assert!(!super::gpg_agent_ssh_enabled("enable-ssh-support\nno-enable-ssh-support\n"));
+        assert!(!super::gpg_agent_ssh_enabled(
+            "enable-ssh-support\nno-enable-ssh-support\n"
+        ));
         assert!(!super::gpg_agent_ssh_enabled(""));
 
         let root = std::env::temp_dir().join(format!("kiri-gpg-conf-{}", std::process::id()));
@@ -5342,29 +6433,53 @@ Wireless LAN adapter Wi-Fi:\r\n\
 
         // Commented-out enable-ssh-support does NOT enable GPG discovery or run gpgconf.
         std::fs::write(home.join(".gnupg/gpg-agent.conf"), "# enable-ssh-support\n").unwrap();
-        let (enabled, socks) = super::gather_gpg_ssh_info(None, Some(&home), |_| panic!("gpgconf must not be called when disabled"));
+        let (enabled, socks) = super::gather_gpg_ssh_info(None, Some(&home), |_| {
+            panic!("gpgconf must not be called when disabled")
+        });
         assert!(!enabled);
         assert!(socks.is_empty());
 
         // Uncommented enable-ssh-support under ~/.gnupg discovers gpgconf socket then ~/.gnupg/S.gpg-agent.ssh.
-        std::fs::write(home.join(".gnupg/gpg-agent.conf"), "default-cache-ttl 300\nenable-ssh-support # on\n").unwrap();
+        std::fs::write(
+            home.join(".gnupg/gpg-agent.conf"),
+            "default-cache-ttl 300\nenable-ssh-support # on\n",
+        )
+        .unwrap();
         let gpgconf_path = PathBuf::from("/private/var/folders/aa/bb/T/gnupg/S.gpg-agent.ssh");
-        let (enabled, socks) = super::gather_gpg_ssh_info(None, Some(&home), |_| Some(gpgconf_path.clone()));
+        let (enabled, socks) =
+            super::gather_gpg_ssh_info(None, Some(&home), |_| Some(gpgconf_path.clone()));
         assert!(enabled);
-        assert_eq!(socks, vec![gpgconf_path.clone(), home.join(".gnupg/S.gpg-agent.ssh")]);
+        assert_eq!(
+            socks,
+            vec![gpgconf_path.clone(), home.join(".gnupg/S.gpg-agent.ssh")]
+        );
 
         // Custom GNUPGHOME takes precedence over ~/.gnupg and orders $GNUPGHOME -> gpgconf -> ~/.gnupg.
         std::fs::write(custom_gnupg.join("gpg-agent.conf"), "enable-ssh-support\n").unwrap();
-        let (enabled, socks) = super::gather_gpg_ssh_info(Some(&custom_gnupg), Some(&home), |dir| {
-            assert_eq!(dir, Some(custom_gnupg.as_path()));
-            Some(gpgconf_path.clone())
-        });
+        let (enabled, socks) =
+            super::gather_gpg_ssh_info(Some(&custom_gnupg), Some(&home), |dir| {
+                assert_eq!(dir, Some(custom_gnupg.as_path()));
+                Some(gpgconf_path.clone())
+            });
         assert!(enabled);
-        assert_eq!(socks, vec![custom_gnupg.join("S.gpg-agent.ssh"), gpgconf_path, home.join(".gnupg/S.gpg-agent.ssh")]);
+        assert_eq!(
+            socks,
+            vec![
+                custom_gnupg.join("S.gpg-agent.ssh"),
+                gpgconf_path,
+                home.join(".gnupg/S.gpg-agent.ssh")
+            ]
+        );
 
         // Custom GNUPGHOME without enable-ssh-support does NOT silently inherit ~/.gnupg/gpg-agent.conf.
-        std::fs::write(custom_gnupg.join("gpg-agent.conf"), "# enable-ssh-support\n").unwrap();
-        let (enabled, socks) = super::gather_gpg_ssh_info(Some(&custom_gnupg), Some(&home), |_| panic!("should not run gpgconf"));
+        std::fs::write(
+            custom_gnupg.join("gpg-agent.conf"),
+            "# enable-ssh-support\n",
+        )
+        .unwrap();
+        let (enabled, socks) = super::gather_gpg_ssh_info(Some(&custom_gnupg), Some(&home), |_| {
+            panic!("should not run gpgconf")
+        });
         assert!(!enabled);
         assert!(socks.is_empty());
 
@@ -5385,7 +6500,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             "/var/run//com.apple.launchd.abc/Listeners",
         ] {
             assert!(super::is_launchd_ssh_sock(Path::new(ok)), "{ok}");
-            assert!(super::is_known_mac_ssh_agent_sock_path(Path::new(ok)), "{ok}");
+            assert!(
+                super::is_known_mac_ssh_agent_sock_path(Path::new(ok)),
+                "{ok}"
+            );
         }
         for bad in [
             "/tmp/com.apple.launchd./Listeners",
@@ -5404,7 +6522,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
             "/Users/alice/.1password/agent.sock",
             "/Users/alice/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
         ] {
-            assert!(super::is_known_mac_ssh_agent_sock_path(Path::new(ok)), "{ok}");
+            assert!(
+                super::is_known_mac_ssh_agent_sock_path(Path::new(ok)),
+                "{ok}"
+            );
         }
         for bad in [
             "/Users/alice/.kiri/run/docker.sock",
@@ -5413,22 +6534,57 @@ Wireless LAN adapter Wi-Fi:\r\n\
             "/etc/S.gpg-agent.ssh",
             "/Users/alice/S.gpg-agent",
         ] {
-            assert!(!super::is_known_mac_ssh_agent_sock_path(Path::new(bad)), "{bad}");
+            assert!(
+                !super::is_known_mac_ssh_agent_sock_path(Path::new(bad)),
+                "{bad}"
+            );
         }
 
         // Strict path allowlist only permits user's own GPG/1Password/launchd paths.
         let fake_home = Path::new("/Users/alice");
         let fake_gnupg = Path::new("/Users/alice/.config/gnupg");
         let fake_gpgconf = Path::new("/private/var/folders/aa/bb/T/d.1234/S.gpg-agent.ssh");
-        assert!(super::is_strict_mac_ssh_agent_sock_path_for(Path::new("/Users/alice/.gnupg/S.gpg-agent.ssh"), Some(fake_home), None, None));
-        assert!(super::is_strict_mac_ssh_agent_sock_path_for(Path::new("/Users/alice/.config/gnupg/S.gpg-agent.ssh"), Some(fake_home), Some(fake_gnupg), None));
-        assert!(super::is_strict_mac_ssh_agent_sock_path_for(fake_gpgconf, Some(fake_home), None, Some(fake_gpgconf)));
-        assert!(super::is_strict_mac_ssh_agent_sock_path_for(Path::new("/Users/alice/.1password/agent.sock"), Some(fake_home), None, None));
-        assert!(!super::is_strict_mac_ssh_agent_sock_path_for(Path::new("/tmp/untrusted/S.gpg-agent.ssh"), Some(fake_home), None, None));
-        assert!(!super::is_strict_mac_ssh_agent_sock_path_for(Path::new("/Users/alice/.kiri/run/docker.sock"), Some(fake_home), None, None));
+        assert!(super::is_strict_mac_ssh_agent_sock_path_for(
+            Path::new("/Users/alice/.gnupg/S.gpg-agent.ssh"),
+            Some(fake_home),
+            None,
+            None
+        ));
+        assert!(super::is_strict_mac_ssh_agent_sock_path_for(
+            Path::new("/Users/alice/.config/gnupg/S.gpg-agent.ssh"),
+            Some(fake_home),
+            Some(fake_gnupg),
+            None
+        ));
+        assert!(super::is_strict_mac_ssh_agent_sock_path_for(
+            fake_gpgconf,
+            Some(fake_home),
+            None,
+            Some(fake_gpgconf)
+        ));
+        assert!(super::is_strict_mac_ssh_agent_sock_path_for(
+            Path::new("/Users/alice/.1password/agent.sock"),
+            Some(fake_home),
+            None,
+            None
+        ));
+        assert!(!super::is_strict_mac_ssh_agent_sock_path_for(
+            Path::new("/tmp/untrusted/S.gpg-agent.ssh"),
+            Some(fake_home),
+            None,
+            None
+        ));
+        assert!(!super::is_strict_mac_ssh_agent_sock_path_for(
+            Path::new("/Users/alice/.kiri/run/docker.sock"),
+            Some(fake_home),
+            None,
+            None
+        ));
 
         // Live Unix socket security checks for set_preferred_ssh_auth_sock.
-        let _guard = super::PREFERRED_SSH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::PREFERRED_SSH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         super::clear_preferred_ssh_auth_sock();
 
         let dir = std::env::temp_dir().join(format!("kiri-ssh-pref-{}", std::process::id()));
@@ -5452,7 +6608,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
         std::fs::create_dir_all(&evil_link_dir).unwrap();
         let evil_link = evil_link_dir.join("S.gpg-agent.ssh");
         std::os::unix::fs::symlink(&docker_sock, &evil_link).unwrap();
-        assert!(!super::set_preferred_ssh_auth_sock(&evil_link), "symlink to docker.sock must be rejected");
+        assert!(
+            !super::set_preferred_ssh_auth_sock(&evil_link),
+            "symlink to docker.sock must be rejected"
+        );
         assert!(super::current_preferred_ssh_auth_sock().is_none());
 
         // A real owned S.gpg-agent.ssh Unix socket is accepted by set_preferred_ssh_auth_sock
@@ -5463,7 +6622,10 @@ Wireless LAN adapter Wi-Fi:\r\n\
         assert!(!super::set_preferred_ssh_auth_sock_strict(&gpg_sock));
         assert!(super::current_preferred_ssh_auth_sock().is_none());
         assert!(super::set_preferred_ssh_auth_sock(&gpg_sock));
-        assert_eq!(super::current_preferred_ssh_auth_sock(), Some(std::fs::canonicalize(&gpg_sock).unwrap()));
+        assert_eq!(
+            super::current_preferred_ssh_auth_sock(),
+            Some(std::fs::canonicalize(&gpg_sock).unwrap())
+        );
 
         super::clear_preferred_ssh_auth_sock();
         let _ = std::fs::remove_dir_all(&dir);
@@ -5486,14 +6648,24 @@ Wireless LAN adapter Wi-Fi:\r\n\
             true,
             |a, udp| {
                 tried.push((a, udp));
-                if a == "127.0.0.1:80".parse::<SocketAddr>().unwrap() { Err(eacces()) } else { Ok(a) }
+                if a == "127.0.0.1:80".parse::<SocketAddr>().unwrap() {
+                    Err(eacces())
+                } else {
+                    Ok(a)
+                }
             },
             |_| panic!("should not step aside when wildcard is free"),
         )
         .unwrap();
         assert_eq!(bound, "0.0.0.0:80".parse().unwrap());
         assert!(lo_only);
-        assert_eq!(tried, vec![("127.0.0.1:80".parse().unwrap(), false), ("0.0.0.0:80".parse().unwrap(), false)]);
+        assert_eq!(
+            tried,
+            vec![
+                ("127.0.0.1:80".parse().unwrap(), false),
+                ("0.0.0.0:80".parse().unwrap(), false)
+            ]
+        );
 
         // 2. macOS 127.0.0.1:80 EACCES, then 0.0.0.0:80 EADDRINUSE (domain router) ->
         //    steps router aside and retries 0.0.0.0:80 cleanly.
@@ -5509,7 +6681,11 @@ Wireless LAN adapter Wi-Fi:\r\n\
                     Err(eacces())
                 } else {
                     wildcard_attempts += 1;
-                    if wildcard_attempts == 1 { Err(eaddrinuse()) } else { Ok(a) }
+                    if wildcard_attempts == 1 {
+                        Err(eaddrinuse())
+                    } else {
+                        Ok(a)
+                    }
                 }
             },
             |p| {
@@ -5529,7 +6705,13 @@ Wireless LAN adapter Wi-Fi:\r\n\
             443,
             false,
             true,
-            |a, _| if a.ip().is_loopback() { Err(eacces()) } else { Ok(a) },
+            |a, _| {
+                if a.ip().is_loopback() {
+                    Err(eacces())
+                } else {
+                    Ok(a)
+                }
+            },
             |_| false,
         )
         .unwrap();
@@ -5544,7 +6726,11 @@ Wireless LAN adapter Wi-Fi:\r\n\
             true,
             |a, udp| {
                 assert!(udp);
-                if a.ip().is_loopback() { Err(eacces()) } else { Ok(a) }
+                if a.ip().is_loopback() {
+                    Err(eacces())
+                } else {
+                    Ok(a)
+                }
             },
             |_| panic!("UDP must never step aside TCP domain router"),
         )
@@ -5573,8 +6759,15 @@ Wireless LAN adapter Wi-Fi:\r\n\
                 |_| false,
             )
             .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{addr} mac={is_macos}");
-            assert_eq!(calls, 1, "must not retry wildcard for {addr} mac={is_macos}");
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "{addr} mac={is_macos}"
+            );
+            assert_eq!(
+                calls, 1,
+                "must not retry wildcard for {addr} mac={is_macos}"
+            );
         }
 
         // 6. Direct bind succeeding keeps loopback_only = false.
@@ -5593,15 +6786,42 @@ Wireless LAN adapter Wi-Fi:\r\n\
 
     #[test]
     fn peer_allowed_enforces_loopback_only_when_fallback_active() {
-        for lo in ["127.0.0.1", "127.0.0.2", "::1", "::ffff:127.0.0.1", "::ffff:127.0.0.2"] {
+        for lo in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:127.0.0.2",
+        ] {
             let ip: IpAddr = lo.parse().unwrap();
-            assert!(super::peer_allowed(ip, true), "loopback {lo} must be allowed");
-            assert!(super::peer_allowed(ip, false), "loopback {lo} must be allowed without filter");
+            assert!(
+                super::peer_allowed(ip, true),
+                "loopback {lo} must be allowed"
+            );
+            assert!(
+                super::peer_allowed(ip, false),
+                "loopback {lo} must be allowed without filter"
+            );
         }
-        for remote in ["192.168.1.10", "10.0.0.5", "0.0.0.0", "2001:db8::1", "fe80::1", "::", "::ffff:192.168.1.10", "::ffff:10.0.0.1"] {
+        for remote in [
+            "192.168.1.10",
+            "10.0.0.5",
+            "0.0.0.0",
+            "2001:db8::1",
+            "fe80::1",
+            "::",
+            "::ffff:192.168.1.10",
+            "::ffff:10.0.0.1",
+        ] {
             let ip: IpAddr = remote.parse().unwrap();
-            assert!(!super::peer_allowed(ip, true), "non-loopback {remote} must be rejected under loopback_only");
-            assert!(super::peer_allowed(ip, false), "non-loopback {remote} must be allowed when not loopback_only");
+            assert!(
+                !super::peer_allowed(ip, true),
+                "non-loopback {remote} must be rejected under loopback_only"
+            );
+            assert!(
+                super::peer_allowed(ip, false),
+                "non-loopback {remote} must be allowed when not loopback_only"
+            );
         }
     }
 
@@ -5634,14 +6854,28 @@ Wireless LAN adapter Wi-Fi:\r\n\
             vec!["0.0.0.0/0"]
         );
         assert_eq!(
-            super::host_egress_routes_with_nat(Some("auto"), false, false, &[([10, 0, 5, 0], 24)], true),
+            super::host_egress_routes_with_nat(
+                Some("auto"),
+                false,
+                false,
+                &[([10, 0, 5, 0], 24)],
+                true
+            ),
             vec!["0.0.0.0/0"]
         );
         assert_eq!(
-            super::host_egress_routes_with_nat(Some("auto"), true, false, &[([10, 0, 5, 0], 24)], true),
+            super::host_egress_routes_with_nat(
+                Some("auto"),
+                true,
+                false,
+                &[([10, 0, 5, 0], 24)],
+                true
+            ),
             vec!["198.18.0.0/15", "10.0.5.0/24"]
         );
-        assert!(super::host_egress_routes_with_nat(Some("off"), false, false, &[], true).is_empty());
+        assert!(
+            super::host_egress_routes_with_nat(Some("off"), false, false, &[], true).is_empty()
+        );
         assert!(super::host_egress_routes_with_nat(None, false, false, &[], false).is_empty());
 
         super::set_shared_nat_active(Some(false));
@@ -5665,7 +6899,15 @@ Wireless LAN adapter Wi-Fi:\r\n\
             let small: libc::c_int = 4096;
             for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
                 // SAFETY: shrinking socket buffer on a descriptor we own for saturation testing.
-                unsafe { libc::setsockopt(fd, libc::SOL_SOCKET, opt, (&small as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as libc::socklen_t) };
+                unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&small as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
             }
         };
 
@@ -5674,8 +6916,12 @@ Wireless LAN adapter Wi-Fi:\r\n\
         let (mut guest_client_r, guest_server) = UnixStream::pair().unwrap();
         shrink_bufs(guest_client_r.as_raw_fd());
         shrink_bufs(guest_server.as_raw_fd());
-        guest_client_r.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        guest_client_r.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
+        guest_client_r
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        guest_client_r
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let mut guest_client_w = guest_client_r.try_clone().unwrap();
 
         let guest_fd = OwnedFd::from(guest_server);
@@ -5743,8 +6989,16 @@ Wireless LAN adapter Wi-Fi:\r\n\
         assert_eq!(got_down, DOWN_BYTES);
         uploader.join().unwrap();
         relay.join().unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(10), "bidirectional saturation took {:?}", t0.elapsed());
-        assert_eq!(cap.open(), 0, "container permit must be released after bidirectional saturation");
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "bidirectional saturation took {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            cap.open(),
+            0,
+            "container permit must be released after bidirectional saturation"
+        );
     }
 
     #[test]
@@ -5773,8 +7027,16 @@ Wireless LAN adapter Wi-Fi:\r\n\
             .unwrap();
         });
         t.join().unwrap();
-        assert!(t0.elapsed() < Duration::from_secs(2), "stalled guest relay hung for {:?}", t0.elapsed());
-        assert_eq!(cap.open(), 0, "container permit must be released after stall teardown");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stalled guest relay hung for {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            cap.open(),
+            0,
+            "container permit must be released after stall teardown"
+        );
         drop(guest_client);
     }
 
@@ -5787,40 +7049,100 @@ Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)     r
 udp4       0      0  *.5353                 *.*                                786896   9216 mDNSResponder:111 0x0000\n\
 udp4       0      0  *.53                   *.*                                786896   9216 kiri-daemon:222 0x0000\n\
 udp4       0      0  192.168.64.1.53        *.*                                786896   9216 mDNSResponder:333 0x0000\n";
-        assert_eq!(super::holder_in_netstat(udp_netstat, 53, true, 999, |_| None).as_deref(), Some("mDNSResponder"));
-        assert_eq!(super::holder_in_netstat(udp_netstat, 53, true, 333, |_| None), None, "skips self pid and kiri*");
+        assert_eq!(
+            super::holder_in_netstat(udp_netstat, 53, true, 999, |_| None).as_deref(),
+            Some("mDNSResponder")
+        );
+        assert_eq!(
+            super::holder_in_netstat(udp_netstat, 53, true, 333, |_| None),
+            None,
+            "skips self pid and kiri*"
+        );
 
         let tcp_netstat = "\
 Proto Recv-Q Send-Q  Local Address          Foreign Address        (state)     rhiwat shiwat    pid   epid  state\n\
 tcp4       0      0  127.0.0.1.53           127.0.0.1.51234        ESTABLISHED 131072 131072    444      0 0x0102\n\
 tcp4       0      0  *.53                   *.*                    LISTEN      131072 131072    555      0 0x0100\n";
         assert_eq!(
-            super::holder_in_netstat(tcp_netstat, 53, false, 999, |pid| (pid == 555).then(|| "mDNSResponder".to_owned())).as_deref(),
+            super::holder_in_netstat(tcp_netstat, 53, false, 999, |pid| (pid == 555)
+                .then(|| "mDNSResponder".to_owned()))
+            .as_deref(),
             Some("mDNSResponder")
         );
 
         let e_in_use = || io::Error::from(io::ErrorKind::AddrInUse);
-        let msg_shared = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, true, true).to_string();
-        assert!(msg_shared.contains("kiri vm set --shared-nat off"), "{msg_shared}");
-        assert!(msg_shared.contains("/etc/resolver/<domain>"), "{msg_shared}");
+        let msg_shared =
+            super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, true, true)
+                .to_string();
+        assert!(
+            msg_shared.contains("kiri vm set --shared-nat off"),
+            "{msg_shared}"
+        );
+        assert!(
+            msg_shared.contains("/etc/resolver/<domain>"),
+            "{msg_shared}"
+        );
 
-        let msg_mdns = super::format_bind_error(e_in_use(), "127.0.0.1", "127.0.0.1", 53, Some("mDNSResponder"), true, false).to_string();
+        let msg_mdns = super::format_bind_error(
+            e_in_use(),
+            "127.0.0.1",
+            "127.0.0.1",
+            53,
+            Some("mDNSResponder"),
+            true,
+            false,
+        )
+        .to_string();
         assert!(msg_mdns.contains("(in use by mDNSResponder)"), "{msg_mdns}");
-        assert!(msg_mdns.contains("kiri vm set --shared-nat off"), "{msg_mdns}");
+        assert!(
+            msg_mdns.contains("kiri vm set --shared-nat off"),
+            "{msg_mdns}"
+        );
 
-        let msg_other = super::format_bind_error(e_in_use(), "127.0.0.1", "127.0.0.1", 53, Some("dnsmasq"), true, false).to_string();
+        let msg_other = super::format_bind_error(
+            e_in_use(),
+            "127.0.0.1",
+            "127.0.0.1",
+            53,
+            Some("dnsmasq"),
+            true,
+            false,
+        )
+        .to_string();
         assert!(msg_other.contains("(in use by dnsmasq)"), "{msg_other}");
         assert!(!msg_other.contains("--shared-nat off"), "{msg_other}");
 
-        let msg_linux = super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, false, true).to_string();
+        let msg_linux =
+            super::format_bind_error(e_in_use(), "0.0.0.0", "0.0.0.0", 53, None, false, true)
+                .to_string();
         assert!(!msg_linux.contains("--shared-nat off"), "{msg_linux}");
 
         let e_notavail = || io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
-        let msg_alias = super::format_bind_error(e_notavail(), "127.0.0.53", "127.0.0.53", 53, None, true, false).to_string();
-        assert!(msg_alias.contains("sudo ifconfig lo0 alias 127.0.0.53"), "{msg_alias}");
+        let msg_alias = super::format_bind_error(
+            e_notavail(),
+            "127.0.0.53",
+            "127.0.0.53",
+            53,
+            None,
+            true,
+            false,
+        )
+        .to_string();
+        assert!(
+            msg_alias.contains("sudo ifconfig lo0 alias 127.0.0.53"),
+            "{msg_alias}"
+        );
         assert!(msg_alias.contains("127.0.0.1"), "{msg_alias}");
 
-        let err_plain = super::format_bind_error(e_notavail(), "192.168.1.99", "192.168.1.99", 53, None, true, false);
+        let err_plain = super::format_bind_error(
+            e_notavail(),
+            "192.168.1.99",
+            "192.168.1.99",
+            53,
+            None,
+            true,
+            false,
+        );
         assert_eq!(err_plain.raw_os_error(), Some(libc::EADDRNOTAVAIL));
     }
 
@@ -5833,16 +7155,64 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert_eq!(super::udp_idle_timeout(5353, 53), Duration::from_secs(10));
         assert_eq!(super::udp_idle_timeout(8080, 80), Duration::from_secs(60));
 
-        assert!(super::binds_host_dns_port(&[(super::Binding { host_ip: String::new(), host_port: 53, container_port: 53, proto: "udp".into() }, "0.0.0.0".into(), 53)]));
-        assert!(super::binds_host_dns_port(&[(super::Binding { host_ip: "127.0.0.1".into(), host_port: 53, container_port: 53, proto: "udp".into() }, "127.0.0.1".into(), 53)]));
-        assert!(super::binds_host_dns_port(&[(super::Binding { host_ip: "::1".into(), host_port: 53, container_port: 53, proto: "udp".into() }, "::1".into(), 53)]));
-        assert!(!super::binds_host_dns_port(&[(super::Binding { host_ip: "192.168.1.5".into(), host_port: 53, container_port: 53, proto: "udp".into() }, "192.168.1.5".into(), 53)]));
-        assert!(!super::binds_host_dns_port(&[(super::Binding { host_ip: "127.0.0.1".into(), host_port: 5353, container_port: 53, proto: "udp".into() }, "127.0.0.1".into(), 5353)]));
+        assert!(super::binds_host_dns_port(&[(
+            super::Binding {
+                host_ip: String::new(),
+                host_port: 53,
+                container_port: 53,
+                proto: "udp".into()
+            },
+            "0.0.0.0".into(),
+            53
+        )]));
+        assert!(super::binds_host_dns_port(&[(
+            super::Binding {
+                host_ip: "127.0.0.1".into(),
+                host_port: 53,
+                container_port: 53,
+                proto: "udp".into()
+            },
+            "127.0.0.1".into(),
+            53
+        )]));
+        assert!(super::binds_host_dns_port(&[(
+            super::Binding {
+                host_ip: "::1".into(),
+                host_port: 53,
+                container_port: 53,
+                proto: "udp".into()
+            },
+            "::1".into(),
+            53
+        )]));
+        assert!(!super::binds_host_dns_port(&[(
+            super::Binding {
+                host_ip: "192.168.1.5".into(),
+                host_port: 53,
+                container_port: 53,
+                proto: "udp".into()
+            },
+            "192.168.1.5".into(),
+            53
+        )]));
+        assert!(!super::binds_host_dns_port(&[(
+            super::Binding {
+                host_ip: "127.0.0.1".into(),
+                host_port: 5353,
+                container_port: 53,
+                proto: "udp".into()
+            },
+            "127.0.0.1".into(),
+            5353
+        )]));
 
         let before = super::HOST_PORT_53_BINDS.load(Ordering::Relaxed);
         let guard = super::HostPort53Guard::acquire();
         assert!(super::host_port_53_published());
-        assert_eq!(super::HOST_PORT_53_BINDS.load(Ordering::Relaxed), before + 1);
+        assert_eq!(
+            super::HOST_PORT_53_BINDS.load(Ordering::Relaxed),
+            before + 1
+        );
         drop(guard);
         assert_eq!(super::HOST_PORT_53_BINDS.load(Ordering::Relaxed), before);
 
@@ -5857,9 +7227,24 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             let bound_if = |fd: std::os::fd::RawFd, is_v6: bool| -> libc::c_uint {
                 let mut val: libc::c_uint = 0;
                 let mut len = std::mem::size_of::<libc::c_uint>() as libc::socklen_t;
-                let (lvl, opt) = if is_v6 { (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF) } else { (libc::IPPROTO_IP, libc::IP_BOUND_IF) };
+                let (lvl, opt) = if is_v6 {
+                    (libc::IPPROTO_IPV6, libc::IPV6_BOUND_IF)
+                } else {
+                    (libc::IPPROTO_IP, libc::IP_BOUND_IF)
+                };
                 // SAFETY: reading an int socket option from a descriptor we own.
-                assert_eq!(unsafe { libc::getsockopt(fd, lvl, opt, (&mut val as *mut libc::c_uint).cast(), &mut len) }, 0);
+                assert_eq!(
+                    unsafe {
+                        libc::getsockopt(
+                            fd,
+                            lvl,
+                            opt,
+                            (&mut val as *mut libc::c_uint).cast(),
+                            &mut len,
+                        )
+                    },
+                    0
+                );
                 val
             };
 
@@ -5867,7 +7252,8 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             assert_eq!(bound_if(fd_lo.as_raw_fd(), false), lo0);
             drop(fd_lo);
 
-            let fd_any = super::bind_socket_on_if("0.0.0.0:0".parse().unwrap(), true, false).unwrap();
+            let fd_any =
+                super::bind_socket_on_if("0.0.0.0:0".parse().unwrap(), true, false).unwrap();
             assert_eq!(bound_if(fd_any.as_raw_fd(), false), 0);
             drop(fd_any);
 
@@ -5885,33 +7271,39 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             let sock_ref = sock.try_clone().unwrap();
             let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
             let t = std::thread::spawn(move || {
-                super::udp_loop_with(&sock_ref, &wake_r, true, Duration::from_millis(120), |s, peer| {
-                    use std::os::unix::net::UnixStream;
-                    let (a, b) = UnixStream::pair()?;
-                    let to_guest = std::fs::File::from(std::os::fd::OwnedFd::from(a));
-                    let mut from_guest = std::fs::File::from(std::os::fd::OwnedFd::from(b));
-                    let reply = s.try_clone()?;
-                    let closed_tx = closed_tx.clone();
-                    let reader = std::thread::spawn(move || {
-                        use std::io::Read as _;
-                        let mut len = [0u8; 2];
-                        let mut data = vec![0u8; 65_536];
-                        while from_guest.read_exact(&mut len).is_ok() {
-                            let n = u16::from_be_bytes(len) as usize;
-                            if from_guest.read_exact(&mut data[..n]).is_err() {
-                                break;
+                super::udp_loop_with(
+                    &sock_ref,
+                    &wake_r,
+                    true,
+                    Duration::from_millis(120),
+                    |s, peer| {
+                        use std::os::unix::net::UnixStream;
+                        let (a, b) = UnixStream::pair()?;
+                        let to_guest = std::fs::File::from(std::os::fd::OwnedFd::from(a));
+                        let mut from_guest = std::fs::File::from(std::os::fd::OwnedFd::from(b));
+                        let reply = s.try_clone()?;
+                        let closed_tx = closed_tx.clone();
+                        let reader = std::thread::spawn(move || {
+                            use std::io::Read as _;
+                            let mut len = [0u8; 2];
+                            let mut data = vec![0u8; 65_536];
+                            while from_guest.read_exact(&mut len).is_ok() {
+                                let n = u16::from_be_bytes(len) as usize;
+                                if from_guest.read_exact(&mut data[..n]).is_err() {
+                                    break;
+                                }
+                                let _ = reply.send_to(&data[..n], peer);
                             }
-                            let _ = reply.send_to(&data[..n], peer);
-                        }
-                        let _ = closed_tx.send(());
-                    });
-                    Ok(super::UdpSession {
-                        to_guest,
-                        last: std::time::Instant::now(),
-                        reader,
-                        _guest: None,
-                    })
-                });
+                            let _ = closed_tx.send(());
+                        });
+                        Ok(super::UdpSession {
+                            to_guest,
+                            last: std::time::Instant::now(),
+                            reader,
+                            _guest: None,
+                        })
+                    },
+                );
             });
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while bound_if(sock.as_raw_fd(), false) != lo0 && std::time::Instant::now() < deadline {
@@ -5919,12 +7311,16 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             }
             assert_eq!(bound_if(sock.as_raw_fd(), false), lo0);
             let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-            client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             client.send_to(b"dns-q", ("127.0.0.1", port)).unwrap();
             let mut reply_buf = [0u8; 16];
             let (rn, _) = client.recv_from(&mut reply_buf).unwrap();
             assert_eq!(&reply_buf[..rn], b"dns-q");
-            closed_rx.recv_timeout(Duration::from_secs(2)).expect("idle DNS UDP session should be reaped");
+            closed_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("idle DNS UDP session should be reaped");
             drop(wake_w);
             t.join().unwrap();
         }
@@ -5936,12 +7332,36 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         use std::io;
 
         let tcp_entry = |host_ip: &str, host_port: u16, container_port: u16, tag: &'static str| {
-            let b = Binding { container_port, proto: "tcp".into(), host_ip: host_ip.into(), host_port };
-            (b, Some(host_ip.to_owned()), host_ip.to_owned(), host_port, false, tag)
+            let b = Binding {
+                container_port,
+                proto: "tcp".into(),
+                host_ip: host_ip.into(),
+                host_port,
+            };
+            (
+                b,
+                Some(host_ip.to_owned()),
+                host_ip.to_owned(),
+                host_port,
+                false,
+                tag,
+            )
         };
         let udp_entry = |host_ip: &str, host_port: u16, container_port: u16, tag: &'static str| {
-            let b = Binding { container_port, proto: "udp".into(), host_ip: host_ip.into(), host_port };
-            (b, Some(host_ip.to_owned()), host_ip.to_owned(), host_port, false, tag)
+            let b = Binding {
+                container_port,
+                proto: "udp".into(),
+                host_ip: host_ip.into(),
+                host_port,
+            };
+            (
+                b,
+                Some(host_ip.to_owned()),
+                host_ip.to_owned(),
+                host_port,
+                false,
+                tag,
+            )
         };
 
         // 1. Open forwarding: wildcard stays relayed (for loopback) + published,
@@ -5962,7 +7382,14 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 udp_entry("192.168.1.5", 5354, 54, "udp-lan"),
             ],
             |p| {
-                published.push((p.id.to_owned(), p.udp, p.host_ip, p.host_port, p.to_ip, p.to_port));
+                published.push((
+                    p.id.to_owned(),
+                    p.udp,
+                    p.host_ip,
+                    p.host_port,
+                    p.to_ip,
+                    p.to_port,
+                ));
                 Ok(())
             },
             |id| unpublished.push(id.to_owned()),
@@ -5970,12 +7397,22 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(open.fallback_error.is_none());
         assert!(open.any_published);
         assert!(unpublished.is_empty());
-        assert_eq!(published.len(), 4, "only non-loopback IPv4 bindings are DNATed");
+        assert_eq!(
+            published.len(),
+            4,
+            "only non-loopback IPv4 bindings are DNATed"
+        );
         assert!(published.iter().all(|(id, ..)| id == "cid:1"));
         assert_eq!(open.kernel_tcp, vec!["tcp-lan"]);
         assert_eq!(open.kernel_udp, vec!["udp-lan"]);
-        assert_eq!(open.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(), vec!["tcp-any", "tcp-lo", "tcp-v6"]);
-        assert_eq!(open.relay_udp.iter().map(|u| u.5).collect::<Vec<_>>(), vec!["udp-any"]);
+        assert_eq!(
+            open.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(),
+            vec!["tcp-any", "tcp-lo", "tcp-v6"]
+        );
+        assert_eq!(
+            open.relay_udp.iter().map(|u| u.5).collect::<Vec<_>>(),
+            vec!["udp-any"]
+        );
         assert_eq!(open.kernel_bound.len(), 2);
 
         // 2. Host firewall blocks kernel FORWARD (#649): agent rejects publish,
@@ -5991,7 +7428,11 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 tcp_entry("127.0.0.1", 9000, 90, "tcp-lo"),
             ],
             vec![udp_entry("192.168.1.5", 5354, 54, "udp-lan")],
-            |_| Err(io::Error::other("kernel forwarding is blocked by host firewall")),
+            |_| {
+                Err(io::Error::other(
+                    "kernel forwarding is blocked by host firewall",
+                ))
+            },
             |id| unpublished.push(id.to_owned()),
         );
         assert!(blocked.fallback_error.is_some());
@@ -6000,8 +7441,14 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         assert!(blocked.kernel_tcp.is_empty());
         assert!(blocked.kernel_udp.is_empty());
         assert!(blocked.kernel_bound.is_empty());
-        assert_eq!(blocked.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(), vec!["tcp-any", "tcp-lan", "tcp-lo"]);
-        assert_eq!(blocked.relay_udp.iter().map(|u| u.5).collect::<Vec<_>>(), vec!["udp-lan"]);
+        assert_eq!(
+            blocked.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(),
+            vec!["tcp-any", "tcp-lan", "tcp-lo"]
+        );
+        assert_eq!(
+            blocked.relay_udp.iter().map(|u| u.5).collect::<Vec<_>>(),
+            vec!["udp-lan"]
+        );
 
         // 3. Partial multi-binding failure rolls back the first publish too.
         let mut calls = 0usize;
@@ -6009,17 +7456,27 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         let partial = publish_linux_host(
             "cid:3",
             [172, 17, 0, 2],
-            vec![tcp_entry("0.0.0.0", 8080, 80, "tcp-1"), tcp_entry("192.168.1.5", 8443, 443, "tcp-2")],
+            vec![
+                tcp_entry("0.0.0.0", 8080, 80, "tcp-1"),
+                tcp_entry("192.168.1.5", 8443, 443, "tcp-2"),
+            ],
             Vec::<(Binding, Option<String>, String, u16, bool, &'static str)>::new(),
             |_| {
                 calls += 1;
-                if calls == 1 { Ok(()) } else { Err(io::Error::other("nftables error")) }
+                if calls == 1 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("nftables error"))
+                }
             },
             |id| unpublished.push(id.to_owned()),
         );
         assert!(partial.fallback_error.is_some());
         assert_eq!(unpublished, vec!["cid:3"]);
-        assert_eq!(partial.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(), vec!["tcp-1", "tcp-2"]);
+        assert_eq!(
+            partial.relay_tcp.iter().map(|t| t.5).collect::<Vec<_>>(),
+            vec!["tcp-1", "tcp-2"]
+        );
 
         // 4. Restarting the same container gets a distinct publish key so a stale
         //    `Unpublish` can never wipe the restarted container's DNAT rules.
@@ -6031,34 +7488,70 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
     #[test]
     fn enterprise_packet_tunnel_and_ifscope_vpn_routes_trigger_host_egress() {
-        use super::{ActiveTunnel, collapse_cidrs, has_active_network_extension, parse_macos_routes_with_tunnels};
+        use super::{
+            ActiveTunnel, collapse_cidrs, has_active_network_extension,
+            parse_macos_routes_with_tunnels,
+        };
 
         // 1. OpenVPN `def1` sibling halves `0.0.0.0/1` + `128.0.0.0/1` collapse to `0.0.0.0/0`.
-        assert_eq!(collapse_cidrs([([0, 0, 0, 0], 1), ([128, 0, 0, 0], 1)]), vec![([0, 0, 0, 0], 0)]);
+        assert_eq!(
+            collapse_cidrs([([0, 0, 0, 0], 1), ([128, 0, 0, 0], 1)]),
+            vec![([0, 0, 0, 0], 0)]
+        );
 
         // 2. Enterprise packet-tunnel SystemExtensions (GlobalProtect, Cloudflare WARP, Zscaler)
         //    enable host egress relay, while Tailscale / WireGuard stay route-driven (#932).
-        let make_xml = |id: &str| format!(
-            "<plist version=\"1.0\"><dict><key>extensions</key><array><dict>\
+        let make_xml = |id: &str| {
+            format!(
+                "<plist version=\"1.0\"><dict><key>extensions</key><array><dict>\
              <key>identifier</key><string>{id}</string>\
              <key>state</key><string>activated_enabled</string>\
              <key>categories</key><array><string>com.apple.system_extension.network_extension</string></array>\
              <key>additionalLaunchdPlistEntries</key><data>com.apple.networkextension.packet-tunnel</data>\
              </dict></array></dict></plist>"
-        );
-        assert!(has_active_network_extension(make_xml("com.paloaltonetworks.GlobalProtect.client.extension").as_bytes()));
-        assert!(has_active_network_extension(make_xml("com.cloudflare.1dot1dot1dot1.macos.warp.extension").as_bytes()));
-        assert!(has_active_network_extension(make_xml("com.zscaler.zenith.tunnel").as_bytes()));
-        assert!(!has_active_network_extension(make_xml("io.tailscale.ipn.macsys.network-extension").as_bytes()));
-        assert!(!has_active_network_extension(make_xml("com.wireguard.macos.network-extension").as_bytes()));
+            )
+        };
+        assert!(has_active_network_extension(
+            make_xml("com.paloaltonetworks.GlobalProtect.client.extension").as_bytes()
+        ));
+        assert!(has_active_network_extension(
+            make_xml("com.cloudflare.1dot1dot1dot1.macos.warp.extension").as_bytes()
+        ));
+        assert!(has_active_network_extension(
+            make_xml("com.zscaler.zenith.tunnel").as_bytes()
+        ));
+        assert!(!has_active_network_extension(
+            make_xml("io.tailscale.ipn.macsys.network-extension").as_bytes()
+        ));
+        assert!(!has_active_network_extension(
+            make_xml("com.wireguard.macos.network-extension").as_bytes()
+        ));
 
         // 3. Active IPv4 point-to-point tunnel (`utun7`) with NECP policy routing or `RTF_IFSCOPE`
         //    default route promotes `0.0.0.0/0`, whereas a split-tunnel with an explicit subnet
         //    only routes its subnet, and dormant system `utun` without IPv4 contributes nothing.
-        let p2p = ActiveTunnel { name: "utun7".into(), ip: [10, 66, 0, 2], prefix: 32, peer: Some([10, 66, 0, 1]), point_to_point: true };
-        assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[p2p]), vec![([0, 0, 0, 0], 0)]);
-        let sub = ActiveTunnel { name: "utun8".into(), ip: [100, 64, 1, 5], prefix: 10, peer: None, point_to_point: false };
-        assert_eq!(parse_macos_routes_with_tunnels(&[], |_| None, &[sub]), vec![([100, 64, 0, 0], 10)]);
+        let p2p = ActiveTunnel {
+            name: "utun7".into(),
+            ip: [10, 66, 0, 2],
+            prefix: 32,
+            peer: Some([10, 66, 0, 1]),
+            point_to_point: true,
+        };
+        assert_eq!(
+            parse_macos_routes_with_tunnels(&[], |_| None, &[p2p]),
+            vec![([0, 0, 0, 0], 0)]
+        );
+        let sub = ActiveTunnel {
+            name: "utun8".into(),
+            ip: [100, 64, 1, 5],
+            prefix: 10,
+            peer: None,
+            point_to_point: false,
+        };
+        assert_eq!(
+            parse_macos_routes_with_tunnels(&[], |_| None, &[sub]),
+            vec![([100, 64, 0, 0], 10)]
+        );
     }
 
     fn open_fd_count_for_test() -> usize {
@@ -6088,7 +7581,8 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 let mut req = [0u8; 64];
                 let n = conn.read(&mut req).unwrap();
                 assert_eq!(&req[..n], b"GET / HTTP/1.1\r\nHost: host\r\n\r\n");
-                conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n").unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npong\n")
+                    .unwrap();
                 // Server closes first (`drop(conn)`), no Content-Length.
             });
 
@@ -6096,7 +7590,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             let mut hdr = [127, 0, 0, 1, 0, 0];
             hdr[4..].copy_from_slice(&port.to_be_bytes());
             guest_client.write_all(&hdr).unwrap();
-            guest_client.write_all(b"GET / HTTP/1.1\r\nHost: host\r\n\r\n").unwrap();
+            guest_client
+                .write_all(b"GET / HTTP/1.1\r\nHost: host\r\n\r\n")
+                .unwrap();
 
             let t0 = Instant::now();
             let relay_t = std::thread::spawn(move || {
@@ -6106,7 +7602,11 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             });
             // Wait for relay_t BEFORE closing guest_client: old blocking `copy` hung forever here!
             relay_t.join().unwrap();
-            assert!(t0.elapsed() < Duration::from_secs(2), "host-closes-first relay took {:?}", t0.elapsed());
+            assert!(
+                t0.elapsed() < Duration::from_secs(2),
+                "host-closes-first relay took {:?}",
+                t0.elapsed()
+            );
             srv_t.join().unwrap();
 
             let mut resp = String::new();
@@ -6120,7 +7620,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         {
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
-            let expected: Vec<u8> = (0..131_072usize).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+            let expected: Vec<u8> = (0..131_072usize)
+                .map(|i| ((i * 13 + 7) % 251) as u8)
+                .collect();
             let expected_srv = expected.clone();
             let srv_t = std::thread::spawn(move || {
                 let (mut conn, _) = srv.accept().unwrap();
@@ -6156,7 +7658,9 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         {
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
-            let upload: Vec<u8> = (0..262_144usize).map(|i| ((i * 29 + 3) % 253) as u8).collect();
+            let upload: Vec<u8> = (0..262_144usize)
+                .map(|i| ((i * 29 + 3) % 253) as u8)
+                .collect();
             let upload_expect = upload.clone();
             let srv_t = std::thread::spawn(move || {
                 let (mut conn, _) = srv.accept().unwrap();
@@ -6258,7 +7762,8 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
                 handles.push(std::thread::spawn(move || {
                     let (mut guest_client, guest_server) = UnixStream::pair().unwrap();
                     let relay = std::thread::spawn(move || {
-                        super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false).unwrap();
+                        super::host_bound_fd(guest_server.as_raw_fd(), |_| false, true, |_| false)
+                            .unwrap();
                         super::shutdown_fd(guest_server.as_raw_fd(), libc::SHUT_RDWR);
                         drop(guest_server);
                     });
@@ -6290,21 +7795,39 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         use std::net::{SocketAddr, TcpListener};
         use std::os::fd::AsRawFd;
 
-        let has_cloexec = |fd: std::os::fd::RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0 };
+        let has_cloexec = |fd: std::os::fd::RawFd| unsafe {
+            libc::fcntl(fd, libc::F_GETFD) & libc::FD_CLOEXEC != 0
+        };
 
         let tcp4 = super::bind_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        assert!(has_cloexec(tcp4.as_raw_fd()), "TCPv4 listener must carry FD_CLOEXEC");
+        assert!(
+            has_cloexec(tcp4.as_raw_fd()),
+            "TCPv4 listener must carry FD_CLOEXEC"
+        );
         let udp4 = super::bind_socket("127.0.0.1:0".parse().unwrap(), true).unwrap();
-        assert!(has_cloexec(udp4.as_raw_fd()), "UDPv4 socket must carry FD_CLOEXEC");
+        assert!(
+            has_cloexec(udp4.as_raw_fd()),
+            "UDPv4 socket must carry FD_CLOEXEC"
+        );
 
         if let Ok(tcp6) = super::bind_socket("[::1]:0".parse().unwrap(), false) {
-            assert!(has_cloexec(tcp6.as_raw_fd()), "TCPv6 listener must carry FD_CLOEXEC");
+            assert!(
+                has_cloexec(tcp6.as_raw_fd()),
+                "TCPv6 listener must carry FD_CLOEXEC"
+            );
         }
         if let Ok(udp6) = super::bind_socket("[::1]:0".parse().unwrap(), true) {
-            assert!(has_cloexec(udp6.as_raw_fd()), "UDPv6 socket must carry FD_CLOEXEC");
+            assert!(
+                has_cloexec(udp6.as_raw_fd()),
+                "UDPv6 socket must carry FD_CLOEXEC"
+            );
         }
 
-        let (low_fd, _) = super::bind_with_macos_low_loopback("127.0.0.1:0".parse().unwrap(), 0, false, |_| false).unwrap();
+        let (low_fd, _) =
+            super::bind_with_macos_low_loopback("127.0.0.1:0".parse().unwrap(), 0, false, |_| {
+                false
+            })
+            .unwrap();
         assert!(has_cloexec(low_fd.as_raw_fd()));
         let listener = TcpListener::from(low_fd);
         let port = listener.local_addr().unwrap().port();
@@ -6346,32 +7869,91 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         // `100.64.0.0/10` on `utun4`, while `en0` carries the local LAN subnet
         // `10.0.1.0/24` (plus the Mac's own `/32` on `en0` and `lo0`).
         let mut dump = Vec::new();
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_GATEWAY | RTF_STATIC, [0, 0, 0, 0], Some(&[])));
-        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_STATIC, [100, 64, 0, 0], Some(&[255, 192])));
-        dump.extend_from_slice(&bsd_rtm(2, RTF_UP | RTF_STATIC, [10, 0, 0, 0], Some(&[255, 240])));
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_STATIC, [10, 0, 1, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP | RTF_GATEWAY | RTF_STATIC,
+            [0, 0, 0, 0],
+            Some(&[]),
+        ));
+        dump.extend_from_slice(&bsd_rtm(
+            2,
+            RTF_UP | RTF_STATIC,
+            [100, 64, 0, 0],
+            Some(&[255, 192]),
+        ));
+        dump.extend_from_slice(&bsd_rtm(
+            2,
+            RTF_UP | RTF_STATIC,
+            [10, 0, 0, 0],
+            Some(&[255, 240]),
+        ));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP | RTF_STATIC,
+            [10, 0, 1, 0],
+            Some(&[255, 255, 255]),
+        ));
         dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_HOST, [10, 0, 1, 5], None));
         dump.extend_from_slice(&bsd_rtm(3, RTF_UP | RTF_HOST, [100, 100, 1, 2], None));
         // Secondary interface-scoped route on `en0` (`RTF_IFSCOPE`) and disjoint LAN
         // `192.168.1.0/24` must NOT produce spurious bypasses.
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_IFSCOPE, [10, 0, 9, 0], Some(&[255, 255, 255])));
-        dump.extend_from_slice(&bsd_rtm(1, RTF_UP | RTF_STATIC, [192, 168, 1, 0], Some(&[255, 255, 255])));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP | RTF_IFSCOPE,
+            [10, 0, 9, 0],
+            Some(&[255, 255, 255]),
+        ));
+        dump.extend_from_slice(&bsd_rtm(
+            1,
+            RTF_UP | RTF_STATIC,
+            [192, 168, 1, 0],
+            Some(&[255, 255, 255]),
+        ));
 
         let plan = super::parse_macos_egress_plan(&dump, ifname, &[]);
-        assert_eq!(plan.tunnel_routes, vec![([100, 64, 0, 0], 10), ([10, 0, 0, 0], 12)]);
+        assert_eq!(
+            plan.tunnel_routes,
+            vec![([100, 64, 0, 0], 10), ([10, 0, 0, 0], 12)]
+        );
         assert_eq!(plan.bypass_routes, vec![([10, 0, 1, 0], 24)]);
         assert_eq!(
-            super::host_egress_routes_with_bypass(None, true, false, &plan.tunnel_routes, &plan.bypass_routes, true),
-            vec!["100.64.0.0/10", "10.0.0.0/12", "198.18.0.0/15", "!10.0.1.0/24"]
+            super::host_egress_routes_with_bypass(
+                None,
+                true,
+                false,
+                &plan.tunnel_routes,
+                &plan.bypass_routes,
+                true
+            ),
+            vec![
+                "100.64.0.0/10",
+                "10.0.0.0/12",
+                "198.18.0.0/15",
+                "!10.0.1.0/24"
+            ]
         );
         // When `shared_nat` is disabled or a security NetworkExtension is active,
         // full `0.0.0.0/0` host egress stays in effect without LAN bypasses.
         assert_eq!(
-            super::host_egress_routes_with_bypass(None, false, false, &plan.tunnel_routes, &plan.bypass_routes, true),
+            super::host_egress_routes_with_bypass(
+                None,
+                false,
+                false,
+                &plan.tunnel_routes,
+                &plan.bypass_routes,
+                true
+            ),
             vec!["0.0.0.0/0"]
         );
         assert_eq!(
-            super::host_egress_routes_with_bypass(None, true, true, &plan.tunnel_routes, &plan.bypass_routes, true),
+            super::host_egress_routes_with_bypass(
+                None,
+                true,
+                true,
+                &plan.tunnel_routes,
+                &plan.bypass_routes,
+                true
+            ),
             vec!["0.0.0.0/0"]
         );
 
@@ -6381,17 +7963,41 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
         let plan_with_host = super::parse_macos_egress_plan(&dump, ifname, &[]);
         assert_eq!(
             plan_with_host.tunnel_routes,
-            vec![([100, 64, 0, 0], 10), ([10, 0, 0, 0], 12), ([10, 0, 1, 200], 32)]
+            vec![
+                ([100, 64, 0, 0], 10),
+                ([10, 0, 0, 0], 12),
+                ([10, 0, 1, 200], 32)
+            ]
         );
         assert_eq!(plan_with_host.bypass_routes, vec![([10, 0, 1, 0], 24)]);
         assert_eq!(
-            super::host_egress_routes_with_bypass(None, true, false, &plan_with_host.tunnel_routes, &plan_with_host.bypass_routes, true),
-            vec!["100.64.0.0/10", "10.0.0.0/12", "198.18.0.0/15", "10.0.1.200/32", "!10.0.1.0/24"]
+            super::host_egress_routes_with_bypass(
+                None,
+                true,
+                false,
+                &plan_with_host.tunnel_routes,
+                &plan_with_host.bypass_routes,
+                true
+            ),
+            vec![
+                "100.64.0.0/10",
+                "10.0.0.0/12",
+                "198.18.0.0/15",
+                "10.0.1.200/32",
+                "!10.0.1.0/24"
+            ]
         );
 
         // Explicit `KIRI_HOST_EGRESS` CIDR lists also accept `!cidr` exclusions.
         assert_eq!(
-            super::host_egress_routes_with_bypass(Some("10.0.0.0/12,!10.0.1.0/24"), true, false, &[], &[], true),
+            super::host_egress_routes_with_bypass(
+                Some("10.0.0.0/12,!10.0.1.0/24"),
+                true,
+                false,
+                &[],
+                &[],
+                true
+            ),
             vec!["10.0.0.0/12", "!10.0.1.0/24"]
         );
     }
