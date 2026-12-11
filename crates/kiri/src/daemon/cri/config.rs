@@ -47,9 +47,17 @@ pub(crate) const CNI_TIMEOUT_SECS_ENV: &str = "KIRI_CNI_TIMEOUT_SECS";
 pub(crate) const DEFAULT_CNI_CONF_DIRS: &[&str] =
     &["/etc/cni/net.d", "/var/lib/rancher/k3s/agent/etc/cni/net.d"];
 
-/// Default CNI plugin binary directories, in search order.
-pub(crate) const DEFAULT_CNI_BIN_DIRS: &[&str] =
-    &["/opt/cni/bin", "/var/lib/rancher/k3s/agent/bin"];
+/// Default CNI plugin binary directories, in search order. The k3s
+/// data dir's `current/bin` entry is where a k3s v1.37.3+k3s1 node
+/// actually extracts its bundled CNI plugins (symlinks to one `cni`
+/// multicall binary) when running with an external CRI endpoint —
+/// verified in-VM at M2.6b: `agent/bin` is not created in that mode,
+/// so flannel was only findable under `data/current/bin`.
+pub(crate) const DEFAULT_CNI_BIN_DIRS: &[&str] = &[
+    "/opt/cni/bin",
+    "/var/lib/rancher/k3s/agent/bin",
+    "/var/lib/rancher/k3s/data/current/bin",
+];
 
 /// Image used when `SANDBOX_IMAGE_ENV` is unset or empty — the same default
 /// cri-o (`pause_image` in crio.conf) and containerd (`sandbox_image`) use.
@@ -265,6 +273,38 @@ mod tests {
             config: Default::default(),
             mirror: None,
         }
+    }
+
+    #[test]
+    fn default_cni_dirs_cover_the_k3s_data_layout() {
+        // M2.6b in-VM finding: with an external CRI endpoint, k3s
+        // v1.37.3+k3s1 extracts its CNI plugins (flannel/portmap/...
+        // symlinks to one multicall binary) under
+        // <data-dir>/data/current/bin and writes the conflist under
+        // <data-dir>/agent/etc/cni/net.d; `agent/bin` is not created.
+        let config = CriConfig::from_value("").unwrap();
+        let bin_dirs: Vec<String> = config
+            .cni_bin_dirs()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(
+            bin_dirs,
+            [
+                "/opt/cni/bin",
+                "/var/lib/rancher/k3s/agent/bin",
+                "/var/lib/rancher/k3s/data/current/bin",
+            ]
+        );
+        let conf_dirs: Vec<String> = config
+            .cni_conf_dirs()
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        assert_eq!(
+            conf_dirs,
+            ["/etc/cni/net.d", "/var/lib/rancher/k3s/agent/etc/cni/net.d"]
+        );
     }
 
     #[test]
