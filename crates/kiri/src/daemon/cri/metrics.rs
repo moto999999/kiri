@@ -58,6 +58,7 @@
 use tonic::{Response, Status};
 
 use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::cri::pod::{ContainerRecord, PodSandboxRecord};
 
 /// Label keys shared by every metric Kiri advertises, in order.
 pub(crate) const BASE_LABEL_KEYS: &[&str] = &["pod", "namespace", "container", "id", "image"];
@@ -191,7 +192,6 @@ fn metric_descriptors() -> Vec<MetricDescriptor> {
 /// pinned schema), the registry's counter/gauge type for `name`, and
 /// the integer value. Callers supply label values in the descriptor's
 /// label-key order — `debug_assert`ed here against the registry.
-#[allow(dead_code)] // exercised by the collector landing in M2.9b
 fn metric(name: &str, label_values: Vec<String>, value: u64) -> Metric {
     let def = descriptor_def(name).expect("metrics are only built for advertised names");
     debug_assert_eq!(
@@ -208,6 +208,112 @@ fn metric(name: &str, label_values: Vec<String>, value: u64) -> Metric {
     }
 }
 
+/// Microseconds to whole seconds (integer division, truncating) —
+/// the conversion the integer CRI value requires for a
+/// seconds-named metric (see the module doc on precision).
+fn usec_to_seconds(usec: u64) -> u64 {
+    usec / 1_000_000
+}
+
+/// Label values for one workload container, in `BASE_LABEL_KEYS`
+/// order, from the durable records.
+fn container_labels(sandbox: &PodSandboxRecord, record: &ContainerRecord) -> Vec<String> {
+    vec![
+        sandbox.metadata_name.clone(),
+        sandbox.namespace.clone(),
+        record.metadata_name.clone(),
+        record.container_id.clone(),
+        record.image.image.clone(),
+    ]
+}
+
+/// Label values for pod-level metrics, in `BASE_LABEL_KEYS` order:
+/// `container` and `image` are empty (there is no workload container
+/// or image at pod scope), `id` is the CRI sandbox id.
+fn pod_labels(sandbox: &PodSandboxRecord) -> Vec<String> {
+    vec![
+        sandbox.metadata_name.clone(),
+        sandbox.namespace.clone(),
+        String::new(),
+        sandbox.sandbox_id.clone(),
+        String::new(),
+    ]
+}
+
+/// Whether the sandbox's network namespace is the host's
+/// (`hostNetwork`, namespace mode NODE = 2). Absent options are the
+/// POD default, as everywhere else in the record handling.
+fn is_host_network(sandbox: &PodSandboxRecord) -> bool {
+    sandbox
+        .namespace_options
+        .as_ref()
+        .is_some_and(|ns| ns.network == 2)
+}
+
+/// All supported container metrics from one raw sample, in
+/// descriptor-table order. Every value comes straight from the
+/// sample fields named in the module support matrix.
+fn container_metrics_from_sample(
+    sandbox: &PodSandboxRecord,
+    record: &ContainerRecord,
+    sample: &kiri_proto::ContainerStats,
+) -> Vec<Metric> {
+    let labels = container_labels(sandbox, record);
+    let with = |name: &str, value: u64| metric(name, labels.clone(), value);
+    vec![
+        with("container_cpu_cfs_periods_total", sample.cpu_periods),
+        with(
+            "container_cpu_cfs_throttled_periods_total",
+            sample.cpu_throttled_periods,
+        ),
+        with(
+            "container_cpu_cfs_throttled_seconds_total",
+            usec_to_seconds(sample.cpu_throttled_usec),
+        ),
+        with(
+            "container_cpu_system_seconds_total",
+            usec_to_seconds(sample.cpu_system_usec),
+        ),
+        with(
+            "container_cpu_usage_seconds_total",
+            usec_to_seconds(sample.cpu_usage_usec),
+        ),
+        with(
+            "container_cpu_user_seconds_total",
+            usec_to_seconds(sample.cpu_user_usec),
+        ),
+        with("container_fs_reads_bytes_total", sample.io_read_bytes),
+        with("container_fs_writes_bytes_total", sample.io_write_bytes),
+        with("container_memory_usage_bytes", sample.mem_current),
+        with(
+            "container_memory_working_set_bytes",
+            crate::daemon::cri::stats::working_set(sample),
+        ),
+        with("container_processes", u64::from(sample.pids)),
+    ]
+}
+
+/// Pod-level network metrics from one representative workload sample.
+/// All workloads in a sandbox share its network namespace, so the
+/// sample's netns counters are the pod's — collected once here,
+/// never summed across containers.
+fn pod_network_metrics_from_sample(
+    sandbox: &PodSandboxRecord,
+    sample: &kiri_proto::ContainerStats,
+) -> Vec<Metric> {
+    let labels = pod_labels(sandbox);
+    let with = |name: &str, value: u64| metric(name, labels.clone(), value);
+    vec![
+        with("container_network_receive_bytes_total", sample.rx_bytes),
+        with("container_network_receive_packets_total", sample.rx_packets),
+        with("container_network_transmit_bytes_total", sample.tx_bytes),
+        with(
+            "container_network_transmit_packets_total",
+            sample.tx_packets,
+        ),
+    ]
+}
+
 impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// `ListMetricDescriptors` (M2.9a): the static descriptor table,
     /// identical on every call for the daemon's lifetime.
@@ -219,16 +325,116 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             descriptors: metric_descriptors(),
         }))
     }
+
+    /// One sandbox's metrics from its workload records, reusing the
+    /// stats sampler (`sampled_stats`: Engine probe + one raw sample
+    /// per running workload; the mapped `ContainerStats` half is not
+    /// needed here). Returns `None` when nothing was measurable —
+    /// the sandbox is then absent from the response rather than
+    /// present with fabricated zeros.
+    ///
+    /// Failure policy (same stance as the M2.5c/M2.8 stats lists): a
+    /// workload with no sample (not created, not running, exited
+    /// between probe and sample) is simply absent; a running
+    /// workload whose sample fails is logged and omitted — its
+    /// metrics are never zero-filled, and no pod aggregate is
+    /// presented as complete over a partial set. Pod network
+    /// counters come from the first successfully sampled workload
+    /// (the shared netns makes any workload's sample the pod's
+    /// counters) and are omitted entirely for `hostNetwork`
+    /// sandboxes, whose netns is the host's.
+    async fn pod_sandbox_metrics_for(
+        &self,
+        sandbox: &PodSandboxRecord,
+    ) -> Option<PodSandboxMetrics> {
+        let mut container_metrics = Vec::new();
+        let mut network_sample: Option<kiri_proto::ContainerStats> = None;
+        for record in sandbox
+            .workload_containers
+            .iter()
+            .filter(|c| !c.state.is_terminal())
+        {
+            match self.sampled_stats(record).await {
+                Ok(Some((_, sample))) => {
+                    if network_sample.is_none() {
+                        network_sample = Some(sample);
+                    }
+                    container_metrics.push(ContainerMetrics {
+                        container_id: record.container_id.clone(),
+                        metrics: container_metrics_from_sample(sandbox, record, &sample),
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    crate::diag::warn!(
+                        "skipping container without metrics in pod sandbox metrics",
+                        sandbox = sandbox.sandbox_id,
+                        container = record.container_id,
+                        error = e.message()
+                    );
+                }
+            }
+        }
+        let metrics = match (&network_sample, is_host_network(sandbox)) {
+            (Some(sample), false) => pod_network_metrics_from_sample(sandbox, sample),
+            _ => Vec::new(),
+        };
+        if metrics.is_empty() && container_metrics.is_empty() {
+            return None;
+        }
+        Some(PodSandboxMetrics {
+            pod_sandbox_id: sandbox.sandbox_id.clone(),
+            metrics,
+            container_metrics,
+        })
+    }
+
+    /// `ListPodSandboxMetrics` (M2.9b): the complete current metrics
+    /// snapshot. The API has no request filter. Sandbox records are
+    /// cloned under the store lock and released before any sampling;
+    /// sampling is sequential per workload, exactly as the stats
+    /// lists sample (bounded by construction — no task per
+    /// container), and each sample is one guest-agent cgroup/netns
+    /// read, never a filesystem walk.
+    pub(crate) async fn list_pod_sandbox_metrics(
+        &self,
+        _request: ListPodSandboxMetricsRequest,
+    ) -> Result<Response<ListPodSandboxMetricsResponse>, Status> {
+        let sandboxes: Vec<PodSandboxRecord> = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .list()
+                .iter()
+                .filter(|s| !s.state.is_terminal())
+                .cloned()
+                .collect()
+        };
+        let mut pod_metrics = Vec::new();
+        for sandbox in &sandboxes {
+            if let Some(metrics) = self.pod_sandbox_metrics_for(sandbox).await {
+                pod_metrics.push(metrics);
+            }
+        }
+        Ok(Response::new(ListPodSandboxMetricsResponse { pod_metrics }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::cri::config::CriConfig;
-    use crate::daemon::cri::pod::PodSandboxStore;
+    use crate::daemon::cri::pod::{
+        ContainerRecord, ImageRecord, NamespaceOptionsRecord, PodSandboxRecord, PodSandboxStore,
+        RecordState, WorkloadState,
+    };
     use crate::daemon::cri::runtime::RuntimeServiceImpl;
-    use crate::daemon::engine::boot_without_vm;
-    use std::collections::HashSet;
+    use crate::daemon::engine::{
+        Engine, Error as EngineError, Status as EngineStatus, boot_without_vm,
+    };
+    use std::collections::{BTreeMap, HashSet};
     use std::sync::{Arc, Mutex};
 
     /// The exact supported set, in table order. Anything not listed
@@ -378,5 +584,607 @@ mod tests {
             let m = metric(def.name, labels(), 7);
             assert_eq!(m.metric_type, def.metric_type as i32, "{}", def.name);
         }
+    }
+
+    // --- M2.9b collection fixtures -------------------------------------------
+
+    fn sample_a() -> kiri_proto::ContainerStats {
+        kiri_proto::ContainerStats {
+            cpu_usage_usec: 2_500_000,
+            cpu_user_usec: 1_999_999,
+            cpu_system_usec: 500_000,
+            cpu_periods: 11,
+            cpu_throttled_periods: 3,
+            cpu_throttled_usec: 3_700_000,
+            mem_current: 1000,
+            mem_inactive_file: 300,
+            mem_max: 4000,
+            pids: 7,
+            rx_bytes: 111,
+            rx_packets: 10,
+            tx_bytes: 222,
+            tx_packets: 20,
+            io_read_bytes: 5000,
+            io_write_bytes: 6000,
+            ..Default::default()
+        }
+    }
+
+    fn sample_b() -> kiri_proto::ContainerStats {
+        // Same shared-netns counters as A (by construction — the
+        // fixture models one netns), different cgroup counters, and
+        // inactive_file above current (working set saturates at 0).
+        kiri_proto::ContainerStats {
+            cpu_usage_usec: 9_000_000,
+            cpu_user_usec: 8_000_000,
+            cpu_system_usec: 1_000_000,
+            cpu_periods: 20,
+            cpu_throttled_periods: 0,
+            cpu_throttled_usec: 0,
+            mem_current: 2000,
+            mem_inactive_file: 2500,
+            mem_max: 0,
+            pids: 2,
+            rx_bytes: 111,
+            rx_packets: 10,
+            tx_bytes: 222,
+            tx_packets: 20,
+            io_read_bytes: 1,
+            io_write_bytes: 2,
+            ..Default::default()
+        }
+    }
+
+    fn sample_host() -> kiri_proto::ContainerStats {
+        kiri_proto::ContainerStats {
+            cpu_usage_usec: 4_000_000,
+            mem_current: 3000,
+            mem_inactive_file: 0,
+            pids: 5,
+            rx_bytes: 999_999,
+            rx_packets: 888,
+            tx_bytes: 777_777,
+            tx_packets: 666,
+            ..Default::default()
+        }
+    }
+
+    struct Fx {
+        root: std::path::PathBuf,
+        svc: RuntimeServiceImpl,
+        samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+        eng_a: String,
+        eng_b: String,
+        eng_stopped: String,
+        eng_removed_w: String,
+        eng_host: String,
+        eng_gone: String,
+    }
+
+    fn workload(container_id: &str, engine_id: &str, state: WorkloadState) -> ContainerRecord {
+        ContainerRecord {
+            container_id: container_id.into(),
+            engine_container_id: Some(engine_id.into()),
+            metadata_name: container_id.into(),
+            metadata_attempt: 0,
+            image: ImageRecord {
+                image: "example/app:v1".into(),
+                image_ref: String::new(),
+                image_id: "sha256:cfg".into(),
+                annotations: BTreeMap::new(),
+            },
+            labels: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            log_path: "app/0.log".into(),
+            mounts: Vec::new(),
+            state,
+            created_ns: 1,
+            started_ns: None,
+            finished_ns: None,
+            exit_code: 0,
+        }
+    }
+
+    fn sandbox_record(
+        sandbox_id: &str,
+        name: &str,
+        state: RecordState,
+        namespace_options: Option<NamespaceOptionsRecord>,
+        workloads: Vec<ContainerRecord>,
+    ) -> PodSandboxRecord {
+        PodSandboxRecord {
+            sandbox_id: sandbox_id.into(),
+            pause_container_id: Some("pause-eng".into()),
+            metadata_name: name.into(),
+            namespace: "default".into(),
+            uid: format!("uid-{sandbox_id}"),
+            attempt: 0,
+            hostname: name.into(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            state,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options,
+            workload_containers: workloads,
+            cni: Default::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
+        }
+    }
+
+    /// sb1 (POD netns): running-a + running-b sampled, stopped never
+    /// sampled, removed-w terminal. sb-host (hostNetwork): one
+    /// running workload. sb-gone: Removed tombstone.
+    fn fixture(name: &str) -> Fx {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-metrics-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = boot_without_vm(&root);
+        let make = |cname: &str, running: bool| {
+            let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+                "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+            let image = kiri_image::Image {
+                mirror: None,
+                name: "example/app:v1".into(),
+                digest: "sha256:cfg".into(),
+                index_digest: None,
+                config_digest: "sha256:cfg".into(),
+                layers: Vec::new(),
+                size: 0,
+                platform: "linux/amd64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+            };
+            let id = engine.create(Some(cname.into()), spec, &image).unwrap();
+            if running {
+                engine.set_status(&id, EngineStatus::Running);
+            }
+            id
+        };
+        let eng_a = make("a", true);
+        let eng_b = make("b", true);
+        let eng_stopped = make("stopped", false);
+        let eng_removed_w = make("removed-w", true);
+        let eng_host = make("host", true);
+        let eng_gone = make("gone", true);
+
+        let pod_ns = Some(NamespaceOptionsRecord {
+            network: 0,
+            pid: 0,
+            ipc: 0,
+        });
+        let host_ns = Some(NamespaceOptionsRecord {
+            network: 2,
+            pid: 0,
+            ipc: 0,
+        });
+        let sandboxes = vec![
+            sandbox_record(
+                "sb1",
+                "web",
+                RecordState::Ready,
+                pod_ns.clone(),
+                vec![
+                    workload("running-a", &eng_a, WorkloadState::Running),
+                    workload("running-b", &eng_b, WorkloadState::Running),
+                    workload("stopped", &eng_stopped, WorkloadState::Created),
+                    workload("removed-w", &eng_removed_w, WorkloadState::Removed),
+                ],
+            ),
+            sandbox_record(
+                "sb-host",
+                "hostpod",
+                RecordState::Ready,
+                host_ns,
+                vec![workload("host-w", &eng_host, WorkloadState::Running)],
+            ),
+            sandbox_record(
+                "sb-gone",
+                "gonepod",
+                RecordState::Removed,
+                pod_ns,
+                vec![workload("gone-w", &eng_gone, WorkloadState::Running)],
+            ),
+        ];
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        for sb in sandboxes {
+            pod_store.lock().unwrap().add_sandbox(sb).unwrap();
+        }
+
+        let samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (samples2, calls2) = (samples.clone(), calls.clone());
+        let sampler: Arc<
+            dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, EngineError> + Send + Sync,
+        > = Arc::new(move |_engine, id| {
+            calls2.lock().unwrap().push(id.to_string());
+            match samples2.lock().unwrap().get(id) {
+                Some(Some(s)) => Ok(*s),
+                Some(None) => Err(EngineError::Io(std::io::Error::other("sampler boom"))),
+                None => Err(EngineError::Conflict("not sampled".into())),
+            }
+        });
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("no-conf")),
+            Some(root.join("no-bin")),
+            std::time::Duration::from_secs(5),
+        );
+        let svc =
+            RuntimeServiceImpl::new(engine, config, pod_store, Vec::new()).with_stats_fn(sampler);
+        let fx = Fx {
+            root,
+            svc,
+            samples,
+            calls,
+            eng_a,
+            eng_b,
+            eng_stopped,
+            eng_removed_w,
+            eng_host,
+            eng_gone,
+        };
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_a.clone(), Some(sample_a()));
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_b.clone(), Some(sample_b()));
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_host.clone(), Some(sample_host()));
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_stopped.clone(), Some(sample_a()));
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_removed_w.clone(), Some(sample_a()));
+        fx.samples
+            .lock()
+            .unwrap()
+            .insert(fx.eng_gone.clone(), Some(sample_a()));
+        fx
+    }
+
+    fn set_sample(fx: &Fx, engine_id: &str, s: Option<kiri_proto::ContainerStats>) {
+        fx.samples.lock().unwrap().insert(engine_id.into(), s);
+    }
+
+    fn value_of(metrics: &[Metric], name: &str) -> u64 {
+        metrics
+            .iter()
+            .find(|m| m.name == name)
+            .unwrap_or_else(|| panic!("metric {name} present in {metrics:?}"))
+            .value
+            .expect("metric value present")
+            .value
+    }
+
+    fn all_values(resp: &ListPodSandboxMetricsResponse) -> Vec<u64> {
+        resp.pod_metrics
+            .iter()
+            .flat_map(|p| {
+                p.metrics
+                    .iter()
+                    .chain(p.container_metrics.iter().flat_map(|c| c.metrics.iter()))
+            })
+            .map(|m| m.value.expect("metric value present").value)
+            .collect()
+    }
+
+    /// Every emitted metric has a descriptor, the declared label
+    /// count, and the registry type; no series is duplicated.
+    fn assert_descriptor_consistent(resp: &ListPodSandboxMetricsResponse) {
+        // Hold the descriptors alive for the map's lifetime.
+        let owned = metric_descriptors();
+        let descs: std::collections::HashMap<&str, &MetricDescriptor> =
+            owned.iter().map(|d| (d.name.as_str(), d)).collect();
+        for pod in &resp.pod_metrics {
+            let mut seen: HashSet<(String, Vec<String>)> = HashSet::new();
+            let mut check = |m: &Metric| {
+                let desc = descs
+                    .get(m.name.as_str())
+                    .unwrap_or_else(|| panic!("{} has a descriptor", m.name));
+                assert_eq!(m.label_values.len(), desc.label_keys.len(), "{}", m.name);
+                assert_eq!(
+                    m.metric_type,
+                    descriptor_def(&m.name).unwrap().metric_type as i32,
+                    "{} type matches registry",
+                    m.name
+                );
+                assert_eq!(m.timestamp, 0, "{} is a live sample", m.name);
+                assert!(m.value.is_some(), "{} has a value", m.name);
+                assert!(
+                    seen.insert((m.name.clone(), m.label_values.clone())),
+                    "duplicate series {} {:?}",
+                    m.name,
+                    m.label_values
+                );
+            };
+            for m in &pod.metrics {
+                check(m);
+            }
+            for c in &pod.container_metrics {
+                for m in &c.metrics {
+                    check(m);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn container_metrics_map_raw_sample_exactly() {
+        let fx = fixture("map");
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_descriptor_consistent(&resp);
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 present");
+        assert_eq!(
+            sb1.container_metrics.len(),
+            2,
+            "only the two running workloads"
+        );
+        let a = sb1
+            .container_metrics
+            .iter()
+            .find(|c| c.container_id == "running-a")
+            .unwrap();
+        // Expected values computed by hand from sample_a(), not via
+        // the mapping helpers.
+        assert_eq!(value_of(&a.metrics, "container_cpu_usage_seconds_total"), 2);
+        assert_eq!(value_of(&a.metrics, "container_cpu_user_seconds_total"), 1);
+        assert_eq!(
+            value_of(&a.metrics, "container_cpu_system_seconds_total"),
+            0
+        );
+        assert_eq!(value_of(&a.metrics, "container_cpu_cfs_periods_total"), 11);
+        assert_eq!(
+            value_of(&a.metrics, "container_cpu_cfs_throttled_periods_total"),
+            3
+        );
+        assert_eq!(
+            value_of(&a.metrics, "container_cpu_cfs_throttled_seconds_total"),
+            3
+        );
+        assert_eq!(value_of(&a.metrics, "container_memory_usage_bytes"), 1000);
+        assert_eq!(
+            value_of(&a.metrics, "container_memory_working_set_bytes"),
+            700
+        );
+        assert_eq!(value_of(&a.metrics, "container_fs_reads_bytes_total"), 5000);
+        assert_eq!(
+            value_of(&a.metrics, "container_fs_writes_bytes_total"),
+            6000
+        );
+        assert_eq!(value_of(&a.metrics, "container_processes"), 7);
+        assert_eq!(a.metrics.len(), 11);
+        // Types: counters vs gauges.
+        let ty = |name: &str| {
+            a.metrics
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap()
+                .metric_type
+        };
+        assert_eq!(
+            ty("container_cpu_usage_seconds_total"),
+            MetricType::Counter as i32
+        );
+        assert_eq!(ty("container_memory_usage_bytes"), MetricType::Gauge as i32);
+        assert_eq!(ty("container_processes"), MetricType::Gauge as i32);
+        // Labels in BASE_LABEL_KEYS order: pod, namespace, container, id, image.
+        let usage = a
+            .metrics
+            .iter()
+            .find(|m| m.name == "container_cpu_usage_seconds_total")
+            .unwrap();
+        assert_eq!(
+            usage.label_values,
+            vec!["web", "default", "running-a", "running-a", "example/app:v1"]
+        );
+        // B: different cgroup counters; working set saturates at 0.
+        let b = sb1
+            .container_metrics
+            .iter()
+            .find(|c| c.container_id == "running-b")
+            .unwrap();
+        assert_eq!(value_of(&b.metrics, "container_cpu_usage_seconds_total"), 9);
+        assert_eq!(
+            value_of(&b.metrics, "container_memory_working_set_bytes"),
+            0
+        );
+        assert_eq!(value_of(&b.metrics, "container_processes"), 2);
+        // Terminal/stopped/pause/gone are never sampled.
+        let calls = fx.calls.lock().unwrap();
+        assert!(calls.contains(&fx.eng_a));
+        assert!(calls.contains(&fx.eng_b));
+        assert!(!calls.contains(&fx.eng_stopped), "stopped never sampled");
+        assert!(!calls.contains(&fx.eng_removed_w), "terminal never sampled");
+        assert!(
+            !calls.contains(&fx.eng_gone),
+            "removed sandbox never sampled"
+        );
+        assert!(
+            resp.pod_metrics
+                .iter()
+                .all(|p| p.pod_sandbox_id != "sb-gone"),
+            "removed sandbox absent"
+        );
+        assert!(
+            sb1.container_metrics
+                .iter()
+                .all(|c| c.container_id != "pause-eng"),
+            "pause is never a workload metric"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn pod_network_counters_collected_once_not_summed() {
+        let fx = fixture("podnet");
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 present");
+        // Both workloads report the same shared-netns counters; the
+        // pod sees them exactly once (111, not 222).
+        assert_eq!(sb1.metrics.len(), 4);
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_receive_bytes_total"),
+            111
+        );
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_receive_packets_total"),
+            10
+        );
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_transmit_bytes_total"),
+            222
+        );
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_transmit_packets_total"),
+            20
+        );
+        let m = sb1
+            .metrics
+            .iter()
+            .find(|m| m.name == "container_network_receive_bytes_total")
+            .unwrap();
+        assert_eq!(m.label_values, vec!["web", "default", "", "sb1", ""]);
+        assert_eq!(m.metric_type, MetricType::Counter as i32);
+        // No container-level network metrics exist to double-count.
+        for c in &sb1.container_metrics {
+            assert!(
+                c.metrics
+                    .iter()
+                    .all(|m| !m.name.starts_with("container_network_")),
+                "network is pod-scoped only"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn host_network_pod_has_container_metrics_but_no_network() {
+        let fx = fixture("hostnet");
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let host = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb-host")
+            .expect("host pod present");
+        assert!(
+            host.metrics.is_empty(),
+            "host netns counters are not a pod's"
+        );
+        assert_eq!(host.container_metrics.len(), 1);
+        assert_eq!(
+            value_of(
+                &host.container_metrics[0].metrics,
+                "container_memory_usage_bytes"
+            ),
+            3000
+        );
+        // The host's distinctive counters appear nowhere.
+        let values = all_values(&resp);
+        assert!(
+            !values.contains(&999_999),
+            "host rx bytes leaked: {values:?}"
+        );
+        assert!(
+            !values.contains(&777_777),
+            "host tx bytes leaked: {values:?}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn sampling_failure_omits_container_without_fake_zeros() {
+        let fx = fixture("failure");
+        set_sample(&fx, &fx.eng_b, None);
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 survives on its other workload");
+        assert_eq!(sb1.container_metrics.len(), 1);
+        assert_eq!(sb1.container_metrics[0].container_id, "running-a");
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_receive_bytes_total"),
+            111
+        );
+        // Every workload failing: the sandbox is absent, not zeroed.
+        set_sample(&fx, &fx.eng_a, None);
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            resp.pod_metrics.iter().all(|p| p.pod_sandbox_id != "sb1"),
+            "unmeasurable sandbox is absent, never fabricated: {resp:?}"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn empty_store_gives_empty_metrics_response() {
+        let (root, svc) = svc("empty");
+        let resp = svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(resp.pod_metrics.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -790,6 +790,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
     ) -> Result<Response<ListMetricDescriptorsResponse>, Status> {
         self.list_metric_descriptors(request.into_inner()).await
     }
+
+    async fn list_pod_sandbox_metrics(
+        &self,
+        request: Request<ListPodSandboxMetricsRequest>,
+    ) -> Result<Response<ListPodSandboxMetricsResponse>, Status> {
+        self.list_pod_sandbox_metrics(request.into_inner()).await
+    }
 }
 
 #[cfg(test)]

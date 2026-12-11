@@ -85,7 +85,7 @@ fn attributes_of(record: &ContainerRecord) -> ContainerAttributes {
 
 /// The working set of one sample: current memory minus the reclaimable
 /// inactive page cache.
-fn working_set(sample: &kiri_proto::ContainerStats) -> u64 {
+pub(crate) fn working_set(sample: &kiri_proto::ContainerStats) -> u64 {
     sample.mem_current.saturating_sub(sample.mem_inactive_file)
 }
 
@@ -136,7 +136,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// `Ok(None)` is "no measurement available" (not created yet, not
     /// running, exited between probe and sample); a sampler failure on
     /// a running container is the `Err` arm for the caller to map.
-    async fn sampled_stats(
+    pub(crate) async fn sampled_stats(
         &self,
         record: &ContainerRecord,
     ) -> Result<Option<(ContainerStats, kiri_proto::ContainerStats)>, Status> {
