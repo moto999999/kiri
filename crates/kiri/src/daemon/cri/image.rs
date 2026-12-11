@@ -1,10 +1,9 @@
-//! `ImageService` handlers (M2.5a).
+//! `ImageService` handlers (M2.5a + M2.5b).
 //!
-//! Implemented: `ListImages`, `StreamImages`, `ImageStatus` and
-//! `ImageFsInfo`, all reading the existing Engine Store as the source of
-//! truth. `PullImage` and `RemoveImage` still return
-//! `tonic::Status::unimplemented` via the generated default stubs until
-//! M2.5b.
+//! Implemented: `ListImages`, `StreamImages`, `ImageStatus`,
+//! `ImageFsInfo`, `PullImage` and `RemoveImage`, all through the
+//! existing Engine Store and registry client — no second image
+//! database, no external runtime.
 //!
 //! Image identity (the v1.36 CRI contract): `Image.id`,
 //! `Container.image_id`/`ContainerStatus.image_id` (containers.rs) and —
@@ -40,32 +39,72 @@
 //! than fabricated. All Store/filesystem work runs in `spawn_blocking`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use tonic::{Request, Response, Status};
 
 use crate::daemon::cri::config::CriConfig;
 use crate::daemon::cri::generated::runtime_v1::image_service_server;
 use crate::daemon::cri::generated::runtime_v1::{
-    FilesystemIdentifier, FilesystemUsage, Image as CriImage, ImageFilter, ImageFsInfoResponse,
-    ImageSpec, ImageStatusRequest, ImageStatusResponse, Int64Value, ListImagesRequest,
-    ListImagesResponse, StreamImagesRequest, StreamImagesResponse, UInt64Value,
+    AuthConfig, FilesystemIdentifier, FilesystemUsage, Image as CriImage, ImageFilter,
+    ImageFsInfoResponse, ImageSpec, ImageStatusRequest, ImageStatusResponse, Int64Value,
+    ListImagesRequest, ListImagesResponse, PullImageRequest, PullImageResponse, RemoveImageRequest,
+    RemoveImageResponse, StreamImagesRequest, StreamImagesResponse, UInt64Value,
 };
+use crate::daemon::cri::pod::PodSandboxStore;
 use crate::daemon::engine::Engine;
-use kiri_image::{Image as StoreImage, Reference};
+use kiri_image::registry::Error as RegistryError;
+use kiri_image::{Cancel, Credentials, Image as StoreImage, Platform, Reference};
 
-#[derive(Debug)]
 pub(crate) struct ImageServiceImpl {
     engine: Arc<Engine>,
     // Captured once at server start (pause image), read-only. Used only to
     // mark the configured sandbox image `pinned` in image listings.
     config: CriConfig,
+    // The durable CRI sandbox records, shared with RuntimeService. Read
+    // (briefly, under its lock) by RemoveImage so an image a workload
+    // record still names — including one in its Creating window, before
+    // its Engine container exists — is not removed under it.
+    pod_store: Arc<Mutex<PodSandboxStore>>,
+    // Per-reference pull coordination: concurrent PullImage calls for the
+    // same normalized reference + platform + credentials fingerprint
+    // serialize here, so they cannot race the Store index or duplicate
+    // registry work; unrelated pulls stay independent.
+    pull_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl std::fmt::Debug for ImageServiceImpl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageServiceImpl")
+            .field("engine", &self.engine)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImageServiceImpl {
-    pub(crate) fn new(engine: Arc<Engine>, config: CriConfig) -> Self {
-        Self { engine, config }
+    pub(crate) fn new(
+        engine: Arc<Engine>,
+        config: CriConfig,
+        pod_store: Arc<Mutex<PodSandboxStore>>,
+    ) -> Self {
+        Self {
+            engine,
+            config,
+            pod_store,
+            pull_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn pull_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.pull_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }
 
@@ -396,6 +435,325 @@ fn image_store_bytes(engine: &Engine) -> u64 {
     blobs.saturating_add(tars)
 }
 
+/// Cancels a pull when dropped: the async handler held across the
+/// `spawn_blocking` await owns one, so a dropped handler future (client
+/// gone, gRPC deadline enforced by the server dropping the call) stops
+/// the registry download instead of letting it run unattended. Dropped
+/// after a finished pull it cancels an already-discarded token.
+struct CancelOnDrop(Cancel);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// A registry host as the pull paths compare it: scheme, userinfo and
+/// path stripped, lowercased, Docker Hub's spellings unified.
+fn normalize_registry_host(server: &str) -> String {
+    let s = server.trim();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s);
+    let s = s.split('/').next().unwrap_or_default();
+    let s = s.rsplit('@').next().unwrap_or_default();
+    let s = s.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "docker.io" | "index.docker.io" | "registry-1.docker.io" => "docker.io".to_string(),
+        _ => s,
+    }
+}
+
+/// The CRI `AuthConfig` as registry credentials, validated against the
+/// image's registry before anything is sent: credentials addressed to a
+/// different registry are refused, never forwarded there. `auth`
+/// (base64 `user:password`) is expanded the way `Credentials::
+/// from_header` expands it for the Docker API; credential material
+/// without a usable identity (a password with no user or token) is
+/// refused rather than silently dropped to an anonymous pull. An empty
+/// auth config is an anonymous pull.
+fn cri_credentials(
+    auth: Option<&AuthConfig>,
+    reference: &Reference,
+) -> Result<Option<Credentials>, Status> {
+    let Some(auth) = auth else {
+        return Ok(None);
+    };
+    if !auth.server_address.trim().is_empty()
+        && normalize_registry_host(&auth.server_address)
+            != normalize_registry_host(&reference.registry)
+    {
+        return Err(Status::invalid_argument(format!(
+            "auth server_address {:?} does not match the image registry {:?}",
+            auth.server_address, reference.registry
+        )));
+    }
+    normalize_credentials(auth)
+}
+
+/// Credential material without the server check (a pull by already-present
+/// image id contacts no registry, so there is no server to match — the
+/// material is still validated, never silently ignored).
+fn normalize_credentials(auth: &AuthConfig) -> Result<Option<Credentials>, Status> {
+    let mut creds = Credentials {
+        username: auth.username.clone(),
+        password: auth.password.clone(),
+        auth: auth.auth.clone(),
+        server_address: auth.server_address.clone(),
+        identity_token: auth.identity_token.clone(),
+        registry_token: auth.registry_token.clone(),
+    };
+    if creds.username.is_empty() && !creds.auth.is_empty() {
+        let decoded = kiri_image::b64::decode(creds.auth.trim())
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|s| {
+                s.split_once(':')
+                    .map(|(u, p)| (u.to_string(), p.to_string()))
+            });
+        match decoded {
+            Some((user, pass)) => {
+                creds.username = user;
+                creds.password = pass;
+            }
+            None => {
+                return Err(Status::invalid_argument(
+                    "auth.auth is not base64-encoded user:password".to_string(),
+                ));
+            }
+        }
+    }
+    let usable = !creds.username.is_empty()
+        || !creds.identity_token.is_empty()
+        || !creds.registry_token.is_empty();
+    if !usable {
+        let has_material = !creds.password.is_empty() || !creds.auth.is_empty();
+        if has_material {
+            return Err(Status::invalid_argument(
+                "auth carries a password without a username or token".to_string(),
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(creds))
+}
+
+/// A fingerprint of the credentials for pull-lock keying: same sign-in,
+/// same lock; different sign-ins never share or block on each other's
+/// pull. The fingerprint itself is never logged or sent anywhere.
+fn credentials_fingerprint(creds: &Option<Credentials>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match creds {
+        None => 0u64.hash(&mut hasher),
+        Some(c) => {
+            c.username.hash(&mut hasher);
+            c.password.hash(&mut hasher);
+            c.auth.hash(&mut hasher);
+            c.identity_token.hash(&mut hasher);
+            c.registry_token.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// Registry failures as gRPC statuses, by kind — never a blanket
+/// Internal for a registry that said no, asked for a login, or is down.
+fn registry_status(e: &RegistryError) -> Status {
+    match e {
+        RegistryError::Cancelled => Status::cancelled("image pull cancelled"),
+        RegistryError::NotFound(m) => Status::not_found(m.clone()),
+        RegistryError::NoPlatform { wanted, available } => Status::failed_precondition(format!(
+            "no {wanted} image; available: {}",
+            available.join(", ")
+        )),
+        RegistryError::Status { status, .. } => match status {
+            401 | 403 => Status::unauthenticated(format!("{e}")),
+            404 => Status::not_found(format!("{e}")),
+            408 | 504 => Status::deadline_exceeded(format!("{e}")),
+            429 => Status::resource_exhausted(format!("{e}")),
+            // Other 4xx are the registry refusing this request as sent;
+            // 5xx is the registry (or a mirror in front of it) down.
+            // Both are worth a retry by the kubelet, unlike the above.
+            _ => Status::unavailable(format!("{e}")),
+        },
+        RegistryError::Http(m) => Status::unavailable(format!("network error: {m}")),
+        RegistryError::Manifest(m) => Status::internal(format!("unexpected manifest: {m}")),
+        RegistryError::Io(e) => Status::internal(format!("{e}")),
+    }
+}
+
+/// The blocking pull itself, on a `spawn_blocking` thread: resolve the
+/// target, pull through the existing registry client into the existing
+/// Store, then verify the image is actually there under the returned
+/// identity before claiming success. Returns the CRI image id (the
+/// config digest — the same value ListImages/ImageStatus and container
+/// creation report).
+fn pull_blocking(
+    engine: &Engine,
+    needle: &str,
+    creds: Option<Credentials>,
+    cancel: &Cancel,
+) -> Result<String, Status> {
+    // By bare/full config digest: content already addressed, so a local
+    // hit needs no registry at all — and a miss cannot be pulled, as a
+    // bare digest names no repository.
+    if is_id_shaped(needle) {
+        let bare = needle.strip_prefix("sha256:").unwrap_or(needle);
+        let images = engine
+            .store
+            .images()
+            .map_err(|e| Status::internal(format!("could not read the local image store: {e}")))?;
+        if let Some(found) = images.iter().find(|i| {
+            i.config_digest == needle
+                || i.config_digest
+                    .strip_prefix("sha256:")
+                    .is_some_and(|h| h == bare)
+        }) {
+            return Ok(found.config_digest.clone());
+        }
+        return Err(Status::invalid_argument(format!(
+            "image {needle:?} is a bare digest; pull by repository@digest instead"
+        )));
+    }
+    let reference = Reference::parse(needle).map_err(|e| {
+        Status::invalid_argument(format!("invalid image reference {needle:?}: {e}"))
+    })?;
+    // By digest, the exact content is content-addressed: already holding
+    // that manifest is a completed pull, no registry round trip needed.
+    if reference.is_digest() {
+        let images = engine
+            .store
+            .images()
+            .map_err(|e| Status::internal(format!("could not read the local image store: {e}")))?;
+        if let Some(found) = images.iter().find(|i| i.matches(&reference)) {
+            return Ok(found.config_digest.clone());
+        }
+    }
+    let platform = Platform::host_linux();
+    let client = kiri_image::Client::new().with_credentials(creds);
+    // The guest-unpack tee when the VM is already awake (as in the
+    // Docker pull path); asleep, layers unpack at container create.
+    let tee = engine.layer_tee();
+    let tee_ref = tee
+        .as_ref()
+        .map(|t| t as &dyn kiri_image::registry::LayerTee);
+    let image = client
+        .pull_tee(
+            &engine.store,
+            &reference,
+            &platform,
+            &|_progress: kiri_image::Progress| {},
+            cancel,
+            tee_ref,
+        )
+        .map_err(|e| registry_status(&e))?;
+    engine.prune_layers();
+    engine.emit_image("pull", &image.config_digest, &image.name);
+    // Do not claim a pull whose image is not verifiably in the Store.
+    let verified = engine
+        .store
+        .images()
+        .map_err(|e| Status::internal(format!("could not read the local image store: {e}")))?
+        .iter()
+        .any(|i| i.name == image.name && i.config_digest == image.config_digest);
+    if !verified {
+        return Err(Status::internal(format!(
+            "pull of {} reported success but the image is not in the local store",
+            image.name
+        )));
+    }
+    Ok(image.config_digest)
+}
+
+/// The blocking removal itself. Group semantics per the CRI proto:
+/// removing by one tag removes every tag of the same image (same config
+/// digest group). Any Engine container — and any non-removed CRI
+/// workload record — still naming the image blocks removal with
+/// `FailedPrecondition`, as does a possibly-incomplete container list
+/// (the Engine refusal Docker removal routes through). A well-formed
+/// but absent image is an idempotent success.
+fn remove_blocking(
+    engine: &Engine,
+    pod_store: &Mutex<PodSandboxStore>,
+    needle: &str,
+) -> Result<(), Status> {
+    let images = engine
+        .store
+        .images()
+        .map_err(|e| Status::internal(format!("could not read the local image store: {e}")))?;
+    let count = images.len();
+    let groups = group_images(images, vec![serde_json::Value::Null; count]);
+    let parsed = Reference::parse(needle).ok();
+    let Some(group) = groups
+        .iter()
+        .find(|g| group_matches(g, needle, parsed.as_ref()))
+    else {
+        if let Some(err) = malformed_needle(needle) {
+            return Err(err);
+        }
+        return Ok(());
+    };
+    let primary = group.primary().clone();
+    let id = group.id.clone();
+    // Engine containers in use (any status — Docker blocks removal while
+    // a stopped container still uses the image, and so does this).
+    if let Some(user) = engine
+        .each(|c| {
+            (c.spec.image_id == id
+                && (c.layers.is_empty()
+                    || c.layers
+                        .iter()
+                        .eq(primary.layers.iter().rev().map(|l| &l.digest))))
+            .then(|| c.short_id().to_owned())
+        })
+        .into_iter()
+        .next()
+    {
+        return Err(Status::failed_precondition(format!(
+            "image {needle:?} is in use by container {user}; remove the container first"
+        )));
+    }
+    // CRI workload records in use — including Creating ones whose Engine
+    // container does not exist yet. Snapshot under the lock, then let go.
+    let workload_user = {
+        let store = pod_store
+            .lock()
+            .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+        store.list().iter().find_map(|sandbox| {
+            sandbox
+                .workload_containers
+                .iter()
+                .filter(|w| !w.state.is_terminal())
+                .find(|w| w.image.image_id == id)
+                .map(|w| w.container_id.clone())
+        })
+    };
+    if let Some(user) = workload_user {
+        return Err(Status::failed_precondition(format!(
+            "image {needle:?} is in use by container {user}; remove the container first"
+        )));
+    }
+    // The container list may be missing a container: only a removal
+    // known safe goes ahead (Docker's forced-removal refusal, mapped to
+    // the CRI precondition the kubelet retries under).
+    if let Some(why) = engine.refusal(&format!(
+        "Image {needle} was not removed, because the container list may be missing a container that uses it"
+    )) {
+        return Err(Status::failed_precondition(why));
+    }
+    let names: Vec<String> = group.entries.iter().map(|e| e.name.clone()).collect();
+    for name in &names {
+        engine
+            .store
+            .remove_image(name)
+            .map_err(|e| Status::internal(format!("removing image {name} failed: {e}")))?;
+        engine.emit_image("untag", &id, name);
+    }
+    engine.prune_layers();
+    engine.emit_image("delete", &id, &primary.name);
+    Ok(())
+}
+
 #[tonic::async_trait]
 impl image_service_server::ImageService for ImageServiceImpl {
     async fn list_images(
@@ -542,8 +900,98 @@ impl image_service_server::ImageService for ImageServiceImpl {
         }))
     }
 
-    // PullImage / RemoveImage: M2.5b (generated default stubs return
-    // Unimplemented until then).
+    async fn pull_image(
+        &self,
+        request: Request<PullImageRequest>,
+    ) -> Result<Response<PullImageResponse>, Status> {
+        let req = request.into_inner();
+        let spec = req
+            .image
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("image is required"))?;
+        validate_image_spec(spec)?;
+        // Pulling by the image-volume digest alone (no repository) cannot
+        // be served: image volumes are out of scope.
+        if spec.image.trim().is_empty()
+            && spec.user_specified_image.trim().is_empty()
+            && !spec.image_ref.trim().is_empty()
+        {
+            return Err(Status::unimplemented(
+                "pulling by image volume digest (image_ref without a repository) is not supported"
+                    .to_string(),
+            ));
+        }
+        let needle = spec_reference(spec);
+        if needle.is_empty() {
+            return Err(Status::invalid_argument("image.image is required"));
+        }
+        // `sandbox_config` is pull context only (the kubelet pulls pod
+        // images before any sandbox exists): it carries no handler or
+        // credentials of its own, and no sandbox is required or created
+        // here. Credentials are validated against the registry below.
+        let creds = if is_id_shaped(&needle) {
+            // Already-present-by-id pulls touch no registry; still refuse
+            // unusable credential material rather than ignoring it.
+            match req.auth.as_ref() {
+                None => None,
+                Some(auth) => normalize_credentials(auth)?,
+            }
+        } else {
+            let reference = Reference::parse(&needle).map_err(|_| {
+                // Rejected again, precisely, inside pull_blocking; here the
+                // credential check needs the parsed registry, and a needle
+                // that does not parse fails there as InvalidArgument.
+                Status::invalid_argument(format!("invalid image reference {needle:?}"))
+            })?;
+            cri_credentials(req.auth.as_ref(), &reference)?
+        };
+        // Serialize concurrent pulls of the same reference + platform +
+        // sign-in; the async lock wait itself is cancellable.
+        let lock_key = format!(
+            "{needle}\n{}\n{}",
+            Platform::host_linux(),
+            credentials_fingerprint(&creds)
+        );
+        let lock = self.pull_lock(&lock_key);
+        let cancel = Cancel::new();
+        let _cancel_guard = CancelOnDrop(cancel.clone());
+        let _guard = lock.lock().await;
+        let engine = self.engine.clone();
+        let image_ref =
+            tokio::task::spawn_blocking(move || pull_blocking(&engine, &needle, creds, &cancel))
+                .await
+                .map_err(|e| Status::internal(format!("image pull failed: {e}")))??;
+        Ok(Response::new(PullImageResponse { image_ref }))
+    }
+
+    async fn remove_image(
+        &self,
+        request: Request<RemoveImageRequest>,
+    ) -> Result<Response<RemoveImageResponse>, Status> {
+        let req = request.into_inner();
+        let spec = req
+            .image
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("image is required"))?;
+        validate_image_spec(spec)?;
+        if spec.image.trim().is_empty()
+            && spec.user_specified_image.trim().is_empty()
+            && !spec.image_ref.trim().is_empty()
+        {
+            // A bare volume digest removes by digest like any other
+            // needle below (exact digest match); nothing special needed.
+        }
+        let needle = spec_reference(spec);
+        if needle.is_empty() {
+            return Err(Status::invalid_argument("image.image is required"));
+        }
+        let engine = self.engine.clone();
+        let pod_store = self.pod_store.clone();
+        tokio::task::spawn_blocking(move || remove_blocking(&engine, &pod_store, &needle))
+            .await
+            .map_err(|e| Status::internal(format!("image removal failed: {e}")))??;
+        Ok(Response::new(RemoveImageResponse {}))
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +1003,7 @@ mod tests {
     };
     use crate::daemon::engine::boot_without_vm;
     use std::io::Write as _;
+    use std::path::PathBuf;
     use tokio_stream::StreamExt as _;
 
     const CFG_A: &str = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -569,7 +1018,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let engine = boot_without_vm(&root);
-        let svc = ImageServiceImpl::new(engine.clone(), CriConfig::from_value("").unwrap());
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        let svc = ImageServiceImpl::new(
+            engine.clone(),
+            CriConfig::from_value("").unwrap(),
+            pod_store,
+        );
         (root, engine, svc)
     }
 
@@ -950,17 +1404,586 @@ mod tests {
         assert!(name.is_empty());
     }
 
+    // ---- PullImage against a fake loopback registry ------------------
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(bytes);
+        format!(
+            "sha256:{}",
+            digest
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        )
+    }
+
+    struct FakeRegistry {
+        host: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        manifest_hits: Arc<std::sync::atomic::AtomicUsize>,
+        config_digest: String,
+        manifest_digest: String,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for FakeRegistry {
+        fn drop(&mut self) {
+            // Close the listener thread too: test-binary-wide fd counts
+            // (the ports relay leak test's) must not see our listeners.
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// One-image registry on 127.0.0.1, optionally Bearer-gated behind a
+    /// Basic-auth token endpoint (`me`/`secret` → token `tok123`).
+    fn fake_registry(require_auth: bool) -> FakeRegistry {
+        use std::io::{Read as _, Write as _};
+        let mut tb = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(b"hello cri\n".len() as u64);
+        header.set_mode(0o644);
+        tb.append_data(&mut header, "hello.txt", &b"hello cri\n"[..])
+            .unwrap();
+        let tar_bytes = tb.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&tar_bytes).unwrap();
+        let layer = gz.finish().unwrap();
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            other => other,
+        };
+        let config = serde_json::to_vec(&serde_json::json!({
+            "architecture": arch, "os": "linux",
+            "config": {"Labels": {"app": "web"}},
+            "rootfs": {"type": "layers", "diff_ids": [sha256_hex(&tar_bytes)]},
+        }))
+        .unwrap();
+        let config_digest = sha256_hex(&config);
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": config.len()},
+            "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": sha256_hex(&layer), "size": layer.len()}],
+        }))
+        .unwrap();
+        let manifest_digest = sha256_hex(&manifest);
+        let blobs: Vec<(String, Vec<u8>)> =
+            vec![(config_digest.clone(), config), (sha256_hex(&layer), layer)];
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (seen2, hits2, host2, manifest2, manifest_digest2) = (
+            seen.clone(),
+            hits.clone(),
+            host.clone(),
+            manifest.clone(),
+            manifest_digest.clone(),
+        );
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_thread.load(std::sync::atomic::Ordering::SeqCst) {
+                let conn = match listener.accept() {
+                    Ok((conn, _)) => conn,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                let (seen, hits, host, manifest, blobs, manifest_digest) = (
+                    seen2.clone(),
+                    hits2.clone(),
+                    host2.clone(),
+                    manifest2.clone(),
+                    blobs.clone(),
+                    manifest_digest2.clone(),
+                );
+                std::thread::spawn(move || {
+                    let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                    let mut first = [0u8; 1];
+                    if conn.peek(&mut first).unwrap_or(0) == 0x16 {
+                        let _ = (&conn).write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    }
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    let mut stream = conn;
+                    while !head.ends_with(b"\r\n\r\n") && head.len() < 65536 {
+                        match stream.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    let head_str = String::from_utf8_lossy(&head).into_owned();
+                    seen.lock().unwrap().push(head_str.clone());
+                    let path = head_str
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_string();
+                    let authz = head_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let expected_basic = format!("Basic {}", kiri_image::b64::encode(b"me:secret"));
+                    let mut respond = |status: &str, ctype: &str, extra: &str, body: &[u8]| {
+                        let mut out = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n{extra}\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        out.extend_from_slice(body);
+                        let _ = stream.write_all(&out);
+                        let _ = stream.flush();
+                    };
+                    if path.starts_with("/token") {
+                        if authz == expected_basic {
+                            respond(
+                                "200 OK",
+                                "application/json",
+                                "",
+                                br#"{"token":"tok123","access_token":"tok123"}"#,
+                            );
+                        } else {
+                            respond("401 Unauthorized", "application/json", "", b"{}");
+                        }
+                    } else if require_auth && authz != "Bearer tok123" {
+                        let realm = format!(
+                            "WWW-Authenticate: Bearer realm=\"http://{host}/token\",service=\"registry\",scope=\"repository:test/app:pull\"\r\n"
+                        );
+                        respond("401 Unauthorized", "application/json", &realm, b"{}");
+                    } else if path.contains("/manifests/") {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let extra = format!("Docker-Content-Digest: {manifest_digest}\r\n");
+                        respond(
+                            "200 OK",
+                            "application/vnd.oci.image.manifest.v1+json",
+                            &extra,
+                            &manifest,
+                        );
+                    } else if path.contains("/blobs/") {
+                        match blobs.iter().find(|(d, _)| path.ends_with(d.as_str())) {
+                            Some((_, b)) => respond("200 OK", "application/octet-stream", "", b),
+                            None => respond("404 Not Found", "application/json", "", b"{}"),
+                        }
+                    } else {
+                        respond("200 OK", "application/json", "", b"{}");
+                    }
+                });
+            }
+        });
+        FakeRegistry {
+            host,
+            seen,
+            manifest_hits: hits,
+            config_digest,
+            manifest_digest,
+            stop,
+        }
+    }
+
+    async fn pull(
+        svc: &ImageServiceImpl,
+        image: &str,
+        auth: Option<AuthConfig>,
+    ) -> Result<String, Status> {
+        svc.pull_image(Request::new(PullImageRequest {
+            image: spec(image),
+            auth,
+            sandbox_config: None,
+        }))
+        .await
+        .map(|r| r.into_inner().image_ref)
+    }
+
+    async fn remove(svc: &ImageServiceImpl, image: &str) -> Result<(), Status> {
+        svc.remove_image(Request::new(RemoveImageRequest { image: spec(image) }))
+            .await
+            .map(|_| ())
+    }
+
     #[tokio::test]
-    async fn pull_and_remove_are_still_unimplemented_at_m2_5a() {
-        let (_root, _engine, svc) = engine_fixture("stubs");
-        let err = svc
-            .remove_image(Request::new(
-                crate::daemon::cri::generated::runtime_v1::RemoveImageRequest {
-                    image: spec("example/app:v1"),
-                },
-            ))
+    async fn pull_from_local_registry_and_identity_is_consistent() {
+        let (_root, engine, svc) = engine_fixture("pull-ok");
+        let reg = fake_registry(false);
+        let name = format!("{}/test/app:v1", reg.host);
+
+        let id = pull(&svc, &name, None).await.unwrap();
+        assert_eq!(
+            id,
+            reg.config_digest.clone(),
+            "image_ref is the config digest"
+        );
+        // Verifiably in the Store under the pulled name, same identity.
+        let stored = engine.store.images().unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].name, name);
+        assert_eq!(stored[0].config_digest, id);
+
+        // ListImages agrees on id, tags and digests.
+        let resp = svc
+            .image_status(Request::new(ImageStatusRequest {
+                image: spec(&name),
+                verbose: false,
+            }))
+            .await
+            .unwrap();
+        let image = resp.get_ref().image.as_ref().unwrap();
+        assert_eq!(image.id, id);
+        assert_eq!(image.repo_tags, [name.clone()]);
+        assert_eq!(
+            image.repo_digests,
+            [format!("{}/test/app@{}", reg.host, reg.manifest_digest)]
+        );
+
+        // By digest and by id: content already present, no new manifest
+        // fetch, same returned identity.
+        let hits = reg.manifest_hits.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(hits >= 1);
+        let by_digest = format!("{}/test/app@{}", reg.host, reg.manifest_digest);
+        assert_eq!(pull(&svc, &by_digest, None).await.unwrap(), id);
+        assert_eq!(pull(&svc, &reg.config_digest, None).await.unwrap(), id);
+        assert_eq!(
+            reg.manifest_hits.load(std::sync::atomic::Ordering::SeqCst),
+            hits,
+            "digest/id pulls of present content do not re-fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_with_credentials_failed_auth_and_server_mismatch() {
+        let (_root, engine, svc) = engine_fixture("pull-auth");
+        let reg = fake_registry(true);
+        let auth = |password: &str, server: &str| {
+            Some(AuthConfig {
+                username: "me".into(),
+                password: password.into(),
+                server_address: server.into(),
+                ..Default::default()
+            })
+        };
+
+        let id = pull(
+            &svc,
+            &format!("{}/test/app:v1", reg.host),
+            auth("secret", &reg.host),
+        )
+        .await
+        .unwrap();
+        assert_eq!(id, reg.config_digest.clone());
+        let heads = reg.seen.lock().unwrap().join("\n").to_ascii_lowercase();
+        assert!(
+            heads.contains("authorization: basic"),
+            "token was fetched with Basic: {heads}"
+        );
+        assert!(heads.contains("authorization: bearer tok123"), "{heads}");
+
+        // Wrong password: Unauthenticated, and nothing recorded for v2.
+        let err = pull(
+            &svc,
+            &format!("{}/test/app:v2", reg.host),
+            auth("nope", &reg.host),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated, "{err}");
+
+        // Credentials addressed to another registry are refused before
+        // any network use.
+        let seen_before = reg.seen.lock().unwrap().len();
+        let err = pull(
+            &svc,
+            &format!("{}/test/app:v2", reg.host),
+            auth("secret", "ghcr.io"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert_eq!(reg.seen.lock().unwrap().len(), seen_before);
+
+        // The `auth` form (base64 user:password, no username) works too.
+        let via_auth = AuthConfig {
+            auth: kiri_image::b64::encode(b"me:secret"),
+            ..Default::default()
+        };
+        assert_eq!(
+            pull(&svc, &format!("{}/test/app:v3", reg.host), Some(via_auth))
+                .await
+                .unwrap(),
+            reg.config_digest.clone()
+        );
+
+        // Password without a user/token is refused, never silently
+        // downgraded to an anonymous pull.
+        let orphan = AuthConfig {
+            password: "secret".into(),
+            ..Default::default()
+        };
+        let err = pull(&svc, &format!("{}/test/app:v4", reg.host), Some(orphan))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        assert!(
+            !engine
+                .store
+                .images()
+                .unwrap()
+                .iter()
+                .any(|i| i.name.ends_with(":v2") || i.name.ends_with(":v4"))
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_validates_inputs_and_cancellation() {
+        let (_root, engine, svc) = engine_fixture("pull-invalid");
+        let reg = fake_registry(false);
+
+        let err = svc
+            .pull_image(Request::new(PullImageRequest {
+                image: None,
+                auth: None,
+                sandbox_config: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = pull(&svc, "BAD IMAGE!!", None).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+
+        let mut handler = ImageSpec {
+            image: format!("{}/test/app:v1", reg.host),
+            ..Default::default()
+        };
+        handler.runtime_handler = "special".into();
+        let err = svc
+            .pull_image(Request::new(PullImageRequest {
+                image: Some(handler),
+                auth: None,
+                sandbox_config: None,
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err}");
+
+        // A pre-cancelled pull ends Canceled and records nothing.
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let err = pull_blocking(&engine, &format!("{}/test/app:v1", reg.host), None, &cancel)
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Cancelled, "{err}");
+        assert!(engine.store.images().unwrap().is_empty());
+    }
+
+    #[test]
+    fn registry_error_status_mapping() {
+        use RegistryError as E;
+        assert_eq!(
+            registry_status(&E::Cancelled).code(),
+            tonic::Code::Cancelled
+        );
+        assert_eq!(
+            registry_status(&E::NotFound("no such".into())).code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            registry_status(&E::Status {
+                url: "http://r".into(),
+                status: 401,
+                body: "unauthorized".into(),
+            })
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            registry_status(&E::Status {
+                url: "http://r".into(),
+                status: 404,
+                body: String::new(),
+            })
+            .code(),
+            tonic::Code::NotFound
+        );
+        assert_eq!(
+            registry_status(&E::NoPlatform {
+                wanted: "linux/amd64".into(),
+                available: vec!["linux/arm64".into()],
+            })
+            .code(),
+            tonic::Code::FailedPrecondition
+        );
+        assert_eq!(
+            registry_status(&E::Http("refused".into())).code(),
+            tonic::Code::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_pulls_of_one_image_agree() {
+        let (_root, engine, svc) = engine_fixture("pull-concurrent");
+        let reg = fake_registry(false);
+        let name = format!("{}/test/app:v1", reg.host);
+        let svc = Arc::new(svc);
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let svc = svc.clone();
+            let name = name.clone();
+            handles.push(tokio::spawn(async move { pull(&svc, &name, None).await }));
+        }
+        let mut ids = Vec::new();
+        for h in handles {
+            ids.push(h.await.unwrap().unwrap());
+        }
+        assert_eq!(ids, [reg.config_digest.clone(), reg.config_digest.clone()]);
+        let stored: Vec<_> = engine
+            .store
+            .images()
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.name == name)
+            .collect();
+        assert_eq!(stored.len(), 1, "one Store entry after both pulls");
+    }
+
+    #[tokio::test]
+    async fn remove_image_removes_the_group_and_is_idempotent() {
+        let (_root, engine, svc) = engine_fixture("remove-group");
+        put(&engine, entry("example/app:v1", CFG_A));
+        put(&engine, entry("example/app:latest", CFG_A));
+        put(&engine, entry("example/other:1", CFG_B));
+
+        remove(&svc, "example/app:v1").await.unwrap();
+        // Every tag of the group is gone (CRI semantics), B remains.
+        let resp = svc
+            .list_images(Request::new(ListImagesRequest { filter: None }))
+            .await
+            .unwrap();
+        let ids: Vec<_> = resp
+            .get_ref()
+            .images
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(ids, [CFG_B]);
+
+        // Repeats and well-formed misses are successes.
+        remove(&svc, "example/app:v1").await.unwrap();
+        remove(&svc, "example/missing:9").await.unwrap();
+        // By config id works too.
+        remove(&svc, CFG_B).await.unwrap();
+        assert!(engine.store.images().unwrap().is_empty());
+
+        // Malformed and empty requests are InvalidArgument.
+        assert_eq!(
+            remove(&svc, "BAD!!").await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
+        let err = svc
+            .remove_image(Request::new(RemoveImageRequest { image: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn remove_image_in_use_by_engine_container_is_refused() {
+        let (_root, engine, svc) = engine_fixture("remove-inuse");
+        let mut img = entry("example/app:v1", CFG_A);
+        img.layers = Vec::new();
+        img.size = 0;
+        put(&engine, img.clone());
+        let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+            "image": "example/app:v1", "image_id": CFG_A, "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let container_id = engine
+            .create(Some("remove-blocker".into()), spec, &img)
+            .unwrap();
+
+        let err = remove(&svc, "example/app:v1").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert_eq!(engine.store.images().unwrap().len(), 1);
+
+        engine.remove(&container_id, false, false).unwrap();
+        remove(&svc, "example/app:v1").await.unwrap();
+        assert!(engine.store.images().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_image_in_use_by_cri_workload_record_is_refused() {
+        use crate::daemon::cri::pod::{
+            ContainerRecord, ImageRecord, PodSandboxRecord, RecordState, WorkloadState,
+        };
+        use std::collections::BTreeMap;
+        let (_root, engine, svc) = engine_fixture("remove-workload");
+        put(&engine, entry("example/app:v1", CFG_A));
+        let record = PodSandboxRecord {
+            sandbox_id: "sandbox-1".into(),
+            pause_container_id: None,
+            metadata_name: "web".into(),
+            namespace: "default".into(),
+            uid: "uid-1".into(),
+            attempt: 0,
+            hostname: String::new(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            state: RecordState::Ready,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: None,
+            workload_containers: vec![ContainerRecord {
+                container_id: "workload-1".into(),
+                engine_container_id: None,
+                metadata_name: "app".into(),
+                metadata_attempt: 0,
+                image: ImageRecord {
+                    image: "example/app:v1".into(),
+                    image_ref: String::new(),
+                    image_id: CFG_A.into(),
+                    annotations: BTreeMap::new(),
+                },
+                labels: BTreeMap::new(),
+                annotations: BTreeMap::new(),
+                log_path: "app/0.log".into(),
+                mounts: Vec::new(),
+                state: WorkloadState::Created,
+                created_ns: 1,
+                started_ns: None,
+                finished_ns: None,
+                exit_code: 0,
+            }],
+            cni: Default::default(),
+        };
+        svc.pod_store.lock().unwrap().add_sandbox(record).unwrap();
+
+        let err = remove(&svc, "example/app:v1").await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert!(err.message().contains("workload-1"), "{}", err.message());
+
+        // Once the workload record is terminally removed, removal goes.
+        svc.pod_store
+            .lock()
+            .unwrap()
+            .with_container("sandbox-1", "workload-1", |w| {
+                w.state = WorkloadState::Removed;
+            })
+            .unwrap();
+        remove(&svc, "example/app:v1").await.unwrap();
+        assert!(engine.store.images().unwrap().is_empty());
     }
 }
