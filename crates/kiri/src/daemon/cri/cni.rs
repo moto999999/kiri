@@ -865,10 +865,18 @@ impl CniExecutor {
             Outcome::Exited(status) => {
                 let stderr_text = String::from_utf8_lossy(&stderr);
                 let detail = truncate(stderr_text.trim(), 1024);
-                let message = if detail.is_empty() {
-                    format!("exited with status {status}")
-                } else {
-                    format!("exited with status {status}: {detail}")
+                // Some plugins (flannel's delegate path) write the
+                // diagnostic JSON to stdout instead of stderr — include
+                // its tail so failures stay diagnosable either way.
+                let stdout_text = String::from_utf8_lossy(&stdout);
+                let stdout_detail = truncate(stdout_text.trim(), 512);
+                let message = match (detail.is_empty(), stdout_detail.is_empty()) {
+                    (true, true) => format!("exited with status {status}"),
+                    (false, true) => format!("exited with status {status}: {detail}"),
+                    (true, false) => format!("exited with status {status}: {stdout_detail}"),
+                    (false, false) => {
+                        format!("exited with status {status}: {detail} (stdout: {stdout_detail})")
+                    }
                 };
                 Err(CniError::PluginFailed {
                     operation: command.to_string(),
@@ -911,11 +919,17 @@ fn join_readers(handles: Vec<std::thread::JoinHandle<Vec<u8>>>) -> Vec<Vec<u8>> 
     }
 }
 
+/// Truncates plugin stderr for error messages, keeping the **tail**:
+/// plugins such as flannel dump large config structures to stderr
+/// before the actual error, which is at the end.
 fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()
     } else {
-        format!("{}…", &text[..max])
+        let tail = &text[text.len() - max..];
+        // Avoid splitting a UTF-8 boundary.
+        let tail = tail.trim_start_matches(|c: char| !c.is_ascii() && !c.is_alphabetic());
+        format!("…{tail}")
     }
 }
 
@@ -1019,7 +1033,11 @@ pub(crate) fn port_mappings_json(mappings: &[PortMappingRecord]) -> Result<Value
 /// Builds the standard `CNI_ARGS` value (`K8S_POD_NAMESPACE=<ns>;K8S_POD_NAME=<name>;K8S_POD_INFRA_CONTAINER_ID=<id>`),
 /// skipping any pair whose value cannot be represented safely.
 pub(crate) fn cni_args(request: &CniRequest) -> String {
-    let mut pairs: Vec<String> = Vec::new();
+    // `IgnoreUnknown=1` first (the libcni standard): strict plugins
+    // (e.g. bridge, reached through flannel's delegate) reject unknown
+    // CNI_ARGS entries with a hard error instead of ignoring the
+    // K8S_POD_* pairs below.
+    let mut pairs: Vec<String> = vec!["IgnoreUnknown=1".to_string()];
     for (key, value) in [
         ("K8S_POD_NAMESPACE", request.pod_namespace.as_str()),
         ("K8S_POD_NAME", request.pod_name.as_str()),
@@ -1789,6 +1807,7 @@ mod tests {
         let mut req = request(Path::new(""), Path::new(""));
         req.pod_name = "web;evil=1".into();
         let args = cni_args(&req);
+        assert!(args.starts_with("IgnoreUnknown=1;"), "{args}");
         assert!(args.contains("K8S_POD_NAMESPACE=default"), "{args}");
         assert!(!args.contains("K8S_POD_NAME="), "{args}");
         assert!(
