@@ -646,6 +646,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         self.exec_sync(request.into_inner()).await
     }
 
+    async fn update_container_resources(
+        &self,
+        request: Request<UpdateContainerResourcesRequest>,
+    ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
+        self.update_container_resources(request.into_inner()).await
+    }
+
     async fn container_stats(
         &self,
         request: Request<ContainerStatsRequest>,

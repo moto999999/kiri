@@ -2278,6 +2278,135 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }))
     }
 
+    /// `UpdateContainerResources` (M2.6e) — pod resize. Kubelet sends
+    /// the full desired `LinuxContainerResources`; cpu quota/period,
+    /// shares, memory and swap merge onto the container's current
+    /// Engine limits (positive fields replace, negative quota clears
+    /// to unlimited, zero leaves unchanged) and apply live via
+    /// `Engine::update` (persisted in the Engine spec). Unified/oom
+    /// changes are rejected `Unimplemented` when they differ from what
+    /// was applied at start (they ride host_opts, which update does
+    /// not rewrite); identical/absent values are accepted.
+    pub(crate) async fn update_container_resources(
+        &self,
+        request: UpdateContainerResourcesRequest,
+    ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
+        let container_id = request.container_id.trim().to_string();
+        if container_id.is_empty() {
+            return Err(Status::invalid_argument("container_id is required"));
+        }
+        let lock = self.sandbox_lock_for_container(&container_id).await?;
+        let _guard = lock.lock().await;
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            find_container(&store, &container_id)?.1
+        };
+        if record.state == WorkloadState::Removed {
+            return Err(Status::not_found(format!(
+                "no such container {container_id}"
+            )));
+        }
+        let engine_id = record.engine_container_id.clone().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "container {container_id} is still being created; resources cannot be updated yet"
+            ))
+        })?;
+        let Some(resources) = request.linux else {
+            return Ok(Response::new(UpdateContainerResourcesResponse {}));
+        };
+        if resources.hugepage_limits.iter().any(|h| h.limit > 0) {
+            return Err(Status::unimplemented("hugepage limits are not supported"));
+        }
+        if !resources.cpuset_cpus.trim().is_empty() || !resources.cpuset_mems.trim().is_empty() {
+            return Err(Status::unimplemented(
+                "cpuset_cpus/cpuset_mems are not supported",
+            ));
+        }
+        if !resources.unified.is_empty() || resources.oom_score_adj != 0 {
+            // Compare against what start applied (spec.host_opts).
+            let engine = self.engine();
+            let eid = engine_id.clone();
+            let (cur_unified, cur_oom) = tokio::task::spawn_blocking(move || {
+                engine.with(&eid, |c| {
+                    (
+                        c.spec.host_opts["Unified"].clone(),
+                        c.spec.host_opts["OomScoreAdj"].as_i64().unwrap_or(0),
+                    )
+                })
+            })
+            .await
+            .map_err(|e| Status::internal(format!("resource update probe failed: {e}")))?
+            .map_err(|e| Status::internal(format!("resource update probe failed: {e:?}")))?;
+            let want_unified = serde_json::json!(resources.unified);
+            let unified_differs = !resources.unified.is_empty()
+                && (cur_unified.is_null() || cur_unified != want_unified);
+            let oom_differs = resources.oom_score_adj != 0 && resources.oom_score_adj != cur_oom;
+            if unified_differs || oom_differs {
+                return Err(Status::unimplemented(
+                    "changing unified cgroup resources or oom_score_adj via update is not supported",
+                ));
+            }
+        }
+        let engine = self.engine();
+        let eid = engine_id.clone();
+        let merged = tokio::task::spawn_blocking(move || {
+            let mut limits = engine.with(&eid, |c| c.spec.limits.clone())?;
+            if resources.cpu_quota > 0 {
+                if !(1_000..=1_000_000).contains(&resources.cpu_period) {
+                    return Err(EngineError::BadRequest(
+                        "cpu_period must be between 1ms and 1s".into(),
+                    ));
+                }
+                limits.cpu_quota = resources.cpu_quota;
+                limits.cpu_period = resources.cpu_period as u32;
+            } else if resources.cpu_quota < 0 {
+                limits.cpu_quota = 0;
+                if resources.cpu_period > 0 {
+                    if !(1_000..=1_000_000).contains(&resources.cpu_period) {
+                        return Err(EngineError::BadRequest(
+                            "cpu_period must be between 1ms and 1s".into(),
+                        ));
+                    }
+                    limits.cpu_period = resources.cpu_period as u32;
+                }
+            }
+            if resources.cpu_shares > 0 {
+                limits.cpu_weight = cpu_weight(resources.cpu_shares as u64);
+                limits.cpu_shares = resources.cpu_shares as u64;
+            }
+            if resources.memory_limit_in_bytes > 0 {
+                limits.memory_max = resources.memory_limit_in_bytes as u64;
+            }
+            if resources.memory_swap_limit_in_bytes > 0 {
+                if limits.memory_max == 0 {
+                    return Err(EngineError::BadRequest(
+                        "memory_swap_limit_in_bytes requires a memory_limit_in_bytes".into(),
+                    ));
+                }
+                if resources.memory_swap_limit_in_bytes < limits.memory_max as i64 {
+                    return Err(EngineError::BadRequest(
+                        "memory_swap_limit_in_bytes must be >= memory_limit_in_bytes".into(),
+                    ));
+                }
+                limits.memory_swap = resources.memory_swap_limit_in_bytes;
+            }
+            engine.update(&eid, limits, None)
+        })
+        .await
+        .map_err(|e| Status::internal(format!("resource update failed to run: {e}")))?
+        .map_err(|e| match e {
+            EngineError::NotFound(m) => Status::not_found(m),
+            EngineError::Conflict(m) => Status::failed_precondition(m),
+            EngineError::BadRequest(m) => Status::invalid_argument(m),
+            other => Status::internal(format!("resource update failed: {other:?}")),
+        })?;
+        let _ = merged;
+        Ok(Response::new(UpdateContainerResourcesResponse {}))
+    }
+
     /// `ListContainers` — ID / pod-sandbox / state / label filters, all
     /// ANDed and exact (no substring). Terminal tombstones and pause
     /// containers are excluded. State comes from the actual Engine probe,
@@ -5987,6 +6116,60 @@ mod tests {
                 container_id: id,
                 cmd: vec!["true".into()],
                 timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_container_resources_merges_limits_and_rejects_unified_change() {
+        let root = fixture_root("update-resources");
+        let (svc, engine) = ready_fixture(&root, "update-resources-sandbox");
+        let id = create_workload(&svc, "update-resources-sandbox", "app", &[]).await;
+        let engine_id = workload_of(&svc, "update-resources-sandbox", &id)
+            .engine_container_id
+            .unwrap();
+
+        svc.update_container_resources(UpdateContainerResourcesRequest {
+            container_id: id.clone(),
+            linux: Some(LinuxContainerResources {
+                cpu_quota: 50_000,
+                cpu_period: 100_000,
+                cpu_shares: 512,
+                memory_limit_in_bytes: 268_435_456,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let limits = engine.with(&engine_id, |c| c.spec.limits.clone()).unwrap();
+        assert_eq!(limits.cpu_quota, 50_000);
+        assert_eq!(limits.cpu_period, 100_000);
+        assert_eq!(limits.cpu_shares, 512);
+        assert_eq!(limits.memory_max, 268_435_456);
+
+        // Unified change vs what start applied (nothing) → Unimplemented.
+        let err = svc
+            .update_container_resources(UpdateContainerResourcesRequest {
+                container_id: id.clone(),
+                linux: Some(LinuxContainerResources {
+                    unified: HashMap::from([("memory.oom.group".to_string(), "1".to_string())]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "{err}");
+
+        let err = svc
+            .update_container_resources(UpdateContainerResourcesRequest {
+                container_id: "no-such-container".into(),
+                linux: None,
+                ..Default::default()
             })
             .await
             .unwrap_err();
