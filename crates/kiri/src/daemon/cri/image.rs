@@ -26,9 +26,13 @@
 //! `repo@digest` (platform-manifest or index digest), by bare
 //! manifest/index digest, or by exact config digest (the CRI id). A
 //! non-empty `runtime_handler` (only the default, empty, handler is
-//! advertised) and non-empty spec `annotations` (no platform-selection
-//! semantics are implemented yet) are rejected `Unimplemented` rather
-//! than silently ignored. Image config labels are not filterable through
+//! advertised) is rejected `Unimplemented` rather than silently
+//! ignored. Spec `annotations` are accepted and ignored for lookup
+//! (M2.6c): kubelet attaches config-tracking metadata
+//! (`kubernetes.io/config.seen/source`, …) to every image spec it
+//! sends — verified in-VM — and Kiri's Store is single-platform
+//! (host-platform pulls, conditions in `PullImage`), so annotations
+//! carry no selection semantics here yet. Image config labels are not filterable through
 //! CRI; they are surfaced in verbose `ImageStatus` info.
 //!
 //! Sizes are the Store's own accounting (`Image.size`, the compressed
@@ -265,19 +269,17 @@ fn malformed_needle(needle: &str) -> Option<Status> {
 }
 
 /// Spec fields Kiri cannot honor yet, rejected honestly instead of being
-/// silently dropped: a non-default runtime handler and spec annotations
-/// (platform selection) have no implementation.
+/// silently dropped: a non-default runtime handler has no
+/// implementation. Spec `annotations` are accepted (M2.6c): kubelet
+/// attaches config-tracking metadata to every spec it sends, and the
+/// single-platform Store has no platform-selection semantics for them
+/// to disagree with (documented at the module level).
 fn validate_image_spec(spec: &ImageSpec) -> Result<(), Status> {
     if !spec.runtime_handler.trim().is_empty() {
         return Err(Status::unimplemented(format!(
             "runtime handler {:?} is not supported; only the default handler (empty runtime_handler) is implemented",
             spec.runtime_handler
         )));
-    }
-    if !spec.annotations.is_empty() {
-        return Err(Status::unimplemented(
-            "image spec annotations (platform selection) are not supported".to_string(),
-        ));
     }
     Ok(())
 }
@@ -1261,6 +1263,48 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented, "{err}");
+    }
+
+    #[tokio::test]
+    async fn image_status_and_list_accept_kubelet_config_annotations() {
+        // M2.6c regression (in-VM capture): kubelet attaches
+        // config-tracking annotations to every ImageSpec it sends;
+        // rejecting them made every pod fail ImageInspectError.
+        let (_root, engine, svc) = engine_fixture("status-annotations");
+        let cfg = config_with_labels(&engine, "{\"app\":\"web\"}");
+        put(&engine, entry("example/app:v1", &cfg));
+
+        let mut annotated = spec("example/app:v1").unwrap();
+        annotated.annotations = HashMap::from([
+            (
+                "kubernetes.io/config.seen".to_string(),
+                "2026-12-11T16:47:42Z".to_string(),
+            ),
+            ("kubernetes.io/config.source".to_string(), "api".to_string()),
+            (
+                "helmcharts.helm.cattle.io/configHash".to_string(),
+                "SHA256=deadbeef".to_string(),
+            ),
+        ]);
+        let resp = svc
+            .image_status(Request::new(ImageStatusRequest {
+                image: Some(annotated.clone()),
+                verbose: false,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp.get_ref().image.as_ref().unwrap().id, cfg);
+
+        let resp = svc
+            .list_images(Request::new(ListImagesRequest {
+                filter: Some(ImageFilter {
+                    image: Some(annotated),
+                }),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp.get_ref().images.len(), 1);
+        assert_eq!(resp.get_ref().images[0].id, cfg);
     }
 
     #[tokio::test]
