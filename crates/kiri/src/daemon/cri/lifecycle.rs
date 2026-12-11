@@ -1135,6 +1135,23 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     c.state = CniAttachmentState::Failed;
                     c.last_error = Some(add_message.clone());
                 });
+                // Pre-flight refusals (capability/port-mapping) ran no
+                // plugin at all — there is nothing to roll back.
+                if matches!(
+                    add_error,
+                    CniError::CapabilityMissing { .. } | CniError::InvalidPortMapping { .. }
+                ) {
+                    let _ = self.persist_cni(sandbox_id, |c| {
+                        c.state = CniAttachmentState::Detached;
+                    });
+                    if self.force_remove_pause(pause_container_id).await {
+                        if let Ok(mut store) = self.pod_store().lock() {
+                            let _ =
+                                store.with_sandbox(sandbox_id, |r| r.state = RecordState::Removed);
+                        }
+                    }
+                    return Err(cni_error_status(add_error));
+                }
                 // 5a. Rollback: best-effort DEL of the whole chain.
                 let del_outcome = {
                     let executor = executor.clone();
@@ -2770,6 +2787,129 @@ mod tests {
         assert_eq!(
             record_of(&svc, &live_id).cni.state,
             CniAttachmentState::Attached
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M2.4: port mappings through the real plugin input -----------
+
+    #[tokio::test]
+    async fn port_mappings_reach_portmap_plugin_stdin_on_add_and_del() {
+        let root = fixture_root("cni-portmap-input");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let mut config = valid_config();
+        config.port_mappings = vec![
+            PortMapping {
+                protocol: Protocol::Tcp as i32,
+                container_port: 80,
+                host_port: 8080,
+                host_ip: "127.0.0.1".into(),
+            },
+            PortMapping {
+                protocol: Protocol::Udp as i32,
+                container_port: 5353,
+                host_port: 5353,
+                host_ip: String::new(),
+            },
+        ];
+        engine.arm_fake_start_success_for_test();
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+
+        // The actual stdin the portmap plugin received on ADD.
+        let add_log = fs::read_to_string(log.join("portmap-0.txt")).unwrap();
+        assert!(add_log.contains("CNI_COMMAND=ADD"), "{add_log}");
+        let stdin: serde_json::Value =
+            serde_json::from_str(add_log.split("---stdin---\n").nth(1).unwrap()).unwrap();
+        let pm = stdin["runtimeConfig"]["portMappings"]
+            .as_array()
+            .expect("portMappings array");
+        assert_eq!(pm.len(), 2, "{pm:?}");
+        assert_eq!(pm[0]["hostPort"], 8080);
+        assert_eq!(pm[0]["containerPort"], 80);
+        assert_eq!(pm[0]["protocol"], "tcp");
+        assert_eq!(pm[0]["hostIP"], "127.0.0.1");
+        assert_eq!(pm[1]["hostPort"], 5353);
+        assert_eq!(pm[1]["containerPort"], 5353);
+        assert_eq!(pm[1]["protocol"], "udp");
+        assert!(
+            pm[1].get("hostIP").is_none(),
+            "empty host_ip omits hostIP: {pm:?}"
+        );
+
+        // DEL carries the same runtimeConfig to the portmap plugin.
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: sandbox_id,
+        })
+        .await
+        .unwrap();
+        let del_log = fs::read_to_string(log.join("portmap-1.txt")).unwrap();
+        assert!(del_log.contains("CNI_COMMAND=DEL"), "{del_log}");
+        let del_stdin: serde_json::Value =
+            serde_json::from_str(del_log.split("---stdin---\n").nth(1).unwrap()).unwrap();
+        assert_eq!(
+            del_stdin["runtimeConfig"]["portMappings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2,
+            "{del_stdin}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn port_mappings_without_capability_fail_run_before_any_plugin() {
+        let root = fixture_root("cni-portmap-missing-cap");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        // Rewrite the chain WITHOUT the portMappings capability.
+        fs::write(
+            conf.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"},{"type":"portmap"}]}"#,
+        )
+        .unwrap();
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let mut config = valid_config();
+        config.port_mappings = vec![PortMapping {
+            protocol: Protocol::Tcp as i32,
+            container_port: 80,
+            host_port: 8080,
+            host_ip: String::new(),
+        }];
+        engine.arm_fake_start_success_for_test();
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("portMappings"), "{}", err.message());
+        // Honest rollback: pause gone, no plugin ever ran, tombstone.
+        assert!(engine.each(|_| Some(())).is_empty());
+        assert!(
+            fs::read_dir(&log).unwrap().next().is_none(),
+            "no plugin may run when the capability is missing"
         );
         let _ = fs::remove_dir_all(&root);
     }
