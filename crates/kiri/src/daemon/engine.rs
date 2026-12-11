@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1344,6 +1344,114 @@ pub struct Container {
     /// `docker logs`: its output on disk, and who follows it.
     log: Arc<Mutex<super::logfile::Log>>,
     attached: Vec<Sender<(Stream, Vec<u8>)>>,
+    /// Bounded CRI attach subscriptions (M2.10b): separate from the
+    /// Docker-facing `attached` above so the unbounded Docker path is
+    /// unchanged. Fed by `try_send` only — a slow CRI client can never
+    /// block the event producer or grow without bound.
+    bounded_attached: Vec<BoundedAttachSub>,
+}
+
+/// Why a bounded attach subscription ended (values of
+/// [`AttachSubscription::end`]). Only `EXITED` means the workload
+/// itself finished; every other end is a failure of the attach
+/// session, never a successful process exit.
+pub mod attach_end {
+    /// Not ended yet (or ended by a path that recorded nothing: the
+    /// subscription was dropped with its container).
+    pub const UNKNOWN: u8 = 0;
+    /// The container's process exited (its output ended).
+    pub const EXITED: u8 = 1;
+    /// The consumer fell behind the bounded queue: this subscriber
+    /// was dropped, the workload keeps running.
+    pub const OVERFLOW: u8 = 2;
+    /// The VM/engine went away under the session (VM loss, shutdown,
+    /// a start that failed), or another subscription failure.
+    pub const SHUTDOWN: u8 = 3;
+    /// The consumer detached itself (its relay exited).
+    pub const DETACHED: u8 = 4;
+}
+
+/// Chunks buffered per bounded attach session on the Engine side.
+/// With the guest's `MAX_OUTPUT_CHUNK` (64 KiB) ceiling per chunk
+/// (enforced again on enqueue below), the ingress queue holds at most
+/// 16 × 64 KiB = 1 MiB of payload per session.
+pub const BOUNDED_ATTACH_CAPACITY: usize = 16;
+
+/// Concurrent bounded attach sessions across all containers. At the
+/// per-session ingress bound above (`BOUNDED_ATTACH_CAPACITY` chunks
+/// × `MAX_OUTPUT_CHUNK`) that caps Engine-side attach buffering at
+/// 16 MiB of payload in total, before any relay/SPDY buffering in
+/// the CRI layer (which is bounded separately, same chunk maths).
+pub const MAX_BOUNDED_ATTACH_SESSIONS: usize = 16;
+
+/// One bounded attach subscriber registered on a container.
+#[derive(Debug)]
+struct BoundedAttachSub {
+    /// Unique within the container (max existing + 1 at subscribe).
+    id: u64,
+    tx: SyncSender<(Stream, Vec<u8>)>,
+    /// Why this subscription ended ([`attach_end`]); shared with the
+    /// consumer so queue overflow can be told apart from a real exit
+    /// after the queued chunks drain.
+    end: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl BoundedAttachSub {
+    fn finish(&self, code: u8) {
+        // First end wins: an overflow recorded before a later exit (or
+        // a detach) is the truthful reason this session is over.
+        let _ = self
+            .end
+            .compare_exchange(
+                attach_end::UNKNOWN,
+                code,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            );
+    }
+}
+
+/// Enqueues one output chunk-set on a bounded attach sender without
+/// ever blocking. `data` is split into `MAX_OUTPUT_CHUNK` pieces (the
+/// guest already sends at most that per frame; splitting here makes
+/// the per-message payload bound hold for every producer), so a
+/// `BOUNDED_ATTACH_CAPACITY` queue holds at most
+/// `capacity × MAX_OUTPUT_CHUNK` payload bytes.
+fn send_bounded(
+    tx: &SyncSender<(Stream, Vec<u8>)>,
+    stream: Stream,
+    data: &[u8],
+) -> Result<(), mpsc::TrySendError<(Stream, Vec<u8>)>> {
+    if data.is_empty() {
+        return tx.try_send((stream, Vec::new()));
+    }
+    for piece in data.chunks(kiri_proto::MAX_OUTPUT_CHUNK) {
+        tx.try_send((stream, piece.to_vec()))?;
+    }
+    Ok(())
+}
+
+/// Ends every bounded subscription on a container with `code` and
+/// drops their senders (receivers then drain what is queued and see
+/// the channel close). Under the engine lock, like `attached.clear()`.
+fn finish_bounded_attached(subs: &mut Vec<BoundedAttachSub>, code: u8) {
+    for sub in subs.iter() {
+        sub.finish(code);
+    }
+    subs.clear();
+}
+
+/// A bounded attach subscription, as [`Engine::attach_bounded`]
+/// returns it. Dropping the receiver makes the next output prune the
+/// Engine-side sender; [`Engine::detach_bounded_attach`] removes it
+/// immediately instead of waiting for further output.
+pub struct AttachSubscription {
+    /// Detach handle: unique within the container.
+    pub sub_id: u64,
+    pub receiver: Receiver<(Stream, Vec<u8>)>,
+    /// Why the subscription ended ([`attach_end`]), shared with the
+    /// Engine-side sender record.
+    pub end: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl Container {
@@ -4297,6 +4405,7 @@ impl Engine {
                         .with_cri_path(&s.spec.cri_log_path),
                     )),
                     attached: Vec::new(),
+                    bounded_attached: Vec::new(),
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -4552,6 +4661,36 @@ impl Engine {
                 if let Some(c) = st.containers.get_mut(id) {
                     c.attached
                         .retain(|tx| tx.send((stream, data.to_vec())).is_ok());
+                    // Bounded CRI subscribers: `try_send` only, never a
+                    // blocking send from the event producer. A full
+                    // queue drops that subscriber (its queued chunks
+                    // still drain to its receiver, with the overflow
+                    // recorded in its end code) — the workload and the
+                    // other subscribers are unaffected, and the log
+                    // append below still runs. Chunks are split at
+                    // `MAX_OUTPUT_CHUNK` here so the payload bound
+                    // holds by construction, not by trusting producers.
+                    let mut overflowed = false;
+                    c.bounded_attached.retain(|sub| {
+                        match send_bounded(&sub.tx, stream, data) {
+                            Ok(()) => true,
+                            Err(mpsc::TrySendError::Full(_)) => {
+                                sub.finish(attach_end::OVERFLOW);
+                                overflowed = true;
+                                false
+                            }
+                            Err(mpsc::TrySendError::Disconnected(_)) => false,
+                        }
+                    });
+                    if overflowed {
+                        // One diagnostic per dropped subscriber (the
+                        // subscriber is gone after this, so this cannot
+                        // fire unboundedly for one slow client).
+                        crate::diag::warn!(
+                            "CRI attach subscriber overflowed its bounded queue and was dropped; the workload keeps running",
+                            container = id
+                        );
+                    }
                     // Written outside the engine's lock; holding the log's
                     // keeps the order `docker logs -f` sees.
                     let log = c.log.clone();
@@ -4664,6 +4803,7 @@ impl Engine {
                             c.finished = Some(SystemTime::now());
                             // Dropping the senders ends every attach stream.
                             c.attached.clear();
+                            finish_bounded_attached(&mut c.bounded_attached, attach_end::EXITED);
                             lock_log(&c.log).end_follow();
                             persist = !c.spec.auto_remove;
                             let p = &c.spec.restart;
@@ -4861,6 +5001,7 @@ impl Engine {
                         c.vm_stopped = true;
                         c.finished = Some(SystemTime::now());
                         c.attached.clear();
+                        finish_bounded_attached(&mut c.bounded_attached, attach_end::SHUTDOWN);
                         lock_log(&c.log).end_follow();
                         // A crash, not a stop: what the restart policy keeps
                         // running comes back once a new VM is up. A `docker
@@ -5672,6 +5813,7 @@ impl Engine {
                     super::logfile::Log::new(log_dir, &log_config).with_cri_path(&cri_log_path),
                 )),
                 attached: Vec::new(),
+                bounded_attached: Vec::new(),
             },
         );
         drop(st);
@@ -6886,6 +7028,7 @@ impl Engine {
             c.exit_code = code;
             c.finished = Some(SystemTime::now());
             c.attached.clear();
+            finish_bounded_attached(&mut c.bounded_attached, attach_end::SHUTDOWN);
             lock_log(&c.log).end_follow();
         }
         if let Some(h) = st.health.get_mut(id) {
@@ -7803,6 +7946,81 @@ impl Engine {
             c.attached.push(tx);
         }
         Ok((id, c.spec.tty, rx))
+    }
+
+    /// A bounded output subscription, for CRI Attach (M2.10b): the
+    /// Docker-facing [`attach`](Self::attach) above keeps its unbounded
+    /// channel and established behaviour; this one feeds a
+    /// `sync_channel` of `capacity` chunks by `try_send` only (see
+    /// `send_bounded`), so a slow consumer is dropped — end code
+    /// [`attach_end::OVERFLOW`] — instead of growing memory or blocking
+    /// the event producer. At most [`MAX_BOUNDED_ATTACH_SESSIONS`]
+    /// such subscriptions may exist across all containers; beyond
+    /// that this fails `Conflict` rather than queueing unboundedly.
+    /// Returns the full id, the tty flag, and the subscription.
+    pub fn attach_bounded(
+        &self,
+        key: &str,
+        capacity: usize,
+    ) -> Result<(String, bool, AttachSubscription), Error> {
+        let mut st = self.lock();
+        let id = resolve(&st, key)?;
+        let total: usize = st.containers.values().map(|c| c.bounded_attached.len()).sum();
+        if total >= MAX_BOUNDED_ATTACH_SESSIONS {
+            return Err(Error::Conflict(format!(
+                "too many bounded attach sessions ({total} in progress, maximum {MAX_BOUNDED_ATTACH_SESSIONS})"
+            )));
+        }
+        let (tx, rx) = mpsc::sync_channel(capacity.max(1));
+        let end = Arc::new(std::sync::atomic::AtomicU8::new(attach_end::UNKNOWN));
+        let c = st.containers.get_mut(&id).expect("resolved");
+        let sub_id = c.bounded_attached.iter().map(|s| s.id).max().map_or(0, |m| m + 1);
+        if c.status != Status::Exited || !c.spec.auto_remove {
+            c.bounded_attached.push(BoundedAttachSub {
+                id: sub_id,
+                tx,
+                end: end.clone(),
+            });
+        }
+        Ok((
+            id,
+            c.spec.tty,
+            AttachSubscription {
+                sub_id,
+                receiver: rx,
+                end,
+            },
+        ))
+    }
+
+    /// Removes one bounded subscription from its container right now
+    /// (a disconnected CRI client), instead of leaving its sender
+    /// registered until some future output prunes it. Records
+    /// [`attach_end::DETACHED`] unless the subscription already ended
+    /// with a more truthful reason. Idempotent; an unknown container
+    /// or subscription is a no-op. Never signals or stops the workload.
+    pub fn detach_bounded_attach(&self, container_id: &str, sub_id: u64) {
+        let mut st = self.lock();
+        if let Some(c) = st.containers.get_mut(container_id) {
+            c.bounded_attached.retain(|sub| {
+                if sub.id == sub_id {
+                    sub.finish(attach_end::DETACHED);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
+    /// Live bounded attach subscriptions on one container (tests and
+    /// diagnostics: proves cleanup after disconnect/overflow).
+    pub fn bounded_attach_count(&self, key: &str) -> usize {
+        let st = self.lock();
+        match resolve(&st, key) {
+            Ok(id) => st.containers[&id].bounded_attached.len(),
+            Err(_) => 0,
+        }
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -14575,6 +14793,161 @@ mod start_wait_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// M2.10b: a slow bounded (CRI attach) subscriber is dropped at
+    /// its queue bound — the producer never blocks, other subscribers
+    /// and the Docker attach keep receiving, and the log keeps every
+    /// chunk. The container is untouched.
+    #[test]
+    fn bounded_attach_overflow_drops_slow_subscriber_only() {
+        use std::sync::atomic::Ordering;
+        let (engine, id, dir) = engine("bounded-overflow");
+        let (_, _, docker_rx) = engine.attach(&id).unwrap();
+        let (_, _, slow) = engine.attach_bounded(&id, 2).unwrap();
+        let (_, _, fast) = engine.attach_bounded(&id, 64).unwrap();
+        for n in 0..10 {
+            engine.on_event(Event::Output {
+                id: &id,
+                stream: Stream::Stdout,
+                data: format!("chunk-{n}\n").as_bytes(),
+            });
+        }
+        // The slow subscriber overflowed and was removed; its end
+        // code says overflow, not exit. Exactly its capacity drains.
+        assert_eq!(slow.end.load(Ordering::SeqCst), attach_end::OVERFLOW);
+        assert_eq!(engine.bounded_attach_count(&id), 1, "only the fast subscriber remains");
+        let drained: Vec<Vec<u8>> = slow.receiver.try_iter().map(|(_, d)| d).collect();
+        assert_eq!(drained, [b"chunk-0\n".to_vec(), b"chunk-1\n".to_vec()]);
+        assert!(
+            matches!(slow.receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "overflowed subscriber's channel is closed after draining"
+        );
+        // The fast bounded subscriber and the unbounded Docker attach
+        // both received everything.
+        let fast_got: Vec<Vec<u8>> = fast.receiver.try_iter().map(|(_, d)| d).collect();
+        assert_eq!(fast_got.len(), 10);
+        let docker_got: Vec<Vec<u8>> = docker_rx.try_iter().map(|(_, d)| d).collect();
+        assert_eq!(docker_got.len(), 10);
+        // Logging continued for every chunk, including after the drop.
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"after-overflow\n",
+        });
+        let past = engine.logs(&id, false).unwrap().expect("readable log");
+        let logged: Vec<u8> = past
+            .past
+            .tail(None)
+            .flat_map(|r: crate::daemon::logfile::Record| r.data)
+            .collect();
+        let text = String::from_utf8_lossy(&logged);
+        for n in 0..10 {
+            assert!(text.contains(&format!("chunk-{n}\n")), "log has chunk-{n}: {text:?}");
+        }
+        assert!(text.contains("after-overflow\n"), "log continues after drop: {text:?}");
+        // The workload was never signalled or stopped by the drop.
+        assert!(matches!(
+            engine.with(&id, |c| c.status),
+            Ok(Status::Running)
+        ));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10b: normal exit, VM loss and detach end bounded
+    /// subscriptions with their distinct end codes, detach is prompt
+    /// (no output needed to take effect), and reattaching works.
+    #[test]
+    fn bounded_attach_end_codes_detach_and_reattach() {
+        use std::sync::atomic::Ordering;
+        // Normal exit -> EXITED.
+        let (engine, id, dir) = engine("bounded-exit");
+        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"hello\n",
+        });
+        engine.on_event(Event::Exited {
+            id: &id,
+            code: 0,
+            oom: false,
+        });
+        assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::EXITED);
+        assert_eq!(engine.bounded_attach_count(&id), 0);
+        let drained: Vec<Vec<u8>> = sub.receiver.try_iter().map(|(_, d)| d).collect();
+        assert_eq!(drained, [b"hello\n".to_vec()]);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+
+        // VM loss -> SHUTDOWN; detach -> DETACHED, prompt, reattach ok.
+        let (engine, id, dir) = self::engine("bounded-detach");
+        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        engine.detach_bounded_attach(&id, sub.sub_id);
+        assert_eq!(engine.bounded_attach_count(&id), 0, "detach removes immediately");
+        assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::DETACHED);
+        assert!(
+            matches!(sub.receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            "detached subscription sees the close with no further output"
+        );
+        // Life goes on: output flows, a fresh attach receives it, and
+        // the container is still Running.
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"again\n",
+        });
+        let (_, _, sub2) = engine.attach_bounded(&id, 4).unwrap();
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"second\n",
+        });
+        assert_eq!(sub2.receiver.try_recv().unwrap().1, b"second\n".to_vec());
+        assert!(matches!(engine.with(&id, |c| c.status), Ok(Status::Running)));
+        engine.on_event(Event::Lost);
+        assert_eq!(sub2.end.load(Ordering::SeqCst), attach_end::SHUTDOWN);
+        assert_eq!(engine.bounded_attach_count(&id), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10b: the global bounded-session budget is enforced, and an
+    /// oversize output chunk is split at `MAX_OUTPUT_CHUNK` so the
+    /// payload bound holds by construction for any producer.
+    #[test]
+    fn bounded_attach_global_budget_and_chunk_split() {
+        use std::sync::atomic::Ordering;
+        let (engine, id, dir) = engine("bounded-budget");
+        let mut subs = Vec::new();
+        for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS {
+            subs.push(engine.attach_bounded(&id, 1).unwrap().2);
+        }
+        assert!(matches!(
+            engine.attach_bounded(&id, 1),
+            Err(Error::Conflict(_))
+        ));
+        for sub in &subs {
+            engine.detach_bounded_attach(&id, sub.sub_id);
+        }
+        assert_eq!(engine.bounded_attach_count(&id), 0);
+        drop(subs);
+        // Oversize: one 3xMAX event becomes three MAX pieces.
+        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        let big = vec![b'x'; kiri_proto::MAX_OUTPUT_CHUNK * 3];
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: &big,
+        });
+        let pieces: Vec<Vec<u8>> = sub.receiver.try_iter().map(|(_, d)| d).collect();
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces.iter().all(|p| p.len() == kiri_proto::MAX_OUTPUT_CHUNK));
+        assert_eq!(pieces.concat(), big);
+        assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::UNKNOWN);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A container removed while a call waited for its start (a `--rm` one
     /// whose start failed, or that exited before the start returned) is
     /// not found by that call. It must not abort the daemon.
@@ -16201,6 +16574,7 @@ mod layer_gc_tests {
                     &Default::default(),
                 ))),
                 attached: Vec::new(),
+                bounded_attached: Vec::new(),
             },
         );
     }
@@ -17306,6 +17680,7 @@ mod volume_remove_tests {
             early_close: true,
             start_owed: false,
             attached: Vec::new(),
+            bounded_attached: Vec::new(),
         };
 
         // 1. Direct From<&Container> (health = None).
@@ -18029,6 +18404,7 @@ mod exit_forwards_tests {
                     &app.spec.log_config,
                 ))),
                 attached: Vec::new(),
+                bounded_attached: Vec::new(),
             };
             k8s.spec.privileged = true;
             k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});

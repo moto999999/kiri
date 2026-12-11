@@ -64,8 +64,22 @@ pub(crate) struct BackendExec {
 }
 
 /// A live attachment's host-side machinery.
+///
+/// `output` is a *bounded* subscription (M2.10b): the Engine feeds it
+/// with `try_send` into a fixed-capacity queue and drops the
+/// subscriber — recording [`crate::daemon::engine::attach_end::OVERFLOW`]
+/// in `end` — rather than buffering without bound behind a slow
+/// client. `end` distinguishes a real container exit
+/// ([`EXITED`](crate::daemon::engine::attach_end::EXITED), the only
+/// end that may be reported as a successful completion) from overflow,
+/// shutdown/loss and client detach. `detach` removes the Engine-side
+/// subscription immediately; both the relay worker and the session
+/// runner call it (idempotently) on every exit path so no sender,
+/// worker or buffered chunk outlives the session.
 pub(crate) struct BackendAttach {
     pub output: std::sync::mpsc::Receiver<(kiri_proto::Stream, Vec<u8>)>,
+    pub end: Arc<std::sync::atomic::AtomicU8>,
+    pub detach: BoxFn<()>,
     pub input: BoxFnArg<Vec<u8>, Result<(), String>>,
     pub close_stdin: BoxFn<Result<(), String>>,
     pub resize: BoxFnArg<(u16, u16), Result<(), String>>,
@@ -162,19 +176,31 @@ impl RemoteBackend for EngineBackend {
 
     fn attach(&self, session: &AttachSession) -> Result<BackendAttach, String> {
         let engine = self.engine.clone();
-        // Engine::attach subscribes to live output only (no replay, no
-        // log files): chunks arrive exactly as the process emits them.
-        let (full_id, _tty, rx) = engine
-            .attach(&session.engine_container_id)
+        // A bounded subscription (see `BackendAttach`): live output
+        // only (no replay, no log files), chunks exactly as the
+        // process emits them, but a slow client is dropped at the
+        // queue bound instead of buffering without limit. Docker's
+        // `Engine::attach` keeps its established unbounded behaviour.
+        let (full_id, _tty, subscription) = engine
+            .attach_bounded(
+                &session.engine_container_id,
+                crate::daemon::engine::BOUNDED_ATTACH_CAPACITY,
+            )
             .map_err(|e| format!("{e:?}"))?;
+        let sub_id = subscription.sub_id;
+        let end = subscription.end.clone();
         let input_engine = engine.clone();
         let input_id = full_id.clone();
         let close_engine = engine.clone();
         let close_id = full_id.clone();
         let resize_engine = engine.clone();
-        let resize_id = full_id;
+        let resize_id = full_id.clone();
+        let detach_engine = engine.clone();
+        let detach_id = full_id.clone();
         Ok(BackendAttach {
-            output: rx,
+            output: subscription.receiver,
+            end,
+            detach: Arc::new(move || detach_engine.detach_bounded_attach(&detach_id, sub_id)),
             input: Arc::new(move |data: Vec<u8>| {
                 input_engine
                     .input(&input_id, &data)
@@ -203,6 +229,25 @@ enum Cmd {
 }
 
 const CHANNEL_CAPACITY: usize = 64;
+
+/// Items in the Attach relay channel (Engine subscription → SPDY
+/// writer), on top of the Engine-side bounded ingress queue
+/// (`BOUNDED_ATTACH_CAPACITY` chunks). Both bounds together cap one
+/// Attach session's buffered payload at
+/// `(16 + 16) × MAX_OUTPUT_CHUNK` = 2 MiB, plus one in-flight chunk
+/// in the relay worker and the SPDY layer's own per-frame writes;
+/// with the Engine's global session cap that is a hard ceiling on
+/// CRI Attach buffering, not a typical case. 16 relay items (vs the
+/// Exec runner's 64) keeps the whole Attach path symmetric: neither
+/// queue can dominate the budget.
+const ATTACH_RELAY_CAPACITY: usize = 16;
+/// How long one Attach output/status write to the client may stall
+/// before the session is torn down as a slow-consumer disconnect
+/// (workload untouched). The SPDY writer has no flow-control window,
+/// so without this a client that stops reading could park the
+/// session runner in `write_all` indefinitely — bounded memory, but
+/// a stuck session and worker. Exec writes are unchanged.
+const ATTACH_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long to wait for the client to create all expected streams
 /// (matches the upstream cri-streaming default).
 const STREAM_CREATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -591,9 +636,13 @@ async fn close_all<W: tokio::io::AsyncWrite + Unpin + Send + 'static>(streams: &
 
 // ---- Attach runner ------------------------------------------------------------
 
-/// Runs one Attach session. Ends when the container's output ends
-/// (container exited — success status) or the client disconnects
-/// (workload left running; its stdin is *not* closed on disconnect).
+/// Runs one Attach session over a bounded subscription (M2.10b).
+/// Ends when the container exits (success status — the only success),
+/// when the bounded queues overflow behind a slow client (failure
+/// status where writable, workload left running), when the client
+/// disconnects (no status; workload left running, its stdin *not*
+/// closed), or when the engine/VM goes away (failure status). Every
+/// path detaches the Engine subscription promptly.
 pub(crate) async fn run_attach<W>(
     conn: SpdyConnection<W>,
     mut new_streams: tokio::sync::mpsc::Receiver<InboundStream<W>>,
@@ -632,13 +681,19 @@ pub(crate) async fn run_attach<W>(
     };
 
     let (out_tx, mut out_rx) =
-        tokio::sync::mpsc::channel::<(kiri_proto::Stream, Vec<u8>)>(CHANNEL_CAPACITY);
+        tokio::sync::mpsc::channel::<(kiri_proto::Stream, Vec<u8>)>(ATTACH_RELAY_CAPACITY);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<Cmd>(CHANNEL_CAPACITY);
+    // Why the subscription ended, shared with the Engine-side sender
+    // record. Read only once the relay channel closes (all queued
+    // output drained to the client or the session torn down).
+    let attach_end = attach.end.clone();
+    let detach = attach.detach.clone();
 
     {
         let want_stdout = session.stdout;
         let want_stderr = session.stderr && !session.tty;
         let output = std::mem::replace(&mut attach.output, std::sync::mpsc::channel().1);
+        let detach = attach.detach.clone();
         tokio::task::spawn_blocking(move || {
             while let Ok((stream, data)) = output.recv() {
                 let wanted = match stream {
@@ -649,9 +704,14 @@ pub(crate) async fn run_attach<W>(
                     continue;
                 }
                 if out_tx.blocking_send((stream, data)).is_err() {
-                    return;
+                    break;
                 }
             }
+            // Relay over (subscription ended, queue overflowed and the
+            // Engine dropped us, or the async side went away): remove
+            // the Engine registration now, not at the next output.
+            // Idempotent with the runner's own detach below.
+            detach();
         });
     }
 
@@ -689,9 +749,12 @@ pub(crate) async fn run_attach<W>(
     }
 
     let mut resize_buf: Vec<u8> = Vec::new();
-    // Distinguishes "container exited on its own" (success status)
-    // from a client disconnect (no status, nothing to write to).
-    let mut container_exited = false;
+    // Distinguishes "the subscription ended" (the end code decides
+    // what, if anything, is reported) from a client disconnect (no
+    // status, nothing to write to) and from a stalled write (a slow
+    // consumer; the session is failed, the workload untouched).
+    let mut output_ended = false;
+    let mut slow_write = false;
 
     'main: loop {
         tokio::select! {
@@ -703,13 +766,32 @@ pub(crate) async fn run_attach<W>(
                             kiri_proto::Stream::Stdout => streams.stdout.as_ref(),
                             kiri_proto::Stream::Stderr => streams.stderr.as_ref(),
                         };
-                        if let Some(handle) = target
-                            && handle.write_all(&data).await.is_err() {
-                                break 'main;
+                        if let Some(handle) = target {
+                            match tokio::time::timeout(
+                                ATTACH_WRITE_TIMEOUT,
+                                handle.write_all(&data),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => break 'main,
+                                Err(_) => {
+                                    // The client stopped reading: fail
+                                    // this session promptly (bounded
+                                    // memory already caps the queues;
+                                    // do not park here indefinitely).
+                                    diag::warn!(
+                                        "CRI attach client stalled reads for too long; ending the attach session (workload untouched)",
+                                        container = session.cri_container_id
+                                    );
+                                    slow_write = true;
+                                    break 'main;
+                                }
                             }
+                        }
                     }
                     None => {
-                        container_exited = true;
+                        output_ended = true;
                         break 'main;
                     }
                 }
@@ -774,11 +856,52 @@ pub(crate) async fn run_attach<W>(
         }
     }
 
-    if container_exited {
-        write_status(&streams.error, &protocol, &StatusOutcome::Success).await;
+    // Detach promptly on every path: dropping the sender unblocks
+    // the relay worker's recv (it then stops and detaches again,
+    // harmlessly), and no Engine registration outlives the session.
+    // The workload is never signalled and its stdin is never closed
+    // from here — disconnect is not exit.
+    detach();
+    drop(out_rx);
+    drop(cmd_tx);
+
+    // Report the truth about how the subscription ended. Only a real
+    // container exit is a success; overflow and shutdown/loss are
+    // failures (attempted on the error stream, themselves time-boxed
+    // so a stalled client cannot park teardown); a client disconnect
+    // has nobody to report to. The workload keeps running through
+    // all of them except the first.
+    use crate::daemon::engine::attach_end;
+    let outcome: Option<StatusOutcome> = if slow_write {
+        Some(StatusOutcome::Failure(
+            "attach client too slow: output exceeded buffered capacity".to_string(),
+        ))
+    } else if output_ended {
+        match attach_end.load(std::sync::atomic::Ordering::SeqCst) {
+            attach_end::EXITED => Some(StatusOutcome::Success),
+            attach_end::OVERFLOW => Some(StatusOutcome::Failure(
+                "attach client too slow: output exceeded buffered capacity".to_string(),
+            )),
+            attach_end::SHUTDOWN => Some(StatusOutcome::Failure(
+                "attach ended: engine or VM unavailable".to_string(),
+            )),
+            // DETACHED (the client went away) or UNKNOWN (the
+            // subscription vanished with its container): no fabricated
+            // success, and no status a dead peer could read anyway.
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(outcome) = &outcome {
+        let _ = tokio::time::timeout(
+            ATTACH_WRITE_TIMEOUT,
+            write_status(&streams.error, &protocol, outcome),
+        )
+        .await;
     }
-    close_all(&streams).await;
-    conn.close().await;
+    let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, close_all(&streams)).await;
+    let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, conn.close()).await;
 }
 
 // ---- session dispatch ---------------------------------------------------------
@@ -964,6 +1087,10 @@ mod tests {
         Exit7,
         /// Never produce output or exit until terminate() sets 137.
         Hang,
+        /// Emit one line, then end the subscription as a bounded-queue
+        /// overflow (the Engine dropped this subscriber for a slow
+        /// client) while the workload itself never exits.
+        Overflow,
     }
 
     #[derive(Default)]
@@ -994,10 +1121,15 @@ mod tests {
         ) -> (
             std::sync::mpsc::Receiver<(kiri_proto::Stream, Vec<u8>)>,
             std::sync::mpsc::Sender<FakeIn>,
+            Arc<std::sync::atomic::AtomicU8>,
         ) {
             use kiri_proto::Stream;
             let (out_tx, out_rx) = std::sync::mpsc::channel();
             let (in_tx, in_rx) = std::sync::mpsc::channel::<FakeIn>();
+            let end = Arc::new(std::sync::atomic::AtomicU8::new(
+                crate::daemon::engine::attach_end::UNKNOWN,
+            ));
+            let thread_end = end.clone();
             let state = self.state.clone();
             let mode = self.mode;
             std::thread::spawn(move || {
@@ -1029,6 +1161,15 @@ mod tests {
                         let _ = out_tx.send((Stream::Stderr, b"err7\n".to_vec()));
                         set_code(7);
                     }
+                    FakeMode::Overflow => {
+                        let _ = out_tx.send((Stream::Stdout, b"before-overflow\n".to_vec()));
+                        // The workload did not exit; its attach
+                        // subscription was dropped for a slow client.
+                        thread_end.store(
+                            crate::daemon::engine::attach_end::OVERFLOW,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
                     FakeMode::Hang => loop {
                         match in_rx.recv_timeout(Duration::from_millis(5)) {
                             Ok(FakeIn::Close) => {
@@ -1044,14 +1185,23 @@ mod tests {
                         }
                     },
                 }
+                // The fake process's output ended on its own (exit,
+                // stdin close): record a normal end unless the mode
+                // already recorded overflow.
+                let _ = thread_end.compare_exchange(
+                    crate::daemon::engine::attach_end::UNKNOWN,
+                    crate::daemon::engine::attach_end::EXITED,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
             });
-            (out_rx, in_tx)
+            (out_rx, in_tx, end)
         }
     }
 
     impl RemoteBackend for FakeBackend {
         fn start_exec(&self, _session: &ExecSession) -> Result<BackendExec, String> {
-            let (output, in_tx) = self.spawn_process();
+            let (output, in_tx, _end) = self.spawn_process();
             let state = self.state.clone();
             let input_state = self.state.clone();
             let close_state = self.state.clone();
@@ -1102,14 +1252,18 @@ mod tests {
         }
 
         fn attach(&self, _session: &AttachSession) -> Result<BackendAttach, String> {
-            let (output, in_tx) = self.spawn_process();
-            let state = self.state.clone();
+            let (output, in_tx, end) = self.spawn_process();
+            let detach_state = self.state.clone();
             let input_state = self.state.clone();
             let close_state = self.state.clone();
             let resize_state = self.state.clone();
             let close_in_tx = in_tx.clone();
             Ok(BackendAttach {
                 output,
+                end,
+                detach: Arc::new(move || {
+                    detach_state.events.lock().unwrap().push("detach".into());
+                }),
                 input: Arc::new(move |data: Vec<u8>| {
                     input_state
                         .events
@@ -1361,6 +1515,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(
+            has_event(&state, "detach"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1398,6 +1557,59 @@ mod tests {
             "{:?}",
             state.events.lock().unwrap()
         );
+        assert!(!has_event(&state, "terminate"));
+        assert_eq!(*state.exit_code.lock().unwrap(), None);
+        // The subscription was detached promptly (no sender left
+        // registered in the Engine, no worker parked on recv).
+        assert!(
+            has_event(&state, "detach"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_overflow_is_failure_not_success() {
+        // The subscription ends as a bounded-queue overflow while the
+        // workload itself never exits: the client must see a Failure
+        // status, never the Success a real exit would produce.
+        let (backend, state) = FakeBackend::new(FakeMode::Overflow);
+        let session = attach_session();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, rx) = SpdyConnection::new(server_read, server_write);
+        let mut client = RawClient::new(client_io);
+        let runner = tokio::spawn(async move {
+            let backend: Arc<dyn RemoteBackend> = backend;
+            run_attach(conn, rx, session, "v4.channel.k8s.io".to_string(), backend).await
+        });
+
+        client.open_stream(1, "error").await;
+        client.open_stream(3, "stdin").await;
+        client.open_stream(5, "stdout").await;
+        client.open_stream(7, "stderr").await;
+        for _ in 0..4 {
+            client
+                .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+                .await;
+        }
+        assert_eq!(client.read_data_on(5).await, b"before-overflow\n");
+        let status = client.read_data_on(1).await;
+        let value: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        assert_eq!(value["status"], "Failure", "{value}");
+        assert_eq!(value["reason"], "InternalError", "{value}");
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        // Overflow teardown detaches but never touches the workload:
+        // no stdin close, no termination, no recorded exit.
+        assert!(
+            has_event(&state, "detach"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
+        assert!(!has_event(&state, "close_stdin"));
         assert!(!has_event(&state, "terminate"));
         assert_eq!(*state.exit_code.lock().unwrap(), None);
     }
