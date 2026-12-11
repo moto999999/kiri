@@ -989,7 +989,10 @@ impl Store {
 
     pub fn find(&self, name: &str) -> io::Result<Option<Image>> {
         let r = Reference::parse(name).ok();
-        Ok(self.images()?.into_iter().find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r))))
+        // The config digest is the image ID (Docker inspect `Id`, and
+        // the CRI identity kubelet passes back in CreateContainer), so
+        // a bare `sha256:<config>` names the image too (M2.6c).
+        Ok(self.images()?.into_iter().find(|i| i.name == name || i.digest == name || i.config_digest == name || r.as_ref().is_some_and(|r| i.matches(r))))
     }
 
     /// As [`Store::find`], holding every blob the found image references
@@ -1000,7 +1003,7 @@ impl Store {
         self.with_images(|images| {
             let found = images
                 .iter()
-                .find(|i| i.name == name || i.digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
+                .find(|i| i.name == name || i.digest == name || i.config_digest == name || r.as_ref().is_some_and(|r| i.matches(r)))
                 .cloned()?;
             let pins = self.hold_image(&found);
             Some((found, pins))
@@ -1492,6 +1495,11 @@ mod tests {
             assert!(store.find(&name).unwrap().is_some(), "{name}");
         }
         assert!(store.find(&format!("other/node@{index}")).unwrap().is_none());
+        // By bare config digest (the Docker/CRI image ID): find and
+        // find_pinned both resolve it (M2.6c CreateContainer path).
+        let config_digest = format!("sha256:{}", "3".repeat(64));
+        assert!(store.find(&config_digest).unwrap().is_some(), "bare config digest");
+        assert!(store.find_pinned(&config_digest).unwrap().is_some(), "pinned by config digest");
         fs::remove_dir_all(&root).unwrap();
     }
 
