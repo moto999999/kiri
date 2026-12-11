@@ -173,6 +173,9 @@ pub(crate) struct RuntimeServiceImpl {
     // honestly instead of returning an unreachable URL.
     streaming: Arc<crate::daemon::cri::streaming::SessionManager>,
     stream_base_url: Option<String>,
+    // CRI container-event bus (M2.7e): lifecycle transitions publish
+    // here; GetContainerEvents subscribers fan out from it.
+    events: Arc<crate::daemon::cri::events::ContainerEventBus>,
 }
 
 impl std::fmt::Debug for RuntimeServiceImpl {
@@ -223,6 +226,7 @@ impl RuntimeServiceImpl {
             pod_cidr: Mutex::new(None),
             streaming: Arc::new(crate::daemon::cri::streaming::SessionManager::new()),
             stream_base_url: None,
+            events: Arc::new(crate::daemon::cri::events::ContainerEventBus::new()),
         }
     }
 
@@ -243,6 +247,11 @@ impl RuntimeServiceImpl {
     /// The streaming session manager shared with the HTTP server.
     pub(crate) fn streaming(&self) -> Arc<crate::daemon::cri::streaming::SessionManager> {
         self.streaming.clone()
+    }
+
+    /// The container-event bus shared with `GetContainerEvents`.
+    pub(crate) fn container_events(&self) -> Arc<crate::daemon::cri::events::ContainerEventBus> {
+        self.events.clone()
     }
 
     /// Builds the dialable URL for a minted session token. The token
@@ -703,6 +712,27 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         request: Request<PortForwardRequest>,
     ) -> Result<Response<PortForwardResponse>, Status> {
         self.port_forward(request.into_inner()).await
+    }
+
+    async fn get_container_events(
+        &self,
+        request: Request<GetEventsRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<ContainerEventResponse>>, Status> {
+        self.get_container_events(request.into_inner()).await
+    }
+
+    async fn stream_containers(
+        &self,
+        request: Request<StreamContainersRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamContainersResponse>>, Status> {
+        self.stream_containers(request.into_inner()).await
+    }
+
+    async fn stream_pod_sandboxes(
+        &self,
+        request: Request<StreamPodSandboxesRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamPodSandboxesResponse>>, Status> {
+        self.stream_pod_sandboxes(request.into_inner()).await
     }
 
     async fn update_container_resources(

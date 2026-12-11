@@ -82,6 +82,7 @@
 pub(crate) mod cni;
 pub(crate) mod config;
 pub(crate) mod containers;
+pub(crate) mod events;
 pub(crate) mod generated;
 pub(crate) mod image;
 pub(crate) mod lifecycle;

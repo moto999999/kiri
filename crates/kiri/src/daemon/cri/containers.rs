@@ -1371,18 +1371,25 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         // On success: persist Engine ID + transition CREATING → CREATED — immediately.
         match outcome {
             Ok(CreateOutcome::Created(engine_container_id)) => {
-                let mut store = self
-                    .pod_store()
-                    .lock()
-                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-                if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
-                    r.engine_container_id = Some(engine_container_id.clone());
-                    r.state = WorkloadState::Created;
-                }) {
-                    // The reservation cannot be absent (we hold the lock);
-                    // an error here is honest failure, never a fabricated ID.
-                    return Err(map_container_store_error(e, &sandbox_id, &container_id));
+                {
+                    let mut store = self.pod_store().lock().map_err(|e| {
+                        Status::internal(format!("sandbox records probe failed: {e}"))
+                    })?;
+                    if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
+                        r.engine_container_id = Some(engine_container_id.clone());
+                        r.state = WorkloadState::Created;
+                    }) {
+                        // The reservation cannot be absent (we hold the lock);
+                        // an error here is honest failure, never a fabricated ID.
+                        return Err(map_container_store_error(e, &sandbox_id, &container_id));
+                    }
                 }
+                self.publish_container_event(
+                    &sandbox_id,
+                    &container_id,
+                    ContainerEventType::ContainerCreatedEvent,
+                )
+                .await;
                 Ok(Response::new(CreateContainerResponse { container_id }))
             }
             Ok(CreateOutcome::Failed(status)) => {
@@ -1512,29 +1519,52 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     )));
                 }
                 if let Some((EngineStatus::Exited, exit_code)) = probe {
+                    {
+                        let mut store = self.pod_store().lock().map_err(|e| {
+                            Status::internal(format!("sandbox records probe failed: {e}"))
+                        })?;
+                        if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
+                            r.state = WorkloadState::Exited;
+                            r.started_ns = Some(unix_ns());
+                            r.finished_ns = Some(unix_ns());
+                            r.exit_code = exit_code;
+                        }) {
+                            return Err(map_container_store_error(e, &sandbox_id, &container_id));
+                        }
+                    }
+                    // Fast exit: the process started, then exited,
+                    // before StartContainer could report Running.
+                    self.publish_container_event(
+                        &sandbox_id,
+                        &container_id,
+                        ContainerEventType::ContainerStartedEvent,
+                    )
+                    .await;
+                    self.publish_container_event(
+                        &sandbox_id,
+                        &container_id,
+                        ContainerEventType::ContainerStoppedEvent,
+                    )
+                    .await;
+                    return Ok(Response::new(StartContainerResponse {}));
+                }
+                {
                     let mut store = self.pod_store().lock().map_err(|e| {
                         Status::internal(format!("sandbox records probe failed: {e}"))
                     })?;
                     if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
-                        r.state = WorkloadState::Exited;
+                        r.state = WorkloadState::Running;
                         r.started_ns = Some(unix_ns());
-                        r.finished_ns = Some(unix_ns());
-                        r.exit_code = exit_code;
                     }) {
                         return Err(map_container_store_error(e, &sandbox_id, &container_id));
                     }
-                    return Ok(Response::new(StartContainerResponse {}));
                 }
-                let mut store = self
-                    .pod_store()
-                    .lock()
-                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-                if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
-                    r.state = WorkloadState::Running;
-                    r.started_ns = Some(unix_ns());
-                }) {
-                    return Err(map_container_store_error(e, &sandbox_id, &container_id));
-                }
+                self.publish_container_event(
+                    &sandbox_id,
+                    &container_id,
+                    ContainerEventType::ContainerStartedEvent,
+                )
+                .await;
                 Ok(Response::new(StartContainerResponse {}))
             }
             Ok(Err(e)) => {
@@ -1661,6 +1691,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                             r.finished_ns = Some(unix_ns());
                             r.exit_code = code;
                         })?;
+                        self.publish_container_event(
+                            &sandbox_id,
+                            &container_id,
+                            ContainerEventType::ContainerStoppedEvent,
+                        )
+                        .await;
                         return Ok(Response::new(StopContainerResponse {}));
                     }
                     Some((EngineStatus::Created, _)) => {
@@ -1705,6 +1741,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                         r.finished_ns = Some(unix_ns());
                         r.exit_code = code;
                     })?;
+                    self.publish_container_event(
+                        &sandbox_id,
+                        &container_id,
+                        ContainerEventType::ContainerStoppedEvent,
+                    )
+                    .await;
                     Ok(Response::new(StopContainerResponse {}))
                 }
                 Some((EngineStatus::Created, _)) => {
@@ -1751,6 +1793,17 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                             r.exit_code = code;
                         }
                     });
+                    if status == EngineStatus::Exited {
+                        // The exit is verified and persisted even
+                        // though this stop RPC reports the earlier
+                        // Engine failure; the retry is idempotent.
+                        self.publish_container_event(
+                            &sandbox_id,
+                            &container_id,
+                            ContainerEventType::ContainerStoppedEvent,
+                        )
+                        .await;
+                    }
                 }
                 Err(Status::internal(format!("container stop failed: {e:?}")))
             }
@@ -1797,6 +1850,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             self.persist_workload_state(&sandbox_id, &container_id, |r| {
                 r.state = WorkloadState::Removed;
             })?;
+            self.publish_container_event(
+                &sandbox_id,
+                &container_id,
+                ContainerEventType::ContainerDeletedEvent,
+            )
+            .await;
             return Ok(Response::new(RemoveContainerResponse {}));
         };
 
@@ -1809,6 +1868,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 self.persist_workload_state(&sandbox_id, &container_id, |r| {
                     r.state = WorkloadState::Removed;
                 })?;
+                self.publish_container_event(
+                    &sandbox_id,
+                    &container_id,
+                    ContainerEventType::ContainerDeletedEvent,
+                )
+                .await;
                 return Ok(Response::new(RemoveContainerResponse {}));
             }
         };
@@ -1830,6 +1895,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 self.persist_workload_state(&sandbox_id, &container_id, |r| {
                     r.state = WorkloadState::Removed;
                 })?;
+                self.publish_container_event(
+                    &sandbox_id,
+                    &container_id,
+                    ContainerEventType::ContainerDeletedEvent,
+                )
+                .await;
                 Ok(Response::new(RemoveContainerResponse {}))
             }
             Err(e) => {
@@ -1894,6 +1965,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                         r.finished_ns = Some(unix_ns());
                         r.exit_code = code;
                     })?;
+                    self.publish_container_event(
+                        sandbox_id,
+                        container_id,
+                        ContainerEventType::ContainerStoppedEvent,
+                    )
+                    .await;
                 }
                 Some((EngineStatus::Created, _)) => {
                     // Never started — nothing was running.
@@ -1944,6 +2021,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 self.persist_workload_state(sandbox_id, container_id, |r| {
                     r.state = WorkloadState::Removed;
                 })?;
+                self.publish_container_event(
+                    sandbox_id,
+                    container_id,
+                    ContainerEventType::ContainerDeletedEvent,
+                )
+                .await;
                 continue;
             };
 
@@ -1958,6 +2041,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     self.persist_workload_state(sandbox_id, container_id, |r| {
                         r.state = WorkloadState::Removed;
                     })?;
+                    self.publish_container_event(
+                        sandbox_id,
+                        container_id,
+                        ContainerEventType::ContainerDeletedEvent,
+                    )
+                    .await;
                 }
                 Err(e) => {
                     // Record stays REMOVING — safe to repeat.
@@ -2569,7 +2658,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
 /// Map a durable workload state plus the actual Engine probe to the CRI wire
 /// `ContainerState`. `ContainerRunning` is reported only when the Engine probe
 /// confirms it; a missing Engine container is never reported as running.
-fn container_wire_state(record_state: WorkloadState, engine_status: Option<EngineStatus>) -> i32 {
+pub(crate) fn container_wire_state(
+    record_state: WorkloadState,
+    engine_status: Option<EngineStatus>,
+) -> i32 {
     match record_state {
         WorkloadState::Creating | WorkloadState::Created => ContainerState::ContainerCreated as i32,
         WorkloadState::Exited => ContainerState::ContainerExited as i32,
@@ -5235,6 +5327,63 @@ mod tests {
         let mut pod = ready_record(sandbox_id, None, RecordState::Ready);
         pod.workload_containers = vec![record];
         persist(svc, pod);
+    }
+
+    // ---- container lifecycle events (M2.7e) --------------------------
+
+    #[tokio::test]
+    async fn lifecycle_transitions_publish_events_in_order() {
+        let root = fixture_root("lifecycle-events");
+        let (svc, engine) = ready_fixture(&root, "events-sandbox");
+        let mut rx = svc.container_events().subscribe();
+
+        let id = create_workload(&svc, "events-sandbox", "app", &[("app", "web")]).await;
+        start_workload(&svc, &engine, &id).await;
+        let engine_id = workload_of(&svc, "events-sandbox", &id)
+            .engine_container_id
+            .unwrap();
+        engine.exit_for_test(&engine_id, 0);
+        svc.stop_container(StopContainerRequest {
+            container_id: id.clone(),
+            timeout: 0,
+        })
+        .await
+        .unwrap();
+        svc.remove_container(RemoveContainerRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+        // Idempotent repeat remove emits nothing new.
+        svc.remove_container(RemoveContainerRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .expect("event stream closed early");
+            assert_eq!(
+                event.container_id, id,
+                "events carry CRI ids, never Engine ids"
+            );
+            seen.push(event.container_event_type);
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ContainerEventType::ContainerCreatedEvent as i32,
+                ContainerEventType::ContainerStartedEvent as i32,
+                ContainerEventType::ContainerStoppedEvent as i32,
+                ContainerEventType::ContainerDeletedEvent as i32,
+            ]
+        );
+        assert!(rx.try_recv().is_err(), "no duplicate/idempotent events");
+        let _ = fs::remove_dir_all(&root);
     }
 
     // ---- StopContainer --------------------------------------------------
