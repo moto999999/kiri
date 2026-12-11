@@ -508,7 +508,17 @@ pub(crate) async fn run_exec<W>(
                         while let Some(pos) = resize_buf.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = resize_buf.drain(..=pos).collect();
                             if let Some((rows, cols)) = parse_resize_line(&line[..line.len()-1]) {
+                                diag::info!(
+                                    "CRI exec resize received",
+                                    rows = rows.to_string(),
+                                    cols = cols.to_string()
+                                );
                                 let _ = cmd_tx.send(Cmd::Resize(rows, cols)).await;
+                            } else {
+                                diag::warn!(
+                                    "CRI exec resize line could not be parsed; ignoring",
+                                    line = String::from_utf8_lossy(&line).into_owned()
+                                );
                             }
                         }
                         // Bound a single partial line.
@@ -731,7 +741,17 @@ pub(crate) async fn run_attach<W>(
                         while let Some(pos) = resize_buf.iter().position(|&b| b == b'\n') {
                             let line: Vec<u8> = resize_buf.drain(..=pos).collect();
                             if let Some((rows, cols)) = parse_resize_line(&line[..line.len()-1]) {
+                                diag::info!(
+                                    "CRI exec resize received",
+                                    rows = rows.to_string(),
+                                    cols = cols.to_string()
+                                );
                                 let _ = cmd_tx.send(Cmd::Resize(rows, cols)).await;
+                            } else {
+                                diag::warn!(
+                                    "CRI exec resize line could not be parsed; ignoring",
+                                    line = String::from_utf8_lossy(&line).into_owned()
+                                );
                             }
                         }
                         if resize_buf.len() > 4096 {
