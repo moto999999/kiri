@@ -372,6 +372,13 @@ struct ValidatedContainer {
     /// practice; the sandbox/workload paths treat 0 as "not specified").
     unified: std::collections::BTreeMap<String, String>,
     oom_score_adj: i32,
+    /// Masked/readonly paths + supplemental groups (M2.6c): kubelet
+    /// always sends its default masked/readonly lists; carried via
+    /// host_opts (MaskedPaths/ReadonlyPaths/GroupAdd lines the agent
+    /// already applies for Docker containers).
+    masked_paths: Vec<String>,
+    readonly_paths: Vec<String>,
+    supplemental_groups: Vec<i64>,
     cap_add: Vec<String>,
     cap_drop: Vec<String>,
     caps: u64,
@@ -542,6 +549,9 @@ fn validate_container_config(
     //     oom_score_adj), so they are validated and carried to the
     //     agent via host_opts lines and applied for real there.
     let mut limits = Limits::default();
+    let mut masked_paths: Vec<String> = Vec::new();
+    let mut readonly_paths: Vec<String> = Vec::new();
+    let mut supplemental_groups: Vec<i64> = Vec::new();
     let mut unified: std::collections::BTreeMap<String, String> = Default::default();
     let mut oom_score_adj: i32 = 0;
     let linux_cfg = config.linux.as_ref();
@@ -639,15 +649,35 @@ fn validate_container_config(
             if sc.selinux_options.is_some()
                 || seccomp_profile_path_used
                 || apparmor_profile_used
-                || !sc.supplemental_groups.is_empty()
                 || sc.supplemental_groups_policy != 0
-                || !sc.masked_paths.is_empty()
-                || !sc.readonly_paths.is_empty()
             {
                 return Err(Status::unimplemented(
-                    "security_context content (selinux_options, seccomp_profile_path, apparmor_profile, supplemental_groups, supplemental_groups_policy, masked_paths, readonly_paths) is not supported at M2.3c",
+                    "security_context content (selinux_options, seccomp_profile_path, apparmor_profile, supplemental_groups_policy) is not supported at M2.3c",
                 ));
             }
+            // Masked/readonly paths + supplemental groups (M2.6c):
+            // kubelet always sends its default masked/readonly lists.
+            // Paths must be absolute with no controls/parent components
+            // (mirrors the agent's hostopts validation); groups ride
+            // host_opts GroupAdd like the sandbox mappings.
+            for (what, paths) in [
+                ("masked_paths", &sc.masked_paths),
+                ("readonly_paths", &sc.readonly_paths),
+            ] {
+                for p in paths {
+                    if !p.starts_with('/')
+                        || p.contains(['\t', '\n', '\r', '\0'])
+                        || p.split('/').any(|c| c == "..")
+                    {
+                        return Err(Status::invalid_argument(format!(
+                            "{what} entry {p:?} must be an absolute path"
+                        )));
+                    }
+                }
+            }
+            masked_paths = sc.masked_paths.clone();
+            readonly_paths = sc.readonly_paths.clone();
+            supplemental_groups = sc.supplemental_groups.clone();
 
             // run_as_user / run_as_username / run_as_group.
             if sc.run_as_user.is_some() && !sc.run_as_username.trim().is_empty() {
@@ -760,6 +790,9 @@ fn validate_container_config(
         limits,
         unified,
         oom_score_adj,
+        masked_paths,
+        readonly_paths,
+        supplemental_groups,
         cap_add: Vec::new(),
         cap_drop: Vec::new(),
         caps,
@@ -2325,6 +2358,21 @@ fn build_spec(
     if validated.oom_score_adj != 0 {
         host_opts["OomScoreAdj"] = serde_json::json!(validated.oom_score_adj);
     }
+    if !validated.masked_paths.is_empty() {
+        host_opts["MaskedPaths"] = serde_json::json!(validated.masked_paths);
+    }
+    if !validated.readonly_paths.is_empty() {
+        host_opts["ReadonlyPaths"] = serde_json::json!(validated.readonly_paths);
+    }
+    if !validated.supplemental_groups.is_empty() {
+        host_opts["GroupAdd"] = serde_json::json!(
+            validated
+                .supplemental_groups
+                .iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
 
     // Mount flags from the validated record: `ro` for the readonly
     // contract plus the `noexec`/`nodev`/`nosuid` trio in first-occurrence
@@ -3354,6 +3402,14 @@ mod tests {
                 unified: HashMap::from([("memory.oom.group".to_string(), "1".to_string())]),
                 ..Default::default()
             }),
+            // Kubelet always sends its default masked/readonly lists
+            // plus any fsGroup supplemental groups (M2.6c).
+            security_context: Some(LinuxContainerSecurityContext {
+                masked_paths: vec!["/proc/kcore".into()],
+                readonly_paths: vec!["/proc/sys".into()],
+                supplemental_groups: vec![42],
+                ..LinuxContainerSecurityContext::default()
+            }),
             ..Default::default()
         });
         let resp = svc
@@ -3377,6 +3433,13 @@ mod tests {
             Some("1"),
             "{host_opts}"
         );
+        assert_eq!(
+            host_opts["MaskedPaths"].as_array().map(|a| a.len()),
+            Some(1),
+            "{host_opts}"
+        );
+        assert_eq!(host_opts["ReadonlyPaths"][0].as_str(), Some("/proc/sys"));
+        assert_eq!(host_opts["GroupAdd"][0].as_str(), Some("42"));
 
         // Out-of-range oom_score_adj → InvalidArgument.
         let mut config = valid_config("registry.k8s.io/test:1");
