@@ -1782,6 +1782,25 @@ pub fn sweep(paths: &Paths, cgroup: &std::path::Path) {
     super::volmount::release_k8s_ext4_if_mounted();
 }
 
+/// Signals an exec's whole process tree (M2.7a): the exec leader called
+/// `setsid()` in `finish_child`, so its process group id is its pid and
+/// every descendant that did not itself call `setsid()` is in that group.
+/// Signalling the group reaches children a shell spawned (a bare
+/// `kill(pid)` would orphan them when the leader dies first). Returns
+/// whether any signal was delivered. The caller only signals processes
+/// it started and has not reaped, so `pid` cannot have been recycled.
+pub fn signal_exec_tree(pid: libc::pid_t, signal: libc::c_int) -> bool {
+    // SAFETY: `pid` is our own unreaped exec leader (see above); killpg
+    // targets exactly its group, or fails ESRCH when the group is gone.
+    if unsafe { libc::killpg(pid, signal) } == 0 {
+        return true;
+    }
+    // No such group (the leader was not a group leader after all, or the
+    // group already emptied): fall back to the leader itself.
+    // SAFETY: same reasoning as the killpg above.
+    unsafe { libc::kill(pid, signal) == 0 }
+}
+
 /// Kills every process in a cgroup and below it, and waits (briefly) until
 /// it is empty.
 fn kill_cgroup(dir: &std::path::Path) {
@@ -5080,6 +5099,81 @@ fn find_step_executable(p: &Prepared, uid: libc::uid_t, gid: libc::gid_t, groups
 
 #[cfg(test)]
 mod tests {
+    /// M2.7a: signalling an exec tree reaches descendants in the exec's
+    /// process group (the leader `setsid()`s, as `finish_child` does), so
+    /// a spawned child does not survive as an orphan when the leader dies.
+    #[test]
+    fn signal_exec_tree_kills_the_leader_and_its_descendants() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd as _;
+        let mut fds = [0; 2];
+        // SAFETY: a fresh pipe whose ends we own.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Child: session/group leader like an exec, then a child of
+            // its own that sleeps; report the grandchild's pid and pause.
+            unsafe {
+                libc::close(fds[0]);
+                libc::setsid();
+                let grandchild = libc::fork();
+                if grandchild == 0 {
+                    // Hold no pipe end, or the parent's read never ends.
+                    libc::close(fds[1]);
+                    libc::pause();
+                    libc::_exit(0);
+                }
+                let text = format!("{grandchild}\n");
+                libc::write(fds[1], text.as_ptr().cast(), text.len());
+                libc::close(fds[1]);
+                libc::pause();
+            }
+            unsafe { libc::_exit(0) };
+        }
+        // Parent: close our write end and read the grandchild's pid.
+        unsafe { libc::close(fds[1]) };
+        // SAFETY: `fds[0]` is the pipe read end we just created and own.
+        let mut file = std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) });
+        let mut buf = String::new();
+        file.read_to_string(&mut buf).unwrap();
+        let grandchild: libc::pid_t = buf.trim().parse().unwrap();
+        assert!(grandchild > 0);
+        // Both alive before the signal.
+        // SAFETY: pids of our own unreaped children.
+        unsafe {
+            assert_eq!(libc::kill(pid, 0), 0, "leader alive");
+            assert_eq!(libc::kill(grandchild, 0), 0, "descendant alive");
+        }
+        assert!(super::signal_exec_tree(pid, libc::SIGKILL));
+        // SAFETY: reaping our own leader.
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, 0) },
+            pid,
+            "leader reaped"
+        );
+        // The descendant must die with the group (poll, it is not our
+        // child to waitpid). Clean it up if the assertion path leaves it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let gone = loop {
+            // SAFETY: existence probe (signal 0) on the grandchild pid.
+            let r = unsafe { libc::kill(grandchild, 0) };
+            if r != 0 {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        if !gone {
+            // SAFETY: our own descendant, cleanup on the failure path.
+            unsafe { libc::kill(grandchild, libc::SIGKILL) };
+        }
+        assert!(gone, "descendant {grandchild} survived the exec-tree signal");
+    }
+
     #[test]
     fn a_containers_etc_files_folder_is_root_only() {
         use std::os::unix::fs::PermissionsExt;

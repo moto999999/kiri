@@ -2155,10 +2155,14 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// healthchecks use): stdout/stderr are collected separately,
     /// each capped at 16 MiB per the CRI spec (CVE-2022-1708), excess
     /// drained and discarded so the command proceeds. `timeout`
-    /// (seconds, 0 = run forever) bounds our wait; on expiry the exec
-    /// record is forgotten and `DeadlineExceeded` returned (the guest
-    /// process itself is not signalled — Kiri has no exec-kill API;
-    /// documented limitation, bounded by the container lifecycle).
+    /// (seconds, 0 = run forever) bounds our wait; on expiry the guest
+    /// exec process tree is terminated for real (M2.7a:
+    /// `Engine::terminate_exec` — stdin closed, SIGTERM to the exec's
+    /// process group, bounded wait, SIGKILL escalation), the exit is
+    /// awaited, only then is the exec record forgotten, and
+    /// `DeadlineExceeded` returned. If termination cannot be confirmed
+    /// the record is retained and the error says so — dropping the
+    /// host-side record is never treated as proof the guest stopped.
     pub(crate) async fn exec_sync(
         &self,
         request: ExecSyncRequest,
@@ -2229,23 +2233,70 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             });
             let mut stdout: Vec<u8> = Vec::new();
             let mut stderr: Vec<u8> = Vec::new();
-            loop {
-                let item = match deadline {
-                    Some(d) => {
-                        let now = std::time::Instant::now();
-                        if now >= d {
+            // M2.7a: on deadline expiry, terminate the guest process tree
+            // for real and await the recorded exit before forgetting the
+            // exec record. A process that already exited on its own (the
+            // timeout raced normal completion) keeps its real exit code:
+            // the caller drains what is buffered and completes normally.
+            let mut append = |stream: kiri_proto::Stream, data: &[u8],
+                              stdout: &mut Vec<u8>,
+                              stderr: &mut Vec<u8>| {
+                let buf = match stream {
+                    kiri_proto::Stream::Stdout => stdout,
+                    kiri_proto::Stream::Stderr => stderr,
+                };
+                if buf.len() < CAP {
+                    let take = (CAP - buf.len()).min(data.len());
+                    buf.extend_from_slice(&data[..take]);
+                }
+            };
+            macro_rules! deadline_exceeded {
+                () => {{
+                    let exited = engine
+                        .with_exec(&exec_id, |e| e.exit_code)
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    if exited {
+                        while let Ok((stream, data)) = rx.try_recv() {
+                            append(stream, &data, &mut stdout, &mut stderr);
+                        }
+                        break;
+                    }
+                    match engine.terminate_exec(
+                        &exec_id,
+                        std::time::Duration::from_secs(2),
+                        std::time::Duration::from_secs(5),
+                    ) {
+                        Ok(_) => {
                             engine.forget_exec(&exec_id);
                             return Err(Status::deadline_exceeded(format!(
                                 "exec timed out after {timeout}s"
                             )));
                         }
+                        Err(e) => {
+                            crate::diag::warn!(
+                                "timed-out CRI exec could not be terminated; its record is retained for inspection",
+                                error = format!("{e:?}")
+                            );
+                            return Err(Status::deadline_exceeded(format!(
+                                "exec timed out after {timeout}s and termination could not be confirmed: {e:?}"
+                            )));
+                        }
+                    }
+                }};
+            }
+            loop {
+                let item = match deadline {
+                    Some(d) => {
+                        let now = std::time::Instant::now();
+                        if now >= d {
+                            deadline_exceeded!()
+                        }
                         match rx.recv_timeout(d - now) {
                             Ok(v) => Some(v),
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                engine.forget_exec(&exec_id);
-                                return Err(Status::deadline_exceeded(format!(
-                                    "exec timed out after {timeout}s"
-                                )));
+                                deadline_exceeded!()
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
                         }
@@ -2253,14 +2304,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     None => rx.recv().ok(),
                 };
                 let Some((stream, data)) = item else { break };
-                let buf = match stream {
-                    kiri_proto::Stream::Stdout => &mut stdout,
-                    kiri_proto::Stream::Stderr => &mut stderr,
-                };
-                if buf.len() < CAP {
-                    let take = (CAP - buf.len()).min(data.len());
-                    buf.extend_from_slice(&data[..take]);
-                }
+                append(stream, &data, &mut stdout, &mut stderr);
             }
             let exit_code = engine
                 .with_exec(&exec_id, |e| e.exit_code.unwrap_or(-1))

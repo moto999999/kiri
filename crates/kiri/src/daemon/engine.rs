@@ -9756,6 +9756,81 @@ impl Engine {
         self.lock().execs.remove(exec_id);
     }
 
+    /// Terminates one running exec process without touching its container
+    /// (M2.7a, for the CRI `ExecSync` timeout path): closes the exec's
+    /// stdin, signals its process tree SIGTERM via the guest agent (the
+    /// agent signals the exec's process group, so descendants do not
+    /// survive the leader), waits up to `grace` for the exit to be
+    /// recorded, then escalates to SIGKILL and waits up to `kill_wait`.
+    ///
+    /// Returns `Ok(Some(code))` once the exit is recorded, `Ok(None)`
+    /// when there is no such exec or it never started (nothing to kill),
+    /// and `Err` when the process still has not exited after SIGKILL —
+    /// the caller must not then treat dropping the record as proof the
+    /// guest process stopped. Safe to call repeatedly and concurrently,
+    /// and racing the process's own exit: a process that already exited
+    /// short-circuits before any signal is sent. Does not remove the
+    /// exec record; the caller forgets it once termination is confirmed.
+    pub fn terminate_exec(
+        &self,
+        exec_id: &str,
+        grace: Duration,
+        kill_wait: Duration,
+    ) -> Result<Option<i32>, Error> {
+        let (running, exited) = {
+            let st = self.lock();
+            match st.execs.get(exec_id) {
+                None => return Ok(None),
+                Some(e) => (e.running, e.exit_code),
+            }
+        };
+        if let Some(code) = exited {
+            return Ok(Some(code));
+        }
+        if !running {
+            // Created but never started: no guest process exists.
+            return Ok(None);
+        }
+        // `awake`, not `vm`: a running exec implies a live guest, and
+        // terminating must never boot one just to send a signal.
+        if let Some(vm) = self.awake() {
+            let _ = vm.close_stdin(exec_id);
+            let _ = vm.kill(exec_id, libc::SIGTERM as u32);
+        }
+        if let Ok(code) = self.wait_exec_exit(exec_id, grace) {
+            return Ok(code);
+        }
+        if let Some(vm) = self.awake() {
+            let _ = vm.kill(exec_id, libc::SIGKILL as u32);
+        }
+        self.wait_exec_exit(exec_id, kill_wait)
+            .map_err(|()| Error::Conflict(format!("exec {exec_id} did not exit after SIGKILL")))
+    }
+
+    /// Waits until exec `exec_id`'s exit is recorded (or its record is
+    /// gone); `Err(())` when `dur` passes first. The exit path notifies
+    /// `changed`, so this wakes promptly; the timeout bounds the wait.
+    fn wait_exec_exit(&self, exec_id: &str, dur: Duration) -> Result<Option<i32>, ()> {
+        let deadline = std::time::Instant::now() + dur;
+        let mut st = self.lock();
+        loop {
+            match st.execs.get(exec_id) {
+                None => return Ok(None),
+                Some(e) if !e.running || e.exit_code.is_some() => return Ok(e.exit_code),
+                _ => {}
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(());
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+
     fn is_running(&self, id: &str) -> bool {
         self.lock()
             .containers
@@ -17485,6 +17560,124 @@ mod exit_forwards_tests {
                 .unwrap()
         );
 
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Inserts a synthetic running exec record (no guest process; the
+    /// exit is simulated through `on_event`, exactly as the agent's
+    /// `Exited` frame drives it in production).
+    fn insert_running_exec(engine: &Arc<Engine>, container_id: &str, exec_id: &str) {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = engine.lock();
+        st.execs.insert(
+            exec_id.to_owned(),
+            Exec {
+                id: exec_id.to_owned(),
+                container_id: container_id.to_owned(),
+                config: ExecConfig {
+                    console_size: None,
+                    argv: vec!["sleep".into(), "60".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    user: String::new(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+                running: true,
+                exit_code: None,
+                pid: 4242,
+                attached: vec![tx],
+            },
+        );
+    }
+
+    /// M2.7a: `terminate_exec` waits for the recorded exit (racing normal
+    /// completion is safe), leaves a sibling exec and the container
+    /// alone, and is idempotent; a missing exec is a no-cost no-op.
+    #[test]
+    fn terminate_exec_waits_for_exit_and_is_scoped_and_idempotent() {
+        let (engine, id, dir) = engine_running("terminate-exec");
+        insert_running_exec(&engine, &id, "exec-a");
+        insert_running_exec(&engine, &id, "exec-b");
+
+        // The guest exit (SIGTERM took effect) arrives while we wait.
+        let waiter_engine = engine.clone();
+        let exiter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            waiter_engine.on_event(Event::Exited {
+                id: "exec-a",
+                code: 143,
+                oom: false,
+            });
+        });
+        let code = engine
+            .terminate_exec("exec-a", Duration::from_secs(2), Duration::from_secs(1))
+            .unwrap();
+        exiter.join().unwrap();
+        assert_eq!(code, Some(143));
+        // The sibling exec and the container are untouched.
+        assert!(engine.with_exec("exec-b", |e| e.running).unwrap());
+        assert!(engine.is_running(&id));
+        // Safe to repeat: already exited, same answer, no re-signal wait.
+        assert_eq!(
+            engine
+                .terminate_exec(
+                    "exec-a",
+                    Duration::from_millis(10),
+                    Duration::from_millis(10)
+                )
+                .unwrap(),
+            Some(143)
+        );
+        // Missing exec: no-op.
+        assert_eq!(
+            engine
+                .terminate_exec(
+                    "no-such-exec",
+                    Duration::from_millis(10),
+                    Duration::from_millis(10)
+                )
+                .unwrap(),
+            None
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.7a: an exec that never exits (no guest behind it here) makes
+    /// `terminate_exec` fail honestly after the bounded waits, and the
+    /// record survives — callers must not drop it as if the process had
+    /// stopped. Repeating the call is safe.
+    #[test]
+    fn terminate_exec_reports_unresponsive_exec_and_keeps_its_record() {
+        let (engine, id, dir) = engine_running("terminate-exec-stuck");
+        insert_running_exec(&engine, &id, "exec-stuck");
+        let err = engine
+            .terminate_exec(
+                "exec-stuck",
+                Duration::from_millis(60),
+                Duration::from_millis(60),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("did not exit after SIGKILL"),
+            "{err:?}"
+        );
+        assert!(engine.with_exec("exec-stuck", |e| e.running).unwrap());
+        // Repeated cancellation is safe (fails the same honest way).
+        assert!(
+            engine
+                .terminate_exec(
+                    "exec-stuck",
+                    Duration::from_millis(30),
+                    Duration::from_millis(30),
+                )
+                .is_err()
+        );
+        assert!(engine.is_running(&id));
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -633,9 +633,18 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         // its root was ready has failed its start, and is
                         // torn down by `settle_roots`, not signalled.
                         if p.run.wait_root() != Root::Ended {
-                            // SAFETY: signalling a child we started and have not
-                            // reaped, so its pid can't belong to another process.
-                            unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
+                            if p.run.container.is_some() {
+                                // An exec (M2.7a): signal its whole process
+                                // group, so descendants do not survive as
+                                // orphans when the leader dies. Containers
+                                // keep the single-process signal above
+                                // (docker kill/stop semantics are unchanged).
+                                container::signal_exec_tree(p.run.pid, signal as libc::c_int);
+                            } else {
+                                // SAFETY: signalling a child we started and have not
+                                // reaped, so its pid can't belong to another process.
+                                unsafe { libc::kill(p.run.pid, signal as libc::c_int) };
+                            }
                         }
                     }
                     continue; // no reply: the exit, if any, is reported as Exited
