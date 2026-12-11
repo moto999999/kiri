@@ -175,6 +175,35 @@ pub(crate) fn new_cri_id() -> String {
     random_hex(16)
 }
 
+/// The joined kubelet log path for a workload: the sandbox's durable
+/// `log_directory` joined with the workload's relative `log_path`
+/// (M2.5c/M2.6a). Returns `None` when no CRI log path can honestly be
+/// constructed — an empty log directory or log path, an absolute log
+/// path, or a `..` component that would escape the pod log directory.
+/// Used both at create time and to retrofit pre-M2.5c containers during
+/// recovery, from the durable records alone.
+pub(crate) fn cri_log_path_for(log_directory: &str, log_path: &str) -> Option<String> {
+    if log_directory.trim().is_empty() || log_path.trim().is_empty() || log_path.starts_with('/') {
+        return None;
+    }
+    if std::path::Path::new(log_path).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return None;
+    }
+    Some(
+        std::path::Path::new(log_directory)
+            .join(log_path)
+            .display()
+            .to_string(),
+    )
+}
+
 /// The DNS configuration the pause container carries. Normalized to the
 /// fields the Engine keeps at creation time — the generated protobuf
 /// `DnsConfig` does not implement serde, so the record stores an
@@ -827,6 +856,7 @@ impl PodSandboxStore {
             let sandbox_id = self.sandboxes[i].sandbox_id.clone();
             let record_state = self.sandboxes[i].state;
             let pause_container_id = self.sandboxes[i].pause_container_id.clone();
+            let log_directory = self.sandboxes[i].log_directory.clone();
 
             // Has any workload record been made real (engine container exists)?
             let has_real_workload = self.sandboxes[i].workload_containers.iter().any(|c| {
@@ -1200,6 +1230,47 @@ impl PodSandboxStore {
                                 "sandbox {sandbox_id}: workload container {container_id:?} is in state {cstate:?} but never recorded an Engine id; record left untouched",
                                 cstate = workload.state
                             ));
+                        }
+                    }
+                }
+
+                // 3. Legacy CRI log retrofit (M2.6a): a workload created
+                // before `Spec.cri_log_path` existed persists with an
+                // empty path, so Engine load gave it no CRI sink — while
+                // ContainerStatus could still construct a kubelet path
+                // from these durable records. Reconstruct that path
+                // from the durable sandbox `log_directory` + workload
+                // `log_path`, install the sink, and persist it in the
+                // Engine spec (`retrofit_cri_log_path` saves). Only
+                // output produced from now on is written in CRI format;
+                // the pre-existing binary engine log is not converted
+                // and cannot be presented as CRI logs. A workload whose
+                // path cannot be reconstructed honestly keeps no sink,
+                // and ContainerStatus/ReopenContainerLog then report
+                // that honestly instead of advertising a dead path.
+                if workload.state != WorkloadState::Removed
+                    && let Some(engine_id) = workload.engine_container_id.clone()
+                    && engine.with(&engine_id, |_| ()).is_ok()
+                {
+                    let current = engine
+                        .with(&engine_id, |c| c.spec.cri_log_path.clone())
+                        .unwrap_or_default();
+                    if current.trim().is_empty() {
+                        match cri_log_path_for(&log_directory, &workload.log_path) {
+                            Some(joined) => {
+                                match engine.retrofit_cri_log_path(&engine_id, &joined) {
+                                    Ok(_) => diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: workload container {container_id:?} predates CRI log paths; retrofitted CRI log sink at {joined} (earlier binary engine logs are not converted to CRI format)"
+                                    )),
+                                    Err(e) => diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: workload container {container_id:?} CRI log retrofit at {joined} failed: {e:?}; no CRI sink installed"
+                                    )),
+                                }
+                            }
+                            None => diagnostics.push(format!(
+                                "sandbox {sandbox_id}: workload container {container_id:?} has no reconstructable CRI log path (log_directory={log_directory:?}, log_path={:?}); no CRI sink installed, so no kubelet log path is advertised for it",
+                                workload.log_path
+                            )),
                         }
                     }
                 }

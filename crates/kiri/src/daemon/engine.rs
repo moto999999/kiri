@@ -779,7 +779,11 @@ pub struct Spec {
     /// CRI only: the kubelet log file this container's output is also
     /// written to in CRI format (`<pod log directory>/<log path>`),
     /// set at CRI create from the durable sandbox record. Empty for
-    /// Docker containers (and CRI containers created before it).
+    /// Docker containers. Pre-M2.5c CRI containers persist with this
+    /// empty; CRI recovery retrofits it from the durable sandbox and
+    /// workload records (M2.6a) so later restarts retain it. Only
+    /// records written after a retrofit reach the CRI file — earlier
+    /// binary engine logs are not converted to CRI format.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cri_log_path: String,
     /// `--ip` / Compose `ipv4_address` on `network_mode`; empty for any.
@@ -7833,7 +7837,9 @@ impl Engine {
 
     /// Reopens the container's CRI log file by path (CRI
     /// `ReopenContainerLog`, after an external rotation). A container
-    /// without a CRI log path has nothing to reopen and succeeds.
+    /// without an active CRI sink has nothing to reopen: that is a
+    /// `Conflict`, never a fabricated success (M2.6a) — its engine log
+    /// is in binary format and cannot be presented as CRI logs.
     pub fn reopen_log(&self, key: &str) -> Result<(), Error> {
         let log = {
             let st = self.lock();
@@ -7844,8 +7850,64 @@ impl Engine {
                 .log
                 .clone()
         };
-        lock_log(&log).reopen_cri();
+        if !lock_log(&log).reopen_cri() {
+            return Err(Error::Conflict(format!(
+                "container {key} has no CRI log sink to reopen \
+                 (no CRI log path was configured for it)"
+            )));
+        }
         Ok(())
+    }
+
+    /// The active CRI log sink path for a container, when its log has
+    /// a CRI sink (M2.6a). `Ok(None)` means no sink is active — e.g. a
+    /// legacy CRI container whose retrofit was not possible, or a
+    /// container not created through CRI. Callers must not advertise a
+    /// kubelet log path in that case.
+    pub fn cri_log_sink_path(&self, key: &str) -> Result<Option<String>, Error> {
+        let log = {
+            let st = self.lock();
+            let id = resolve(&st, key)?;
+            st.containers
+                .get(&id)
+                .expect("resolved container")
+                .log
+                .clone()
+        };
+        Ok(lock_log(&log).cri_path())
+    }
+
+    /// Retrofits a CRI log sink onto a container persisted before
+    /// `Spec.cri_log_path` existed (M2.6a): installs the sink at
+    /// `path` and persists the path in the Engine spec so the next
+    /// restart loads it directly. Returns true when the persisted
+    /// spec changed. Only output produced after the retrofit is
+    /// written in CRI format; earlier records stay in the binary
+    /// engine log and are not converted. Idempotent: a container
+    /// whose spec already carries a CRI path keeps it (and gains a
+    /// sink if its in-memory log somehow has none).
+    pub fn retrofit_cri_log_path(&self, key: &str, path: &str) -> Result<bool, Error> {
+        if path.trim().is_empty() {
+            return Ok(false);
+        }
+        let (log, changed) = {
+            let mut st = self.lock();
+            let id = resolve(&st, key)?;
+            let c = st.containers.get_mut(&id).expect("resolved container");
+            let changed = c.spec.cri_log_path.trim().is_empty();
+            if changed {
+                c.spec.cri_log_path = path.to_string();
+            }
+            (c.log.clone(), changed)
+        };
+        // The persisted path is authoritative; if the spec already had
+        // one, retrofit onto that path rather than the caller's.
+        let effective = self.with(key, |c| c.spec.cri_log_path.clone())?;
+        lock_log(&log).set_cri_path(&effective);
+        if changed {
+            self.save();
+        }
+        Ok(changed)
     }
 
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {

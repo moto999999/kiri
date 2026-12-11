@@ -25,13 +25,19 @@
 //!   by the agent at all. An omitted CRI field is "not measured";
 //!   a zero field would claim a measurement that never happened.
 //! - Pod aggregates are sums over the sandbox's workload containers
-//!   that produced a sample (the pause container is not a workload
-//!   record — consistent with `ListContainers` — so pod CPU/memory
-//!   exclude pause overhead; network usage is omitted entirely
-//!   because the agent sums interfaces without names or error
-//!   counters, and summing one netns across its containers would
-//!   double-count). Process count is the sum of the sampled
-//!   containers' cgroup pids (`pids.current`).
+//!   (the pause container is not a workload record — consistent with
+//!   `ListContainers` — so pod CPU/memory exclude pause overhead;
+//!   network usage is omitted entirely because the agent sums
+//!   interfaces without names or error counters, and summing one
+//!   netns across its containers would double-count). Process count
+//!   is the sum of the containers' cgroup pids (`pids.current`).
+//!   Stopped / not-yet-created workloads (`Ok(None)` samples) are
+//!   legitimately absent from the sums. A *running* workload whose
+//!   sample fails (`Err`) makes the sample set incomplete: the
+//!   per-container stats that did succeed are still reported, but
+//!   the pod-level cpu/memory/process aggregates are omitted rather
+//!   than silently underreported, and the failure is logged
+//!   (M2.6a). An aggregate presented as a sum must be complete.
 //! - Timestamps are when the daemon received the sample (Unix ns):
 //!   the agent's `read_ns` is guest CLOCK_BOOTTIME, a different clock
 //!   that cannot be converted here.
@@ -257,21 +263,48 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     }
 
     /// One sandbox's aggregated stats from its workload records.
+    ///
+    /// Stopped/not-yet-created workloads return `Ok(None)` from
+    /// `sampled_stats` and are simply absent. A running workload
+    /// whose sample fails returns `Err`: that failure is logged and
+    /// marks the sample set incomplete, so no pod-level aggregate is
+    /// presented (it would silently underreport) — the successfully
+    /// sampled per-container stats are still included (M2.6a).
     async fn pod_sandbox_stats_for(&self, sandbox: &PodSandboxRecord) -> PodSandboxStats {
         let mut containers = Vec::new();
         let mut samples = Vec::new();
+        let mut incomplete = false;
         for record in sandbox
             .workload_containers
             .iter()
             .filter(|c| !c.state.is_terminal())
         {
-            if let Ok(Some((mapped, sample))) = self.sampled_stats(record).await {
-                containers.push(mapped);
-                samples.push(sample);
+            match self.sampled_stats(record).await {
+                Ok(Some((mapped, sample))) => {
+                    containers.push(mapped);
+                    samples.push(sample);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    incomplete = true;
+                    crate::diag::warn!(
+                        "pod stats sample failed for a running workload; pod aggregates omitted as incomplete",
+                        sandbox = sandbox.sandbox_id,
+                        container = record.container_id,
+                        error = e.message()
+                    );
+                }
             }
         }
+        if incomplete {
+            crate::diag::warn!(
+                "pod stats aggregates omitted: sample set incomplete",
+                sandbox = sandbox.sandbox_id,
+                sampled = samples.len()
+            );
+        }
         let timestamp = unix_ns() as i64;
-        let linux = if samples.is_empty() {
+        let linux = if samples.is_empty() || incomplete {
             LinuxPodSandboxStats {
                 cpu: None,
                 memory: None,
@@ -893,6 +926,176 @@ mod tests {
             .unwrap();
         assert!(linux.containers.is_empty());
         assert!(linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none());
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn pod_stats_omit_aggregates_when_a_running_sample_fails() {
+        let (fx, running_id, _) = fixture("pod-incomplete");
+        // A second *running* workload in the same sandbox, created the
+        // way the fixture creates the first one.
+        let engine = fx.svc.engine();
+        let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+            "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let image = kiri_image::Image {
+            mirror: None,
+            name: "example/app:v1".into(),
+            digest: "sha256:cfg".into(),
+            index_digest: None,
+            config_digest: "sha256:cfg".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let running2_id = engine
+            .create(Some("running-two".into()), spec, &image)
+            .unwrap();
+        engine.set_status(&running2_id, EngineStatus::Running);
+        fx.svc
+            .pod_store()
+            .lock()
+            .unwrap()
+            .add_container(
+                "sb1",
+                ContainerRecord {
+                    container_id: "running2".into(),
+                    engine_container_id: Some(running2_id.clone()),
+                    metadata_name: "running2".into(),
+                    metadata_attempt: 0,
+                    image: ImageRecord {
+                        image: "example/app:v1".into(),
+                        image_ref: String::new(),
+                        image_id: "sha256:cfg".into(),
+                        annotations: BTreeMap::new(),
+                    },
+                    labels: BTreeMap::from([("app".into(), "web2".into())]),
+                    annotations: BTreeMap::new(),
+                    log_path: "app/0.log".into(),
+                    mounts: Vec::new(),
+                    state: WorkloadState::Running,
+                    created_ns: 1,
+                    started_ns: None,
+                    finished_ns: None,
+                    exit_code: 0,
+                },
+            )
+            .unwrap();
+
+        // One running workload samples, the other fails, and the
+        // fixture's stopped workload is present throughout (absent,
+        // not a failure).
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+        set_sample(&fx, &running2_id, None);
+
+        let resp = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: "sb1".into(),
+            })
+            .await
+            .unwrap();
+        let linux = resp
+            .get_ref()
+            .stats
+            .as_ref()
+            .unwrap()
+            .linux
+            .as_ref()
+            .unwrap();
+        assert_eq!(
+            linux.containers.len(),
+            1,
+            "the successfully sampled workload is still reported"
+        );
+        assert_eq!(
+            linux.containers[0].attributes.as_ref().unwrap().id,
+            "running"
+        );
+        assert!(
+            linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none(),
+            "aggregates are omitted, not silently underreported: {:?}",
+            linux
+        );
+
+        let list = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.stats.len(), 1);
+        let linux = list.stats[0].linux.as_ref().unwrap();
+        assert_eq!(linux.containers.len(), 1);
+        assert!(
+            linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none(),
+            "list aggregates are likewise omitted when incomplete"
+        );
+
+        // Once the failing workload samples again, the aggregates
+        // return as the sum over both running workloads (the stopped
+        // one still contributes nothing).
+        set_sample(&fx, &running2_id, Some(sample(1_000_000, 2000, 500, 0, 4)));
+        let resp = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: "sb1".into(),
+            })
+            .await
+            .unwrap();
+        let linux = resp
+            .get_ref()
+            .stats
+            .as_ref()
+            .unwrap()
+            .linux
+            .as_ref()
+            .unwrap();
+        assert_eq!(linux.containers.len(), 2);
+        assert_eq!(
+            linux
+                .cpu
+                .as_ref()
+                .unwrap()
+                .usage_core_nano_seconds
+                .as_ref()
+                .unwrap()
+                .value,
+            3_000_000_000,
+            "complete aggregates sum both running workloads"
+        );
+        assert_eq!(
+            linux
+                .memory
+                .as_ref()
+                .unwrap()
+                .working_set_bytes
+                .as_ref()
+                .unwrap()
+                .value,
+            2200
+        );
+        assert_eq!(
+            linux
+                .process
+                .as_ref()
+                .unwrap()
+                .process_count
+                .as_ref()
+                .unwrap()
+                .value,
+            7
+        );
         let _ = std::fs::remove_dir_all(&fx.root);
     }
 

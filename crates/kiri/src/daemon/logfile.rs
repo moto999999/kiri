@@ -299,16 +299,33 @@ impl Log {
     /// first line; a failure is warned once and retried on the next
     /// write, never failing the container.
     pub fn with_cri_path(mut self, path: &str) -> Log {
-        if !path.trim().is_empty() {
-            self.cri = Some(CriSink {
-                path: PathBuf::from(path),
-                file: None,
-                buf: Vec::new(),
-                warned: false,
-            });
-            self.open_cri();
-        }
+        self.set_cri_path(path);
         self
+    }
+
+    /// Installs the CRI sink when this log has none yet (retrofit of a
+    /// pre-CRI-log container during CRI recovery, M2.6a). Returns true
+    /// when a sink was installed. An existing sink is never replaced:
+    /// its path is the one already persisted in the Engine spec. Only
+    /// records written after the retrofit go to the CRI file — the
+    /// engine's pre-existing binary log is not converted.
+    pub fn set_cri_path(&mut self, path: &str) -> bool {
+        if path.trim().is_empty() || self.cri.is_some() {
+            return false;
+        }
+        self.cri = Some(CriSink {
+            path: PathBuf::from(path),
+            file: None,
+            buf: Vec::new(),
+            warned: false,
+        });
+        self.open_cri();
+        true
+    }
+
+    /// The CRI sink's path, when a sink is active.
+    pub fn cri_path(&self) -> Option<String> {
+        self.cri.as_ref().map(|cri| cri.path.display().to_string())
     }
 
     /// Opens (creating parent directories) the CRI sink's file for
@@ -405,12 +422,18 @@ impl Log {
     /// `ReopenContainerLog`: forgets the open CRI file (after flushing),
     /// so the next record reopens the path — where an external rotation
     /// (logrotate moving the old file aside and creating a new one) has
-    /// put the new file. A no-op without a CRI sink.
-    pub fn reopen_cri(&mut self) {
+    /// put the new file. Returns whether a CRI sink existed: false is
+    /// not a successful reopen (there is nothing to reopen), and the
+    /// caller must not report success for it (M2.6a).
+    pub fn reopen_cri(&mut self) -> bool {
+        if self.cri.is_none() {
+            return false;
+        }
         self.flush();
         if let Some(cri) = self.cri.as_mut() {
             cri.file = None;
         }
+        true
     }
 
     /// Keeps output in memory from now on rather than on disk: for a `--rm`

@@ -4890,6 +4890,18 @@ pub fn listening<S: AsRef<str>>(lines: &[S], host_network: bool) -> (Vec<u16>, V
     (reach.into_iter().collect(), local)
 }
 
+/// Serializes tests whose process-wide descriptor count must not be
+/// polluted by a concurrently running test (M2.6a review of the M2.5b
+/// fd-leak tolerance widening): the host-bound relay leak test holds
+/// this for its 64-connection burst, and the CRI image tests'
+/// loopback fake registry (`cri/image.rs`) holds it for its whole
+/// lifetime, so a registry listener/connection can never appear or
+/// disappear inside the ports test's before/after window. That keeps
+/// the leak bound at its original tight value instead of widening it
+/// to absorb unrelated parallel-test descriptors.
+#[cfg(test)]
+pub(crate) static FD_COUNT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -7745,6 +7757,13 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
 
         // 5. Burst of 64 host-closes-first connections returns open fd count to baseline.
         {
+            // Hold the shared fd-count lock for the whole measurement
+            // window: no loopback-registry test (cri/image.rs) can open
+            // or close descriptors in this process meanwhile, so the
+            // process-wide count below is attributable to these relays.
+            let _fd_guard = super::FD_COUNT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let srv = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = srv.local_addr().unwrap().port();
             let srv_t = std::thread::spawn(move || {
@@ -7782,13 +7801,14 @@ tcp4       0      0  *.53                   *.*                    LISTEN      1
             }
             srv_t.join().unwrap();
             let fd_after = open_fd_count_for_test();
-            // Allow jitter from parallel tests sharing this process: the
-            // CRI image pull tests (M2.5b) hold loopback registry sockets
-            // open across this window, which is process-wide fd counting.
-            // A leak from these 64 relays would still show: one fd per
-            // relay is +64, past this bound.
+            // Tight bound again (M2.6a): `FD_COUNT_TEST_LOCK` serializes
+            // the loopback-registry image tests out of this window, so
+            // the +32 widening from M2.5b is no longer needed. Small
+            // jitter (+4) from unrelated parallel tests opening and
+            // closing a transient descriptor is still allowed; a leak
+            // from these 64 relays would show as up to +64.
             assert!(
-                fd_after <= fd_before + 32,
+                fd_after <= fd_before + 4,
                 "open descriptors grew across 64 host-closes-first relays: before={fd_before}, after={fd_after}"
             );
         }

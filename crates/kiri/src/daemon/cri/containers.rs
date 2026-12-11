@@ -56,7 +56,7 @@ use crate::daemon::cri::mounts::{self, wire_text};
 use crate::daemon::cri::pod::{
     CniAttachmentRecord, CniAttachmentState, ContainerRecord, ImageRecord, MountRecord,
     OWNER_LABEL, OWNER_WORKLOAD, PodSandboxRecord, PodSandboxStore, StoreError, WORKLOAD_LABEL,
-    WORKLOAD_SANDBOX_LABEL, WorkloadState, new_cri_id, unix_ns,
+    WORKLOAD_SANDBOX_LABEL, WorkloadState, cri_log_path_for, new_cri_id, unix_ns,
 };
 use crate::daemon::engine::{
     Error as EngineError, Limits, RestartPolicy, Spec, Status as EngineStatus,
@@ -1413,6 +1413,23 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             .flatten()
     }
 
+    /// The active CRI log sink path for a workload's Engine container
+    /// (M2.6a), or `None` when no sink is active — no Engine container
+    /// yet, a legacy container whose retrofit was impossible, or a
+    /// non-CRI container. `ContainerStatus` advertises a kubelet log
+    /// path only when this returns `Some`.
+    pub(crate) async fn probe_cri_log_sink(
+        &self,
+        engine_container_id: Option<String>,
+    ) -> Option<String> {
+        let id = engine_container_id?;
+        let engine = self.engine();
+        tokio::task::spawn_blocking(move || engine.cri_log_sink_path(&id).ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// Persist one workload-record transition under a briefly-held store
     /// mutex, mapping store failures honestly.
     fn persist_workload_state(
@@ -1817,17 +1834,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let lock = self.sandbox_lock_for_container(&container_id).await?;
         let _guard = lock.lock().await;
 
-        let (sandbox_id, record, log_directory) = {
+        let (sandbox_id, record) = {
             let store = self
                 .pod_store()
                 .lock()
                 .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-            let (sandbox_id, record) = find_container(&store, &container_id)?;
-            let log_directory = store
-                .get(&sandbox_id)
-                .map(|s| s.log_directory.clone())
-                .unwrap_or_default();
-            (sandbox_id, record, log_directory)
+            find_container(&store, &container_id)?
         };
 
         // Terminal tombstones are invisible — never report a removed record.
@@ -1843,6 +1855,16 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             .probe_workload(record.engine_container_id.clone())
             .await;
         let state = container_wire_state(record.state, probe.map(|(status, _)| status));
+
+        // The kubelet log path is advertised only when an active CRI
+        // sink exists on the Engine container (M2.6a): pre-M2.5c
+        // containers are retrofitted at recovery, and any container
+        // still without a sink reports no path rather than a joined
+        // path whose file would never be written in CRI format.
+        let log_path = self
+            .probe_cri_log_sink(record.engine_container_id.clone())
+            .await
+            .unwrap_or_default();
 
         let mounts = record
             .mounts
@@ -1913,18 +1935,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     .collect(),
                 mounts,
                 // Kubelet reads this path directly (`GetContainerLogs`
-                // passes it to its log reader), so it is the absolute
-                // joined location the CRI tee writes — never the bare
-                // relative configured path. Legacy records without a
-                // log directory keep the relative form.
-                log_path: if log_directory.trim().is_empty() {
-                    record.log_path.clone()
-                } else {
-                    std::path::Path::new(&log_directory)
-                        .join(&record.log_path)
-                        .display()
-                        .to_string()
-                },
+                // passes it to its log reader), so it is the active
+                // CRI sink's absolute path — empty when there is no
+                // sink (M2.6a), never a constructed-but-unwritten path
+                // and never the bare relative configured path.
+                log_path,
                 resources: None,
                 image_id: record.image.image_id.clone(),
                 user: None,
@@ -1937,8 +1952,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// `ReopenContainerLog` (M2.5c) — after kubelet-side log rotation,
     /// forget the open CRI log file so the next record reopens the path
     /// (the new file rotation created). The Engine log itself is
-    /// untouched. A container still being created has no Engine log to
-    /// reopen (`FailedPrecondition`); a removed or unknown container is
+    /// untouched. A container still being created, or one with no
+    /// active CRI log sink (a legacy container that could not be
+    /// retrofitted, M2.6a), has no CRI log to reopen
+    /// (`FailedPrecondition`); a removed or unknown container is
     /// `NotFound`, an empty id `InvalidArgument`.
     pub(crate) async fn reopen_container_log(
         &self,
@@ -1973,6 +1990,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             .map_err(|e| Status::internal(format!("reopening container log failed: {e}")))?
             .map_err(|e| match e {
                 EngineError::NotFound(m) => Status::not_found(m),
+                EngineError::Conflict(m) => Status::failed_precondition(m),
                 other => Status::internal(format!("reopening container log failed: {other:?}")),
             })?;
         Ok(Response::new(ReopenContainerLogResponse {}))
@@ -2232,14 +2250,8 @@ fn build_spec(
     // path (`..` was rejected at validation, so this stays inside the
     // pod log directory). Empty only when the record carries no log
     // directory (legacy records) — then no tee is written.
-    let cri_log_path = if validated.log_directory.trim().is_empty() {
-        String::new()
-    } else {
-        std::path::Path::new(&validated.log_directory)
-            .join(&validated.log_path)
-            .display()
-            .to_string()
-    };
+    let cri_log_path =
+        cri_log_path_for(&validated.log_directory, &validated.log_path).unwrap_or_default();
 
     Ok(Spec {
         image: image.name.clone(),
@@ -5532,6 +5544,227 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Legacy CRI log retrofit (M2.6a) -------------------------------
+    //
+    // A workload created before `Spec.cri_log_path` existed persists
+    // with an empty path. Engine load therefore gave it no CRI sink,
+    // while ContainerStatus still constructed a kubelet log path from
+    // the durable records and ReopenContainerLog succeeded as a no-op.
+    // Recovery must retrofit the sink from the durable sandbox +
+    // workload records and persist it in the Engine spec; output from
+    // before the retrofit stays in the binary engine log (never
+    // presented as CRI format).
+
+    /// Builds the pre-M2.5c shape: an Engine container created from an
+    /// old-style spec (no `cri_log_path` field at all) plus the durable
+    /// sandbox/workload records a pre-M2.5c daemon would have left.
+    /// Returns the impl, the engine, the Engine container id and the
+    /// opaque CRI container id.
+    fn legacy_fixture(
+        root: &Path,
+        sandbox_id: &str,
+        log_directory: String,
+    ) -> (RuntimeServiceImpl, Arc<Engine>, String, String) {
+        let engine = boot_without_vm(root);
+        engine
+            .store
+            .put_image(workload_image("registry.k8s.io/test:1"))
+            .unwrap();
+        let pause_id = running_pause(&engine, sandbox_id, "none");
+        let svc = test_impl(root, engine.clone());
+
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "registry.k8s.io/test:1", "image_id": "sha256:config",
+            "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false,
+            "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        assert!(
+            spec.cri_log_path.is_empty(),
+            "an old-style persisted spec has no CRI log path"
+        );
+        let engine_id = engine
+            .create(
+                Some("legacy-app".into()),
+                spec,
+                &workload_image("registry.k8s.io/test:1"),
+            )
+            .unwrap();
+        assert_eq!(
+            engine.cri_log_sink_path(&engine_id).unwrap(),
+            None,
+            "a pre-M2.5c container starts with no CRI sink"
+        );
+
+        let container_id = "legacycri0000000000000001".to_string();
+        let mut record = ready_record(sandbox_id, Some(pause_id), RecordState::Ready);
+        record.log_directory = log_directory;
+        record.workload_containers = vec![CR {
+            container_id: container_id.clone(),
+            engine_container_id: Some(engine_id.clone()),
+            metadata_name: "app".into(),
+            metadata_attempt: 0,
+            image: ImageRecord {
+                image: "registry.k8s.io/test:1".into(),
+                image_ref: "registry.k8s.io/test@sha256:index".into(),
+                image_id: "sha256:config".into(),
+                annotations: BTreeMap::new(),
+            },
+            labels: BTreeMap::from([("app".into(), "web".into())]),
+            annotations: BTreeMap::new(),
+            log_path: "app/0.log".into(),
+            mounts: Vec::new(),
+            state: WorkloadState::Created,
+            created_ns: 1,
+            started_ns: None,
+            finished_ns: None,
+            exit_code: 0,
+        }];
+        persist(&svc, record);
+        (svc, engine, engine_id, container_id)
+    }
+
+    #[tokio::test]
+    async fn legacy_container_without_cri_log_path_is_retrofitted_on_recovery() {
+        let root = fixture_root("legacy-cri-log");
+        let log_directory = root
+            .join("pods")
+            .join("default_legacy_uid")
+            .display()
+            .to_string();
+        let joined = format!("{log_directory}/app/0.log");
+        let (svc, engine, engine_id, container_id) =
+            legacy_fixture(&root, "legacy-sandbox", log_directory);
+
+        // Before recovery: no sink, so no kubelet log path is
+        // advertised and reopening is not a fabricated success.
+        let status = svc
+            .container_status(ContainerStatusRequest {
+                container_id: container_id.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(
+            status.log_path, "",
+            "no CRI sink -> no kubelet log path advertised"
+        );
+        let err = svc
+            .reopen_container_log(ReopenContainerLogRequest {
+                container_id: container_id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+
+        // Recovery (the production boot pass in `serve_until_shutdown`).
+        let diagnostics = {
+            let mut store = svc
+                .pod_store()
+                .lock()
+                .map_err(|e| panic!("store probe failed: {e}"))
+                .unwrap();
+            store.recover(&engine)
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("retrofitted CRI log sink")),
+            "recovery reports the retrofit: {diagnostics:?}"
+        );
+
+        // The path is persisted in the Engine spec (so the next restart
+        // loads it directly), the sink is active, and its file exists.
+        assert_eq!(
+            engine
+                .with(&engine_id, |c| c.spec.cri_log_path.clone())
+                .unwrap(),
+            joined
+        );
+        assert_eq!(
+            engine.cri_log_sink_path(&engine_id).unwrap(),
+            Some(joined.clone())
+        );
+        assert!(Path::new(&joined).exists(), "retrofit creates the CRI file");
+        let persisted = fs::read_to_string(root.join("containers.json")).unwrap();
+        assert!(
+            persisted.contains(&joined),
+            "retrofit persisted to containers.json: {persisted}"
+        );
+
+        // Status now advertises the real sink path and reopen succeeds.
+        let status = svc
+            .container_status(ContainerStatusRequest {
+                container_id: container_id.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.log_path, joined);
+        svc.reopen_container_log(ReopenContainerLogRequest { container_id })
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn legacy_container_without_log_directory_reports_no_log_path() {
+        let root = fixture_root("legacy-cri-log-nodir");
+        // No durable log directory: no path can be reconstructed, so
+        // recovery installs no sink and status/reopen stay honest.
+        let (svc, engine, engine_id, container_id) =
+            legacy_fixture(&root, "legacy-nodir-sandbox", String::new());
+
+        let diagnostics = {
+            let mut store = svc
+                .pod_store()
+                .lock()
+                .map_err(|e| panic!("store probe failed: {e}"))
+                .unwrap();
+            store.recover(&engine)
+        };
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("no CRI sink installed")),
+            "recovery reports the missing sink: {diagnostics:?}"
+        );
+        assert_eq!(
+            engine
+                .with(&engine_id, |c| c.spec.cri_log_path.clone())
+                .unwrap(),
+            "",
+            "nothing is persisted when no path can be reconstructed"
+        );
+        assert_eq!(engine.cri_log_sink_path(&engine_id).unwrap(), None);
+
+        let status = svc
+            .container_status(ContainerStatusRequest {
+                container_id: container_id.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.log_path, "", "no sink -> no advertised log path");
+        let err = svc
+            .reopen_container_log(ReopenContainerLogRequest { container_id })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1419,6 +1419,13 @@ mod tests {
     }
 
     struct FakeRegistry {
+        // Held for the registry's whole lifetime (M2.6a): serializes
+        // against the ports relay fd-leak test's measurement window
+        // (`daemon/ports.rs::FD_COUNT_TEST_LOCK`) so this listener and
+        // its connections never pollute that process-wide fd count.
+        // Also serializes concurrent fake-registry tests with each
+        // other, which is intentional and harmless.
+        _fd_guard: std::sync::MutexGuard<'static, ()>,
         host: String,
         seen: Arc<Mutex<Vec<String>>>,
         manifest_hits: Arc<std::sync::atomic::AtomicUsize>,
@@ -1439,6 +1446,11 @@ mod tests {
     /// Basic-auth token endpoint (`me`/`secret` → token `tok123`).
     fn fake_registry(require_auth: bool) -> FakeRegistry {
         use std::io::{Read as _, Write as _};
+        // Acquired before the listener binds; released when the
+        // returned `FakeRegistry` drops (see `_fd_guard`).
+        let fd_guard = crate::daemon::ports::FD_COUNT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut tb = tar::Builder::new(Vec::new());
         let mut header = tar::Header::new_ustar();
         header.set_size(b"hello cri\n".len() as u64);
@@ -1582,6 +1594,7 @@ mod tests {
             }
         });
         FakeRegistry {
+            _fd_guard: fd_guard,
             host,
             seen,
             manifest_hits: hits,
