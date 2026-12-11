@@ -1,9 +1,11 @@
 //! Native Kubernetes CRI v1 gRPC server (`daemon/cri/`).
 //!
-//! M2.2 + M2.3a + M2.3b + M2.3c scope — **gRPC foundation, the durable
+//! M2.2 + M2.3a + M2.3b + M2.3c + M2.3d scope — **gRPC foundation, the durable
 //! sandbox persistence/recovery foundation, the five PodSandbox lifecycle
-//! RPCs and the six workload-container lifecycle RPCs**. The two CRI
-//! services are registered on a dedicated Tokio thread (`server.rs`).
+//! RPCs, the six workload-container lifecycle RPCs, and CRI mount-option
+//! translation/enforcement** (`mounts.rs`; `RuntimeFeatures.mount_options`
+//! is advertised). The two CRI services are registered on a dedicated
+//! Tokio thread (`server.rs`).
 //! Implemented: the three lightweight RPCs
 //! (`RuntimeService/Version`, `RuntimeService/RuntimeConfig`,
 //! `RuntimeService/Status`), the five PodSandbox lifecycle RPCs
@@ -11,8 +13,7 @@
 //! `PodSandboxStatus`, `ListPodSandbox`) and the six workload-container
 //! RPCs (`CreateContainer`, `StartContainer`, `StopContainer`,
 //! `RemoveContainer`, `ContainerStatus`, `ListContainers`). Everything else
-//! returns `tonic::Status::unimplemented`, and `mount_options` remains
-//! unadvertised (`mount_options: false`). No CNI, no image operations.
+//! returns `tonic::Status::unimplemented`. No CNI, no image operations.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
@@ -75,6 +76,7 @@ pub(crate) mod containers;
 pub(crate) mod generated;
 pub(crate) mod image;
 pub(crate) mod lifecycle;
+pub(crate) mod mounts;
 pub(crate) mod pod;
 pub(crate) mod runtime;
 pub(crate) mod server;

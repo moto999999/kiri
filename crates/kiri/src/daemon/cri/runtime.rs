@@ -244,13 +244,16 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
             features: Some(RuntimeFeatures {
                 supplemental_groups_policy: false,
                 user_namespaces_host_network: false,
-                // Not advertised yet: the CRI Mount -> Engine translation
-                // (CRI `Mount.mount_options` words -> Kiri mount options) is
-                // not implemented. The Docker-side `volumes::mount_options`
-                // path does not prove CRI support — the CRI CreateContainer
-                // path does not touch it yet. The translation lands at
-                // M2.3d; only then may this be advertised as true.
-                mount_options: false,
+                // Advertised since M2.3d: the CRI CreateContainer path
+                // translates `Mount.mount_options` (`cri/mounts.rs`) into
+                // Engine mount-line flags, and the Linux agent enforces
+                // them on the real bind-mount remount (`noexec`/`nodev`/
+                // `nosuid` via `mount_setattr`/remount in
+                // `kiri-init`'s `apply_mount_labeled`; a failed enforcement
+                // fails the start). Proven by the agent's user-namespace
+                // enforcement test asserting kernel mountinfo + a refused
+                // exec on a `noexec` bind.
+                mount_options: true,
             }),
         }))
     }
@@ -444,17 +447,19 @@ mod tests {
         let feats = got.features.as_ref().unwrap();
         assert!(!feats.supplemental_groups_policy);
         assert!(!feats.user_namespaces_host_network);
-        // Not advertised until the CRI Mount -> Engine translation
-        // (Mount.mount_options) is implemented and tested — see M2.3.
-        assert!(!feats.mount_options);
+        // Advertised since M2.3d: translation + agent enforcement are
+        // implemented and tested (see `cri/mounts.rs` and the agent's
+        // bind-flag enforcement test).
+        assert!(feats.mount_options);
     }
 
     #[tokio::test]
-    async fn status_does_not_advertise_mount_options_yet() {
-        // `mount_options` is a capability: Kiri must only advertise it once
+    async fn status_advertises_mount_options() {
+        // `mount_options` is a capability: Kiri advertises it only because
         // the CRI CreateContainer path actually applies the requested OCI
-        // words (noexec/nodev/nosuid) to container mounts. M2.3 implements
-        // that translation and only then may the capability be advertised.
+        // words (noexec/nodev/nosuid) to container mounts — translation in
+        // `cri/mounts.rs`, enforcement by the Linux agent's bind remount
+        // (proven against real kernel mounts in `kiri-init` tests).
         let (root, engine) = engine_fixture("mount-options-capability");
         let svc = test_impl(&root, engine);
         let resp = svc
@@ -463,7 +468,7 @@ mod tests {
             .unwrap();
         let got = resp.get_ref();
         let feats = got.features.as_ref().unwrap();
-        assert!(!feats.mount_options);
+        assert!(feats.mount_options);
     }
 
     #[tokio::test]

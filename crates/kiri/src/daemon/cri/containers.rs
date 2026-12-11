@@ -52,6 +52,7 @@ use tonic::{Response, Status};
 
 use crate::daemon::cri::generated::runtime_v1::security_profile::ProfileType;
 use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::cri::mounts::{self, wire_text};
 use crate::daemon::cri::pod::{
     ContainerRecord, ImageRecord, MountRecord, OWNER_LABEL, OWNER_WORKLOAD, PodSandboxRecord,
     PodSandboxStore, StoreError, WORKLOAD_LABEL, WORKLOAD_SANDBOX_LABEL, WorkloadState, new_cri_id,
@@ -173,23 +174,6 @@ fn cpu_weight(shares: u64) -> u32 {
     let l = (shares as f64).log2();
     let w = 10f64.powf((l * l + 125.0 * l) / 612.0 - 7.0 / 34.0);
     ((w * 1e9).round() / 1e9).ceil() as u32
-}
-
-/// Rejects a tab/newline/CR/NUL in a mount source/target (the Engine's
-/// mount line format is `source\ttarget\tflags`).
-fn wire_text(what: &str, s: &str) -> Result<(), Status> {
-    let Some(b) = s.bytes().find(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0)) else {
-        return Ok(());
-    };
-    let named = match b {
-        b'\t' => "a tab",
-        b'\n' => "a newline",
-        b'\r' => "a carriage return",
-        _ => "NUL",
-    };
-    Err(Status::invalid_argument(format!(
-        "invalid {what} {s:?}: {named} is not allowed"
-    )))
 }
 
 /// Engine `valid_container_name` semantics: first byte alnum; all bytes
@@ -479,78 +463,14 @@ fn validate_container_config(
         envs.push((key, value));
     }
 
-    // 7. Mounts — HostPath bind only. Every unsupported shape rejected.
-    let mut mounts = Vec::new();
-    for mount in &config.mounts {
-        if mount.image.is_some() {
-            return Err(Status::unimplemented(
-                "image-based mounts are not supported at M2.3c",
-            ));
-        }
-        if !mount.image_sub_path.trim().is_empty() {
-            return Err(Status::unimplemented(
-                "image_sub_path mounts are not supported at M2.3c",
-            ));
-        }
-        if mount.selinux_relabel {
-            return Err(Status::unimplemented(
-                "selinux_relabel mounts are not supported at M2.3c",
-            ));
-        }
-        if MountPropagation::try_from(mount.propagation)
-            .map(|p| p as i32)
-            .ok()
-            != Some(0)
-        {
-            // propagation 0 = PRIVATE; any other value is rejected. `try_from`
-            // fails on an unknown wire value, which also rejects.
-            return Err(Status::unimplemented(format!(
-                "mount propagation {prop:?} is not supported at M2.3c",
-                prop = MountPropagation::try_from(mount.propagation).ok()
-            )));
-        }
-        if !mount.uid_mappings.is_empty() || !mount.gid_mappings.is_empty() {
-            return Err(Status::unimplemented(
-                "uid/gid mapping mounts are not supported at M2.3c",
-            ));
-        }
-        if mount.recursive_read_only {
-            return Err(Status::unimplemented(
-                "recursive_read_only mounts are not supported at M2.3c",
-            ));
-        }
-        if !mount.mount_options.is_empty() {
-            return Err(Status::unimplemented(
-                "mount_options are not supported at M2.3c (mount-option translation is M2.3d)",
-            ));
-        }
-        let target = mount.container_path.trim().to_string();
-        if target.is_empty() {
-            return Err(Status::invalid_argument("mount container_path is required"));
-        }
-        if !target.starts_with('/') {
-            return Err(Status::invalid_argument(format!(
-                "mount container_path {target:?} must be absolute"
-            )));
-        }
-        wire_text("mount target", &target)?;
-        let source = mount.host_path.trim().to_string();
-        if source.is_empty() {
-            return Err(Status::invalid_argument("mount host_path is required"));
-        }
-        if !source.starts_with('/') {
-            return Err(Status::invalid_argument(format!(
-                "mount host_path {source:?} must be absolute"
-            )));
-        }
-        wire_text("mount source", &source)?;
-        mounts.push(MountRecord {
-            container_path: target,
-            host_path: source,
-            readonly: mount.readonly,
-            mount_options: Vec::new(),
-        });
-    }
+    // 7. Mounts — HostPath binds with M2.3d mount-option translation
+    // (`cri/mounts.rs`): HostPath source/destination, the readonly/writable
+    // contract and the OCI `noexec`/`nodev`/`nosuid` trio. Every other
+    // shape (image/image_sub_path/selinux_relabel/recursive_read_only/
+    // uid/gid mappings/non-PRIVATE propagation/unknown or contradictory
+    // words/duplicate destinations) is rejected honestly — never silently
+    // ignored.
+    let mounts = mounts::translate_mounts(&config.mounts)?;
 
     // 8. Labels / annotations — plain maps (unchanged).
     let labels = config
@@ -2199,11 +2119,16 @@ fn build_spec(
         IpcMode::Private => serde_json::json!({}),
     };
 
-    let mounts = validated
+    // Mount flags from the validated record: `ro` for the readonly
+    // contract plus the `noexec`/`nodev`/`nosuid` trio in first-occurrence
+    // order (`cri/mounts.rs` — only flags Kiri actually enforces are
+    // serialized; the positive words are Linux defaults and serialize as
+    // no flag).
+    let mount_lines = validated
         .mounts
         .iter()
         .map(|m| {
-            let flags = if m.readonly { "ro" } else { "" };
+            let flags = mounts::engine_flags(m);
             format!("{}\t{}\t{}", m.host_path, m.container_path, flags)
         })
         .collect::<Vec<_>>();
@@ -2243,7 +2168,7 @@ fn build_spec(
             name: "no".into(),
             max_retries: 0,
         },
-        mounts,
+        mounts: mount_lines,
         privileged: validated.privileged,
         limits: validated.limits.clone(),
         caps: validated.caps,
@@ -2607,6 +2532,174 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2.3d1 — the mount translation path, exercised end to end through the
+    /// real CRI -> durable record -> Engine path:
+    /// - the durable record carries the validated, deduped MountRecord;
+    /// - the Engine spec line serializes exactly the enforced flags
+    ///   (`ro` + the `noexec`/`nodev`/`nosuid` trio in first-occurrence
+    ///   order; no other words serialize);
+    /// - ContainerStatus reports the same validated mounts.
+    #[tokio::test]
+    async fn create_container_mount_options_translate_through_engine_spec() {
+        let root = fixture_root("create-mounts-engine");
+        let (svc, engine) = ready_fixture(&root, "create-mounts-engine-sandbox");
+
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.mounts = vec![Mount {
+            container_path: "/data".into(),
+            host_path: "/host/data".into(),
+            readonly: true,
+            mount_options: vec!["noexec".into(), "nodev".into(), "nosuid".into()],
+            ..Default::default()
+        }];
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "create-mounts-engine-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        let container_id = resp.get_ref().container_id.clone();
+
+        // Durable record: validated, readonly, deduped options.
+        let record = record_of(&svc, "create-mounts-engine-sandbox");
+        let record = record.workload_containers.first().cloned().unwrap();
+        assert_eq!(record.mounts.len(), 1);
+        let record_mount = &record.mounts[0];
+        assert_eq!(record_mount.container_path, "/data");
+        assert_eq!(record_mount.host_path, "/host/data");
+        assert!(record_mount.readonly);
+        assert_eq!(
+            record_mount.mount_options,
+            vec!["noexec", "nodev", "nosuid"]
+        );
+
+        // Engine spec line: `ro` + the enforced flags, first-occurrence
+        // order — and nothing else.
+        let engine_id = record.engine_container_id.as_ref().unwrap();
+        let spec = engine.with(engine_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(spec.mounts.len(), 1, "{spec:?}");
+        assert_eq!(spec.mounts[0], "/host/data\t/data\tro,noexec,nodev,nosuid");
+
+        // ContainerStatus reports the same validated mounts.
+        let status = svc
+            .container_status(ContainerStatusRequest {
+                container_id: container_id.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap();
+        let status = status.get_ref();
+        let status = status.status.as_ref().unwrap();
+        let mount = status.mounts.first().unwrap();
+        assert_eq!(mount.container_path, "/data");
+        assert_eq!(mount.host_path, "/host/data");
+        assert!(mount.readonly);
+        assert_eq!(mount.mount_options, vec!["noexec", "nodev", "nosuid"]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.3d1 — writable bind mounts: the Engine line carries only the
+    /// enforced negative flags (positive words are Linux defaults and
+    /// serialize as no flag).
+    #[tokio::test]
+    async fn create_container_mount_options_serializes_only_enforced_flags() {
+        let root = fixture_root("create-mounts-flags");
+        let (svc, engine) = ready_fixture(&root, "create-mounts-flags-sandbox");
+
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.mounts = vec![Mount {
+            container_path: "/data".into(),
+            host_path: "/host/data".into(),
+            mount_options: vec!["noexec".into()],
+            ..Default::default()
+        }];
+        let _ = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "create-mounts-flags-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+
+        let record = record_of(&svc, "create-mounts-flags-sandbox");
+        let record = record.workload_containers.first().cloned().unwrap();
+        assert_eq!(record.mounts.len(), 1);
+        assert!(!record.mounts[0].readonly);
+        assert_eq!(record.mounts[0].mount_options, vec!["noexec"]);
+
+        let engine_id = record.engine_container_id.as_ref().unwrap();
+        let spec = engine.with(engine_id, |c| c.spec.clone()).unwrap();
+        assert_eq!(spec.mounts.len(), 1, "{spec:?}");
+        assert_eq!(spec.mounts[0], "/host/data\t/data\tnoexec");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.3d1 — contradictory mount-option pairs are rejected honestly
+    /// (never silently resolved into a weaker mount).
+    #[tokio::test]
+    async fn create_container_contradictory_mount_options_rejected() {
+        let root = fixture_root("create-mounts-contradictory");
+        let (svc, _engine) = ready_fixture(&root, "create-mounts-contradictory-sandbox");
+
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.mounts = vec![Mount {
+            container_path: "/data".into(),
+            host_path: "/host/data".into(),
+            mount_options: vec!["noexec".into(), "exec".into()],
+            ..Default::default()
+        }];
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "create-mounts-contradictory-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("contradictory"), "{}", err.message());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.3d1 — duplicate mount destinations are rejected at the boundary.
+    #[tokio::test]
+    async fn create_container_duplicate_mount_destinations_rejected() {
+        let root = fixture_root("create-mounts-duplicate");
+        let (svc, _engine) = ready_fixture(&root, "create-mounts-duplicate-sandbox");
+
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.mounts = vec![
+            Mount {
+                container_path: "/data".into(),
+                host_path: "/host/a".into(),
+                ..Default::default()
+            },
+            Mount {
+                container_path: "/data/".into(),
+                host_path: "/host/b".into(),
+                ..Default::default()
+            },
+        ];
+        let err = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "create-mounts-duplicate-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("duplicate"), "{}", err.message());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn create_missing_image_not_found_leaves_no_record_and_no_engine_container() {
         let root = fixture_root("create-missing-image");
@@ -2795,12 +2888,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
 
-        // Mount options — unimplemented (mount-option translation is M2.3d).
+        // Unknown mount-option words — rejected honestly (M2.3d translation
+        // supports only the OCI trio + the readonly/writable contract).
         let mut config = valid_config("registry.k8s.io/test:1");
         config.mounts = vec![Mount {
             container_path: "/data".into(),
             host_path: "/host/data".into(),
-            mount_options: vec!["rw".into()],
+            mount_options: vec!["size=64m".into()],
             ..Default::default()
         }];
         let err = svc
@@ -2811,8 +2905,8 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
-        assert!(err.message().contains("mount"), "{}", err.message());
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        assert!(err.message().contains("mount option"), "{}", err.message());
 
         // stdin_once — unimplemented.
         let mut config = valid_config("registry.k8s.io/test:1");

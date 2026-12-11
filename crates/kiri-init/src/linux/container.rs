@@ -2270,6 +2270,12 @@ pub(super) struct Mount {
     tmpfs_opts: Option<CString>,
     /// tmpfs mount flags (`noexec`, `nosuid`, `nodev`, `ro`).
     tmpfs_flags: libc::c_ulong,
+    /// Extra `mount(2)` flags for a bind mount's remount (`MS_NOEXEC`,
+    /// `MS_NODEV`, `MS_NOSUID`), from the mount line's flag words. Zero for
+    /// tmpfs mounts (they carry `tmpfs_flags` instead). Applied by remount
+    /// after the bind; a failed remount fails the start rather than leaving
+    /// a silently weaker mount.
+    bind_flags: libc::c_ulong,
     /// Loopback ext4 volume mount acquired for this container (released on stop).
     loop_mount: Option<String>,
 }
@@ -2556,7 +2562,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, bind_flags: 0, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2621,6 +2627,25 @@ fn parse_mount_lines_opts<'a>(
                 }
             };
             let copy_up = subpath.is_none() && flags.contains(&"copyup");
+            // The security trio on a bind mount, enforced by remount in
+            // `apply_mount_labeled`. A word and its opposite together are
+            // contradictory — refuse rather than pick one silently.
+            let mut bind_flags = 0 as libc::c_ulong;
+            for (word, opposite, flag) in [
+                ("noexec", "exec", libc::MS_NOEXEC),
+                ("nodev", "dev", libc::MS_NODEV),
+                ("nosuid", "suid", libc::MS_NOSUID),
+            ] {
+                if flags.contains(&word) && flags.contains(&opposite) {
+                    if let Some(path) = &loop_mount {
+                        super::volmount::release_loop(path);
+                    }
+                    return Err(bad());
+                }
+                if flags.contains(&word) {
+                    bind_flags |= flag;
+                }
+            }
             out.push(Mount {
                 source: Some(source),
                 within,
@@ -2632,6 +2657,7 @@ fn parse_mount_lines_opts<'a>(
                 relabel,
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
+                bind_flags,
                 loop_mount,
             });
         }
@@ -3006,16 +3032,28 @@ fn mount_opts_flags(opts: &str) -> libc::c_ulong {
     f
 }
 
-fn remount_single(target: &CStr, extra_flags: libc::c_ulong, mountinfo_opts: Option<&str>) -> io::Result<()> {
-    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | extra_flags;
+fn remount_single(target: &CStr, extra_flags: libc::c_ulong, mountinfo_opts: Option<&str>, readonly: bool) -> io::Result<()> {
+    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | extra_flags;
+    if readonly {
+        flags |= libc::MS_RDONLY;
+    }
     if let Some(opts) = mountinfo_opts {
         flags |= mount_opts_flags(opts);
+        // Not forcing read-only must not clear an inherited one: a writable
+        // bind over a read-only source stays read-only, exactly as the
+        // `mount_setattr` path (which only sets attributes) leaves it.
+        if !readonly && opts.split(',').any(|w| w == "ro") {
+            flags |= libc::MS_RDONLY;
+        }
     } else {
         // SAFETY: `statvfs` is plain zero-initialized data and `target` is NUL-terminated.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `target` is valid and `st` is writable.
         if unsafe { libc::statvfs(target.as_ptr(), &mut st) } == 0 {
             flags |= (st.f_flag & (libc::ST_NOSUID | libc::ST_NODEV | libc::ST_NOEXEC)) as libc::c_ulong;
+            if !readonly && st.f_flag & libc::ST_RDONLY != 0 {
+                flags |= libc::MS_RDONLY;
+            }
         }
     }
     sys::mount(c"none", target, c"none", flags, None)
@@ -3026,6 +3064,14 @@ fn remount_single(target: &CStr, extra_flags: libc::c_ulong, mountinfo_opts: Opt
 /// `mount_setattr` is unavailable (`ENOSYS`/seccomp) because Linux ignores
 /// `MS_REC` on `MS_BIND | MS_REMOUNT`.
 fn remount_ro_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulong) -> io::Result<()> {
+    remount_recursive(target, attr_set, remount_flags, true)
+}
+
+/// [`remount_ro_recursive`] without forcing read-only: sets exactly
+/// `attr_set`/`remount_flags` (a bind mount's requested security flags),
+/// preserving each submount's existing options. Used for writable binds
+/// carrying `noexec`/`nodev`/`nosuid`.
+fn remount_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulong, readonly: bool) -> io::Result<()> {
     if sys::mount_setattr_recursive(target, attr_set).is_ok() {
         return Ok(());
     }
@@ -3039,12 +3085,33 @@ fn remount_ro_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulo
             remounted_target = true;
         }
         let mp = sys::cstr(&entry.mount_point)?;
-        remount_single(&mp, remount_flags, Some(&entry.options))?;
+        remount_single(&mp, remount_flags, Some(&entry.options), readonly)?;
     }
     if !remounted_target {
-        remount_single(target, remount_flags, None)?;
+        remount_single(target, remount_flags, None, readonly)?;
     }
     Ok(())
+}
+
+/// A bind mount's `mount_setattr` attributes and `MS_BIND | MS_REMOUNT`
+/// flags for its requested security flags plus its readonly contract.
+fn bind_remount_attrs(bind_flags: libc::c_ulong, ro: bool) -> (u64, libc::c_ulong) {
+    let mut attrs = 0u64;
+    if bind_flags & libc::MS_NOEXEC != 0 {
+        attrs |= sys::MOUNT_ATTR_NOEXEC;
+    }
+    if bind_flags & libc::MS_NODEV != 0 {
+        attrs |= sys::MOUNT_ATTR_NODEV;
+    }
+    if bind_flags & libc::MS_NOSUID != 0 {
+        attrs |= sys::MOUNT_ATTR_NOSUID;
+    }
+    let mut flags = bind_flags;
+    if ro {
+        attrs |= sys::MOUNT_ATTR_RDONLY;
+        flags |= libc::MS_RDONLY;
+    }
+    (attrs, flags)
 }
 
 /// Ensures any cgroup v1/v2 mount exposed at or beneath `t` after a bind mount
@@ -3102,6 +3169,16 @@ pub(super) fn apply_mount_labeled(
                 let proc_path = at.proc_path();
                 if sys::is_cgroup(Path::new(std::ffi::OsStr::from_bytes(proc_path.to_bytes()))) {
                     remount_ro_recursive(&proc_path, CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)?;
+                }
+            }
+        } else if m.bind_flags != 0 {
+            // Privileged + writable, but the mount line asked for security
+            // flags: apply them, or the start fails — never silently weaker.
+            if let Ok(at) = inroot::open(root, Path::new("sys/fs/cgroup"), Last::Exists) {
+                let proc_path = at.proc_path();
+                if sys::is_cgroup(Path::new(std::ffi::OsStr::from_bytes(proc_path.to_bytes()))) {
+                    let (attrs, flags) = bind_remount_attrs(m.bind_flags, false);
+                    remount_recursive(&proc_path, attrs, flags, false)?;
                 }
             }
         }
@@ -3175,16 +3252,19 @@ pub(super) fn apply_mount_labeled(
         None => src_path,
     };
     let cgroup_src = !privileged && is_cgroup_source(check_src);
-    if m.ro || cgroup_src {
+    if m.ro || cgroup_src || m.bind_flags != 0 {
         // The descriptor is the directory under the new mount; look again
-        // to reach the mount itself.
+        // to reach the mount itself. A cgroup source is forced fully
+        // read-only; any other mount takes its readonly contract plus its
+        // requested security flags. A failed remount fails the start:
+        // the container never runs on a silently weaker mount.
         let at = inroot::open(root, t, Last::Exists)?;
-        let (attrs, flags) = if cgroup_src {
-            (CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)
+        if cgroup_src {
+            remount_ro_recursive(&at.proc_path(), CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)?;
         } else {
-            (sys::MOUNT_ATTR_RDONLY, libc::MS_RDONLY)
-        };
-        remount_ro_recursive(&at.proc_path(), attrs, flags)?;
+            let (attrs, flags) = bind_remount_attrs(m.bind_flags, m.ro);
+            remount_recursive(&at.proc_path(), attrs, flags, m.ro)?;
+        }
     }
     if !privileged {
         harden_cgroup_mounts(root, t)?;
@@ -6084,7 +6164,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, bind_flags: 0, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -6859,4 +6939,160 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
+    /// The bind security trio parses into `bind_flags` (enforced by remount
+    /// in `apply_mount_labeled`); contradictory pairs are refused, and a
+    /// plain mount line carries no bind flags (Docker behaviour unchanged).
+    #[test]
+    fn parse_mount_lines_carries_bind_security_flags_and_rejects_contradictions() {
+        let dir = std::env::temp_dir().join(format!("kiri-init-mount-bindflags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let parsed = super::parse_mount_lines([format!("{}\t/data\tnoexec,nodev,nosuid", a.display()).as_str()].into_iter()).unwrap();
+        assert_eq!(parsed[0].bind_flags, libc::MS_NOEXEC | libc::MS_NODEV | libc::MS_NOSUID);
+        assert!(!parsed[0].ro);
+
+        let parsed = super::parse_mount_lines([format!("{}\t/data\tro,noexec", a.display()).as_str()].into_iter()).unwrap();
+        assert!(parsed[0].ro);
+        assert_eq!(parsed[0].bind_flags, libc::MS_NOEXEC);
+
+        let parsed = super::parse_mount_lines([format!("{}\t/data\tro", a.display()).as_str()].into_iter()).unwrap();
+        assert!(parsed[0].ro);
+        assert_eq!(parsed[0].bind_flags, 0);
+
+        for bad in ["noexec,exec", "nodev,dev", "nosuid,suid"] {
+            let line = format!("{}\t/data\t{bad}", a.display());
+            assert!(super::parse_mount_lines([line.as_str()].into_iter()).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_remount_attrs_map_security_flags_and_readonly() {
+        let (attrs, flags) = super::bind_remount_attrs(libc::MS_NOEXEC | libc::MS_NODEV, true);
+        assert_eq!(attrs, super::sys::MOUNT_ATTR_RDONLY | super::sys::MOUNT_ATTR_NOEXEC | super::sys::MOUNT_ATTR_NODEV);
+        assert_eq!(flags, libc::MS_RDONLY | libc::MS_NOEXEC | libc::MS_NODEV);
+        let (attrs, flags) = super::bind_remount_attrs(libc::MS_NOSUID, false);
+        assert_eq!(attrs, super::sys::MOUNT_ATTR_NOSUID);
+        assert_eq!(flags, libc::MS_NOSUID);
+    }
+
+    /// M2.3d enforcement proof: real bind mounts through the agent's own
+    /// `parse_mount_lines` + `apply_mount_labeled`, inside a throwaway user
+    /// + mount namespace (the CLI test pattern from `layers`). The kernel's
+    /// mountinfo and an actual exec/write attempt are the evidence — not
+    /// the flags we asked for.
+    #[test]
+    fn bind_mount_security_flags_are_enforced() {
+        const INSIDE: &str = "KIRI_TEST_BIND_FLAGS_IN_USERNS";
+        if std::env::var_os(INSIDE).is_some() {
+            bind_flags_enforcement_inside();
+            return;
+        }
+        // Built before the fork: the child only makes system calls.
+        // SAFETY: plain getters.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let uid_map = format!("0 {uid} 1");
+        let gid_map = format!("0 {gid} 1");
+        let module = module_path!();
+        let name = format!("{}::bind_mount_security_flags_are_enforced", &module[module.find("::").unwrap() + 2..]);
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([name.as_str(), "--exact", "--nocapture", "--test-threads=1"]).env(INSIDE, "1");
+        // SAFETY: between fork and exec only unshare, open, write and close.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                let write = |path: &std::ffi::CStr, data: &[u8]| -> Result<(), std::io::Error> {
+                    let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let n = libc::write(fd, data.as_ptr().cast(), data.len());
+                    let e = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    if n != data.len() as isize {
+                        return Err(e);
+                    }
+                    Ok(())
+                };
+                if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                write(c"/proc/self/setgroups", b"deny")?;
+                write(c"/proc/self/uid_map", uid_map.as_bytes())?;
+                write(c"/proc/self/gid_map", gid_map.as_bytes())
+            });
+        }
+        let status = match cmd.status() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipped: no user namespace can be made here: {e}");
+                return;
+            }
+        };
+        assert!(status.success(), "bind flag enforcement inside a user namespace failed: {status}");
+    }
+
+    fn bind_flags_enforcement_inside() {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("kiri-bindflags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("src");
+        let rootfs = dir.join("rootfs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&rootfs).unwrap();
+        std::fs::write(src.join("run.sh"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(src.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = std::fs::File::open(&rootfs).unwrap();
+        let mount = |target: &str, words: &str| {
+            let line = format!("{}\t{target}\t{words}", src.display());
+            let (mounts, _) = super::parse_mount_lines_opts([line.as_str()].into_iter(), false).unwrap();
+            assert_eq!(mounts.len(), 1);
+            super::apply_mount(root.as_fd(), None, &mounts[0], false).unwrap();
+            rootfs.join(target.trim_start_matches('/'))
+        };
+        let options_of = |mounted: &std::path::Path| -> String {
+            let info = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+            let real = std::fs::canonicalize(mounted).unwrap();
+            for line in info.lines() {
+                let mut fields = line.splitn(10, ' ');
+                let mp = fields.nth(4).unwrap();
+                if std::path::Path::new(mp) == real.as_path() {
+                    // Super options are the last field; per-mount options the sixth.
+                    let opts: Vec<&str> = line.split(" - ").next().unwrap().split(' ').collect();
+                    return opts[5].to_owned();
+                }
+            }
+            panic!("no mountinfo entry for {mounted:?}");
+        };
+
+        // Writable + the trio: enforced, still writable, exec refused.
+        let data = mount("/data", "noexec,nodev,nosuid");
+        let opts = options_of(&data);
+        for word in ["noexec", "nodev", "nosuid"] {
+            assert!(opts.split(',').any(|w| w == word), "{word} missing from {opts}");
+        }
+        assert!(opts.split(',').any(|w| w == "rw"), "writable bind went ro: {opts}");
+        std::fs::write(data.join("written"), b"x").unwrap();
+        let exec = std::process::Command::new(data.join("run.sh")).status();
+        assert_eq!(exec.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied, "noexec mount executed a file");
+
+        // Read-only + noexec: both enforced; writes refused.
+        let ro_data = mount("/rodata", "ro,noexec");
+        let opts = options_of(&ro_data);
+        assert!(opts.split(',').any(|w| w == "ro"), "ro missing from {opts}");
+        assert!(opts.split(',').any(|w| w == "noexec"), "noexec missing from {opts}");
+        assert!(std::fs::write(ro_data.join("written"), b"x").is_err(), "read-only bind accepted a write");
+
+        // Plain writable bind: unchanged — no security flags appear, exec works.
+        let plain = mount("/plain", "");
+        let opts = options_of(&plain);
+        assert!(!opts.split(',').any(|w| w == "noexec"), "plain bind gained noexec: {opts}");
+        assert!(std::process::Command::new(plain.join("run.sh")).status().unwrap().success());
+
+        for m in [&data, &ro_data, &plain] {
+            let _ = super::sys::umount(m);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }}
