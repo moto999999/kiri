@@ -332,13 +332,21 @@ enum StatusOutcome {
     Failure(String),
 }
 
-/// Parses one resize line (`{"width":W,"height":H}` as the Go client
-/// encodes it) into (rows, cols). Malformed lines are skipped by the
-/// caller, never fatal to the session.
+/// Parses one resize line into (rows, cols). The kubelet's cri-streaming
+/// `TerminalSize` struct has no JSON tags, so it marshals capitalized
+/// keys (`{"Width":80,"Height":24}` — verified in-VM); client-go's
+/// remotecommand variant uses lowercase. Accept both. Malformed lines
+/// are skipped by the caller, never fatal to the session.
 fn parse_resize_line(line: &[u8]) -> Option<(u16, u16)> {
     let value: serde_json::Value = serde_json::from_slice(line).ok()?;
-    let width = value.get("width")?.as_u64()?;
-    let height = value.get("height")?.as_u64()?;
+    let width = value
+        .get("width")
+        .or_else(|| value.get("Width"))?
+        .as_u64()?;
+    let height = value
+        .get("height")
+        .or_else(|| value.get("Height"))?
+        .as_u64()?;
     Some((u16::try_from(height).ok()?, u16::try_from(width).ok()?))
 }
 
