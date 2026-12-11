@@ -57,6 +57,12 @@ use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::pod::{ContainerRecord, PodSandboxRecord, WorkloadState, unix_ns};
 use crate::daemon::engine::{Error as EngineError, Status as EngineStatus};
 
+/// Items per streaming response for the M2.8 stats streams — the same
+/// bound as the M2.7 list streams (`StreamContainers`/
+/// `StreamPodSandboxes`/`StreamImages`), so no single gRPC message
+/// grows with the number of containers/pods on the node.
+const STATS_STREAM_BATCH: usize = 64;
+
 fn attributes_of(record: &ContainerRecord) -> ContainerAttributes {
     ContainerAttributes {
         id: record.container_id.clone(),
@@ -260,6 +266,36 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             }
         }
         Ok(Response::new(ListContainerStatsResponse { stats }))
+    }
+
+    /// `StreamContainerStats` (M2.8a): the unary `ListContainerStats`
+    /// result delivered in bounded chunks from one collection (the
+    /// unary call's own), each container in exactly one response,
+    /// then EOF. Same filters/selection as the unary RPC by
+    /// construction (this delegates to it); a collection failure
+    /// propagates as the handler's `Err` before any stream exists,
+    /// never as a truncated successful stream. No lock is held while
+    /// sending.
+    pub(crate) async fn stream_container_stats(
+        &self,
+        request: StreamContainerStatsRequest,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamContainerStatsResponse>>, Status> {
+        let stats = self
+            .list_container_stats(ListContainerStatsRequest {
+                filter: request.filter,
+            })
+            .await?
+            .into_inner()
+            .stats;
+        let chunks: Vec<StreamContainerStatsResponse> = stats
+            .chunks(STATS_STREAM_BATCH)
+            .map(|s| StreamContainerStatsResponse {
+                container_stats: s.to_vec(),
+            })
+            .collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            chunks.into_iter().map(Ok),
+        ))))
     }
 
     /// One sandbox's aggregated stats from its workload records.
@@ -640,6 +676,166 @@ mod tests {
         fx.samples.lock().unwrap().insert(engine_id.into(), s);
     }
 
+    /// Drains a `StreamContainerStats` response to EOF (stream end is
+    /// the gRPC EOF the kubelet waits for).
+    async fn drain_container_streams(
+        resp: Response<tonic::codegen::BoxStream<StreamContainerStatsResponse>>,
+    ) -> Vec<StreamContainerStatsResponse> {
+        use tokio_stream::StreamExt as _;
+        let mut stream = resp.into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.push(chunk.unwrap());
+        }
+        out
+    }
+
+    fn stream_ids(chunks: &[StreamContainerStatsResponse]) -> Vec<String> {
+        chunks
+            .iter()
+            .flat_map(|c| {
+                c.container_stats
+                    .iter()
+                    .map(|s| s.attributes.as_ref().unwrap().id.clone())
+            })
+            .collect()
+    }
+
+    /// `count` running workloads (`c-000`…), all in one sandbox
+    /// `sb-many`, each with a registered sample. Labels: every workload
+    /// has `app=many`; the first 64 also `fullbatch=yes`; the first 65
+    /// also `plusbatch=yes` — so label filters can select exactly one
+    /// full batch (64), one batch plus one (65), or a single item.
+    fn many_running_fixture(name: &str, count: usize) -> (Fixture, Vec<String>) {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-stats-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = boot_without_vm(&root);
+        let mut engine_ids = Vec::new();
+        let mut workloads = Vec::new();
+        for i in 0..count {
+            let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+                "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+            let image = kiri_image::Image {
+                mirror: None,
+                name: "example/app:v1".into(),
+                digest: "sha256:cfg".into(),
+                index_digest: None,
+                config_digest: "sha256:cfg".into(),
+                layers: Vec::new(),
+                size: 0,
+                platform: "linux/amd64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+            };
+            let id = engine
+                .create(Some(format!("many-{i}")), spec, &image)
+                .unwrap();
+            engine.set_status(&id, EngineStatus::Running);
+            let mut labels = BTreeMap::from([("app".into(), "many".into())]);
+            if i < 64 {
+                labels.insert("fullbatch".into(), "yes".into());
+            }
+            if i < 65 {
+                labels.insert("plusbatch".into(), "yes".into());
+            }
+            workloads.push(ContainerRecord {
+                container_id: format!("c-{i:03}"),
+                engine_container_id: Some(id.clone()),
+                metadata_name: format!("c-{i:03}"),
+                metadata_attempt: 0,
+                image: ImageRecord {
+                    image: "example/app:v1".into(),
+                    image_ref: String::new(),
+                    image_id: "sha256:cfg".into(),
+                    annotations: BTreeMap::new(),
+                },
+                labels,
+                annotations: BTreeMap::new(),
+                log_path: "app/0.log".into(),
+                mounts: Vec::new(),
+                state: WorkloadState::Running,
+                created_ns: 1,
+                started_ns: None,
+                finished_ns: None,
+                exit_code: 0,
+            });
+            engine_ids.push(id);
+        }
+        let sandbox = PodSandboxRecord {
+            sandbox_id: "sb-many".into(),
+            pause_container_id: None,
+            metadata_name: "many".into(),
+            namespace: "default".into(),
+            uid: "uid-many".into(),
+            attempt: 0,
+            hostname: "many".into(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::from([("app".into(), "many".into())]),
+            annotations: BTreeMap::new(),
+            state: RecordState::Ready,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: None,
+            workload_containers: workloads,
+            cni: Default::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
+        };
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        pod_store.lock().unwrap().add_sandbox(sandbox).unwrap();
+
+        let samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (samples2, calls2) = (samples.clone(), calls.clone());
+        let sampler: Arc<
+            dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, EngineError> + Send + Sync,
+        > = Arc::new(move |_engine, id| {
+            calls2.lock().unwrap().push(id.to_string());
+            match samples2.lock().unwrap().get(id) {
+                Some(Some(s)) => Ok(*s),
+                Some(None) => Err(EngineError::Io(std::io::Error::other("sampler boom"))),
+                None => Err(EngineError::Conflict("not sampled".into())),
+            }
+        });
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("no-conf")),
+            Some(root.join("no-bin")),
+            std::time::Duration::from_secs(5),
+        );
+        let svc =
+            RuntimeServiceImpl::new(engine, config, pod_store, Vec::new()).with_stats_fn(sampler);
+        let fx = Fixture {
+            root,
+            svc,
+            samples,
+            calls,
+        };
+        for (i, id) in engine_ids.iter().enumerate() {
+            set_sample(
+                &fx,
+                id,
+                Some(sample(1_000 * (i as u64 + 1), 2000, 500, 0, 1)),
+            );
+        }
+        (fx, engine_ids)
+    }
+
     #[tokio::test]
     async fn container_stats_maps_running_and_attributes_only_when_stopped() {
         let (fx, running_id, stopped_id) = fixture("single");
@@ -815,6 +1011,290 @@ mod tests {
             .into_inner();
         assert!(wrong_pod.stats.is_empty());
         let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_container_stats_matches_unary_filters() {
+        let (fx, running_id, _) = fixture("stream-filters");
+        set_sample(&fx, &running_id, Some(sample(5_000, 2000, 500, 0, 1)));
+
+        // No filter: identical ids and measurements as the unary list
+        // from the same fixture (timestamps legitimately differ).
+        let unary = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let chunks = drain_container_streams(
+            fx.svc
+                .stream_container_stats(StreamContainerStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].container_stats.len(), 1);
+        let streamed = &chunks[0].container_stats;
+        assert_eq!(streamed.len(), unary.stats.len());
+        assert_eq!(
+            streamed[0].attributes.as_ref().unwrap().id,
+            unary.stats[0].attributes.as_ref().unwrap().id,
+            "the stopped workload is excluded exactly as unary excludes it"
+        );
+        assert_eq!(
+            streamed[0].cpu.as_ref().unwrap().usage_core_nano_seconds,
+            unary.stats[0].cpu.as_ref().unwrap().usage_core_nano_seconds
+        );
+        assert_eq!(
+            streamed[0].memory.as_ref().unwrap().working_set_bytes,
+            unary.stats[0].memory.as_ref().unwrap().working_set_bytes
+        );
+
+        let filter = |id: &str, pod: &str, labels: &[(&str, &str)]| {
+            Some(ContainerStatsFilter {
+                id: id.into(),
+                pod_sandbox_id: pod.into(),
+                label_selector: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            })
+        };
+        let cases: Vec<(Option<ContainerStatsFilter>, Vec<&str>)> = vec![
+            (filter("running", "", &[]), vec!["running"]),
+            // Unary trims ids; the stream must keep that exact behavior.
+            (filter(" running ", "", &[]), vec!["running"]),
+            (filter("", "sb1", &[]), vec!["running"]),
+            (filter("", "", &[("app", "web")]), vec!["running"]),
+            (filter("running", "sb1", &[("app", "web")]), vec!["running"]),
+            // Combined mismatch: the stopped workload's label matches
+            // nothing running.
+            (filter("running", "sb1", &[("app", "db")]), vec![]),
+            (filter("", "other", &[]), vec![]),
+            // The stopped workload itself is never included.
+            (filter("stopped", "", &[]), vec![]),
+            (filter("no-such", "", &[]), vec![]),
+        ];
+        for (f, expect) in cases {
+            let chunks = drain_container_streams(
+                fx.svc
+                    .stream_container_stats(StreamContainerStatsRequest { filter: f })
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if expect.is_empty() {
+                assert!(
+                    chunks.is_empty(),
+                    "an empty result is immediate EOF, never an empty batch"
+                );
+            } else {
+                assert!(
+                    chunks.iter().all(|c| !c.container_stats.is_empty()),
+                    "no empty response batches"
+                );
+                assert_eq!(stream_ids(&chunks), expect);
+            }
+        }
+
+        // Explicit EOF: an empty-match stream ends at once.
+        let resp = fx
+            .svc
+            .stream_container_stats(StreamContainerStatsRequest {
+                filter: filter("", "other", &[]),
+            })
+            .await
+            .unwrap();
+        use tokio_stream::StreamExt as _;
+        let mut stream = resp.into_inner();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("empty stream must end promptly");
+        assert!(first.is_none(), "EOF with no batches");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_container_stats_batch_boundaries() {
+        use tokio_stream::StreamExt as _;
+        let (fx, _) = many_running_fixture("stream-batches", 129);
+        let label = |k: &str, v: &str| {
+            Some(ContainerStatsFilter {
+                id: String::new(),
+                pod_sandbox_id: String::new(),
+                label_selector: std::collections::HashMap::from([(k.into(), v.into())]),
+            })
+        };
+
+        // Multiple full batches plus a remainder: 129 = 64 + 64 + 1.
+        let chunks = drain_container_streams(
+            fx.svc
+                .stream_container_stats(StreamContainerStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.container_stats.len()).collect();
+        assert_eq!(sizes, [64, 64, 1], "bounded batches, remainder last");
+        let ids = stream_ids(&chunks);
+        assert_eq!(ids.len(), 129);
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), 129, "no duplicates across batches");
+        let expected: Vec<String> = (0..129).map(|i| format!("c-{i:03}")).collect();
+        assert_eq!(ids, expected, "no missing ids, fixture order preserved");
+        // The stream is the unary result, item for item.
+        let unary_ids: Vec<String> = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .stats
+            .iter()
+            .map(|s| s.attributes.as_ref().unwrap().id.clone())
+            .collect();
+        assert_eq!(ids, unary_ids);
+
+        // Exactly one full batch (64 selected by label).
+        let chunks = drain_container_streams(
+            fx.svc
+                .stream_container_stats(StreamContainerStatsRequest {
+                    filter: label("fullbatch", "yes"),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.container_stats.len())
+                .collect::<Vec<_>>(),
+            [64]
+        );
+        assert_eq!(stream_ids(&chunks)[63], "c-063");
+
+        // One item beyond the batch boundary (65 selected by label).
+        let chunks = drain_container_streams(
+            fx.svc
+                .stream_container_stats(StreamContainerStatsRequest {
+                    filter: label("plusbatch", "yes"),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.container_stats.len())
+                .collect::<Vec<_>>(),
+            [64, 1]
+        );
+        assert_eq!(stream_ids(&chunks)[64], "c-064");
+
+        // One result.
+        let chunks = drain_container_streams(
+            fx.svc
+                .stream_container_stats(StreamContainerStatsRequest {
+                    filter: Some(ContainerStatsFilter {
+                        id: "c-042".into(),
+                        pod_sandbox_id: "sb-many".into(),
+                        label_selector: std::collections::HashMap::new(),
+                    }),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(stream_ids(&chunks), ["c-042"]);
+        assert_eq!(chunks.len(), 1);
+
+        // Client disconnect mid-stream: dropping the stream after the
+        // first batch stops delivery cleanly (this is what tonic does
+        // on a cancelled/reset connection; the pre-collected batches
+        // are in-memory items, so no send error can masquerade as a
+        // truncated successful stream).
+        let resp = fx
+            .svc
+            .stream_container_stats(StreamContainerStatsRequest { filter: None })
+            .await
+            .unwrap();
+        let mut stream = resp.into_inner();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.container_stats.len(), 64);
+        drop(stream);
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_container_stats_collection_error_propagates() {
+        let (fx, running_id, _) = fixture("stream-collerr");
+        set_sample(&fx, &running_id, Some(sample(5_000, 2000, 500, 0, 1)));
+        // Poison the pod-store mutex: the collection step must fail
+        // the RPC with Internal before any stream is produced — the
+        // same error the unary list returns — never a successful
+        // (truncated) stream.
+        let store = fx.svc.pod_store().clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("poison the pod-store mutex");
+        });
+        assert!(poisoned.join().is_err());
+
+        let err = fx
+            .svc
+            .stream_container_stats(StreamContainerStatsRequest { filter: None })
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let err = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest { filter: None })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_container_stats_cancellation_while_collecting() {
+        // The sampler blocks until released: cancelling (dropping)
+        // the handler future mid-collection must abandon the call
+        // promptly instead of completing a stream.
+        let (fx, _running_id, _) = fixture("stream-cancel");
+        let root = fx.root.clone();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let rel = release.clone();
+        let svc = fx.svc.with_stats_fn(Arc::new(move |_engine, _id| {
+            let (lock, cv) = &*rel;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+            Err(EngineError::Conflict("released".into()))
+        }));
+
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            svc.stream_container_stats(StreamContainerStatsRequest { filter: None }),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "a cancelled collection must not complete a stream"
+        );
+        // Let the abandoned blocking sampler finish so the test
+        // runtime can shut down cleanly.
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
