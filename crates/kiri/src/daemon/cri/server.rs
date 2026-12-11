@@ -189,11 +189,13 @@ async fn serve_until_shutdown(
         }
     }
 
+    let image_service = image_service_server::ImageServiceServer::new(ImageServiceImpl::new(
+        engine.clone(),
+        config.clone(),
+    ));
     let runtime_service = runtime_service_server::RuntimeServiceServer::new(
         RuntimeServiceImpl::new(engine.clone(), config, pod_store, recovery_diagnostics),
     );
-    let image_service =
-        image_service_server::ImageServiceServer::new(ImageServiceImpl::new(engine.clone()));
     tonic::transport::Server::builder()
         .add_service(runtime_service)
         .add_service(image_service)
@@ -228,8 +230,8 @@ fn run_serving(
 mod tests {
     use super::*;
     use crate::daemon::cri::generated::runtime_v1::{
-        CgroupDriver, ListImagesRequest, RunPodSandboxRequest, RuntimeConfigRequest, StatusRequest,
-        VersionRequest, image_service_client, runtime_service_client,
+        CgroupDriver, ImageSpec, RemoveImageRequest, RunPodSandboxRequest, RuntimeConfigRequest,
+        StatusRequest, VersionRequest, image_service_client, runtime_service_client,
     };
     use crate::daemon::engine::boot_without_vm;
     use tonic::Request;
@@ -336,15 +338,21 @@ mod tests {
         .await
         .unwrap();
         // RunPodSandbox is implemented (M2.3b) — the five lifecycle RPCs are
-        // not UNIMPLEMENTED stubs. Unimplemented RPCs over a real unix
-        // socket are covered by the ImageService stub below.
+        // not UNIMPLEMENTED stubs, and ListImages is implemented (M2.5a).
+        // A still-unimplemented RPC over a real unix socket is covered by
+        // the ImageService RemoveImage stub below (M2.5b implements it).
 
         let mut image_client =
             image_service_client::ImageServiceClient::connect(format!("unix://{}", sock.display()))
                 .await
                 .unwrap();
         let err = image_client
-            .list_images(Request::new(ListImagesRequest { filter: None }))
+            .remove_image(Request::new(RemoveImageRequest {
+                image: Some(ImageSpec {
+                    image: "example/app:v1".into(),
+                    ..Default::default()
+                }),
+            }))
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);

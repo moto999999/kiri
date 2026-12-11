@@ -12,8 +12,10 @@
 //! (`RunPodSandbox`, `StopPodSandbox`, `RemovePodSandbox`,
 //! `PodSandboxStatus`, `ListPodSandbox`) and the six workload-container
 //! RPCs (`CreateContainer`, `StartContainer`, `StopContainer`,
-//! `RemoveContainer`, `ContainerStatus`, `ListContainers`). Everything else
-//! returns `tonic::Status::unimplemented`. No image operations.
+//! `RemoveContainer`, `ContainerStatus`, `ListContainers`) and the M2.5a
+//! read-only ImageService RPCs (`ListImages`, `StreamImages`,
+//! `ImageStatus`, `ImageFsInfo` in `image.rs`). Everything else returns
+//! `tonic::Status::unimplemented`.
 //! `cni.rs` (M2.4) is the native CNI discovery/executor; RunPodSandbox
 //! runs CNI ADD against the pause netns before READY (lifecycle.rs).
 //!
