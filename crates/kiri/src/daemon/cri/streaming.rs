@@ -705,25 +705,6 @@ async fn handle_connection(
     .await;
 }
 
-/// Placeholder session handler wired until the M2.7c/d handlers land:
-/// logs (without any token) and closes the upgraded connection.
-pub(crate) fn pending_handler() -> SessionHandler {
-    Arc::new(|_upgraded, session| {
-        Box::pin(async move {
-            let kind = match &session.kind {
-                SessionKind::Exec(_) => "exec",
-                SessionKind::Attach(_) => "attach",
-                SessionKind::PortForward(_) => "portforward",
-            };
-            diag::warn!(
-                "CRI streaming session claimed but no handler is installed yet; closing",
-                kind = kind.to_string()
-            );
-            // UpgradedStream dropped here closes both halves.
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -687,6 +687,17 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         self.exec_sync(request.into_inner()).await
     }
 
+    async fn exec(&self, request: Request<ExecRequest>) -> Result<Response<ExecResponse>, Status> {
+        self.exec(request.into_inner()).await
+    }
+
+    async fn attach(
+        &self,
+        request: Request<AttachRequest>,
+    ) -> Result<Response<AttachResponse>, Status> {
+        self.attach(request.into_inner()).await
+    }
+
     async fn update_container_resources(
         &self,
         request: Request<UpdateContainerResourcesRequest>,
@@ -1142,15 +1153,13 @@ mod tests {
         let svc = test_impl(&root, engine);
         // Directly drive a generated default method: every RPC except the
         // implemented ones must be UNIMPLEMENTED via the default stub.
-        // ExecSync landed at M2.6e; interactive streaming (Attach) has
-        // not — it takes a streaming endpoint Kiri does not serve yet.
+        // ExecSync landed at M2.6e and interactive streaming (Exec/
+        // Attach) at M2.7c; checkpoint/restore stays unimplemented.
         let err = svc
-            .attach(Request::new(AttachRequest {
+            .checkpoint_container(Request::new(CheckpointContainerRequest {
                 container_id: "anything".into(),
-                stdin: true,
-                stdout: true,
-                stderr: true,
-                tty: false,
+                location: "/tmp/nowhere".into(),
+                timeout: 0,
             }))
             .await
             .unwrap_err();

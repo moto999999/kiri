@@ -270,7 +270,10 @@ async fn serve_until_shutdown(
     let mut streaming_server = crate::daemon::cri::streaming::StreamingServer::start(
         stream_listener,
         streaming_manager.clone(),
-        crate::daemon::cri::streaming::pending_handler(),
+        crate::daemon::cri::remotecommand::session_handler(
+            engine.clone(),
+            streaming_manager.clone(),
+        ),
     )
     .map_err(|e| format!("starting CRI streaming server: {e}"))?;
     diag::info!("CRI streaming server ready", bind = stream_base_url.clone());
