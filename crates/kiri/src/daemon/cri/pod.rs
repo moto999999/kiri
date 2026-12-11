@@ -835,8 +835,13 @@ impl PodSandboxStore {
     }
 
     /// Adds a workload container record to an existing sandbox. Duplicate
-    /// container ids are rejected outright; duplicate names are rejected
-    /// while the previous record is not terminal.
+    /// container ids are rejected outright; duplicate (name, attempt)
+    /// pairs are rejected while the previous record is not terminal.
+    /// A restart is a new attempt of the same name (kubelet creates it
+    /// without removing the exited previous attempt, which
+    /// `kubectl logs --previous` still needs) — keying uniqueness on
+    /// the pair, as containerd's `..._<attempt>` naming does, keeps
+    /// restarts unblocked (M2.6d in-VM finding).
     pub(crate) fn add_container(
         &mut self,
         sandbox_id: &str,
@@ -854,11 +859,11 @@ impl PodSandboxStore {
         {
             return Err(StoreError::DuplicateContainerId);
         }
-        if sandbox
-            .workload_containers
-            .iter()
-            .any(|c| c.metadata_name == record.metadata_name && !c.state.is_terminal())
-        {
+        if sandbox.workload_containers.iter().any(|c| {
+            c.metadata_name == record.metadata_name
+                && c.metadata_attempt == record.metadata_attempt
+                && !c.state.is_terminal()
+        }) {
             return Err(StoreError::DuplicateContainerName);
         }
         sandbox.workload_containers.push(record);
@@ -1595,11 +1600,15 @@ mod tests {
             .add_container("sandbox-dup-name", container_record("container-1"))
             .unwrap();
         let mut duplicate = container_record("container-2");
-        duplicate.metadata_name = "app".to_string(); // same name, different id
+        duplicate.metadata_name = "app".to_string(); // same name + attempt, different id
         let err = store
-            .add_container("sandbox-dup-name", duplicate)
+            .add_container("sandbox-dup-name", duplicate.clone())
             .unwrap_err();
         assert!(matches!(err, StoreError::DuplicateContainerName));
+        // A restart is the same name at the next attempt: accepted
+        // alongside the live previous record (M2.6d).
+        duplicate.metadata_attempt += 1;
+        store.add_container("sandbox-dup-name", duplicate).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
