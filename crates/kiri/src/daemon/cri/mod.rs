@@ -86,6 +86,7 @@ pub(crate) mod events;
 pub(crate) mod generated;
 pub(crate) mod image;
 pub(crate) mod lifecycle;
+pub(crate) mod metrics;
 pub(crate) mod mounts;
 pub(crate) mod pod;
 pub(crate) mod portforward;

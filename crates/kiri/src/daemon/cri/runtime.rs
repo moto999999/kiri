@@ -783,6 +783,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
     ) -> Result<Response<tonic::codegen::BoxStream<StreamPodSandboxStatsResponse>>, Status> {
         self.stream_pod_sandbox_stats(request.into_inner()).await
     }
+
+    async fn list_metric_descriptors(
+        &self,
+        request: Request<ListMetricDescriptorsRequest>,
+    ) -> Result<Response<ListMetricDescriptorsResponse>, Status> {
+        self.list_metric_descriptors(request.into_inner()).await
+    }
 }
 
 #[cfg(test)]
