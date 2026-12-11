@@ -592,6 +592,18 @@ fn validate_container_config(
                 }
                 limits.cpu_quota = resources.cpu_quota;
                 limits.cpu_period = resources.cpu_period as u32;
+            } else if resources.cpu_quota < 0 {
+                // Unlimited (kubelet quota=-1 with a period when CFS
+                // quota is on but no CPU limit is set): Kiri's zero
+                // quota is unlimited; keep a sane period if sent.
+                if resources.cpu_period > 0 {
+                    if !(1_000..=1_000_000).contains(&resources.cpu_period) {
+                        return Err(Status::invalid_argument(
+                            "cpu_period must be between 1ms and 1s",
+                        ));
+                    }
+                    limits.cpu_period = resources.cpu_period as u32;
+                }
             } else if resources.cpu_period > 0 {
                 return Err(Status::invalid_argument(
                     "cpu_period without cpu_quota is not supported at M2.3c",
@@ -813,11 +825,7 @@ fn validate_namespace_options(
                 "namespace TARGET (target_id) is not supported at M2.3c",
             ));
         }
-        if ns.userns_options.is_some() {
-            return Err(Status::unimplemented(
-                "userns_options are not supported at M2.3c (M2.3d)",
-            ));
-        }
+        crate::daemon::cri::lifecycle::validate_userns_options(ns.userns_options.as_ref())?;
     }
 
     let net = match NamespaceMode::try_from(container_modes.network).ok() {
@@ -1069,11 +1077,7 @@ fn validate_sandbox_config(
                 "sandbox_config carries namespace TARGET (target_id), which RunPodSandbox rejected at M2.3b",
             ));
         }
-        if ns_opt.userns_options.is_some() {
-            return Err(Status::unimplemented(
-                "sandbox_config carries userns_options, which are not supported at M2.3c",
-            ));
-        }
+        crate::daemon::cri::lifecycle::validate_userns_options(ns_opt.userns_options.as_ref())?;
     }
     let repeated_net = ns.map(|n| n.network).unwrap_or(0);
     let repeated_pid = ns.map(|n| n.pid).unwrap_or(0);

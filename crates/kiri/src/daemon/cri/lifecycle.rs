@@ -109,6 +109,26 @@ enum CreationOutcome {
     Failed(Status),
 }
 
+/// User-namespace options policy (M2.6c): with UserNamespacesSupport
+/// stable (k8s 1.36+), kubelet sends `UserNamespace{mode: NODE}` with
+/// no mappings on **every** pod (hostUsers unset or true) — that is
+/// the host user namespace Kiri already runs in, a no-op we accept.
+/// Anything else (POD mode, mappings) means a real pod user namespace
+/// (`spec.hostUsers: false`), which Kiri does not support
+/// (`RuntimeFeatures.user_namespaces = false`) and kubelet itself
+/// rejects earlier for such pods — rejected here honestly regardless.
+pub(crate) fn validate_userns_options(u: Option<&UserNamespace>) -> Result<(), Status> {
+    let Some(u) = u else {
+        return Ok(());
+    };
+    if u.mode == NamespaceMode::Node as i32 && u.uids.is_empty() && u.gids.is_empty() {
+        return Ok(());
+    }
+    Err(Status::unimplemented(
+        "user namespace options other than host/NODE are not supported",
+    ))
+}
+
 /// Validates one sandbox overhead/resources value with the same field
 /// policy as workload container resources (containers.rs): hugepages
 /// and cpusets are rejected honestly; unified/oom_score_adj are
@@ -156,6 +176,15 @@ pub(crate) fn validate_sandbox_resources(
             ));
         }
         if !(1_000..=1_000_000).contains(&r.cpu_period) {
+            return Err(Status::invalid_argument(
+                "sandbox cpu_period must be between 1ms and 1s",
+            ));
+        }
+    } else if r.cpu_quota < 0 {
+        // Unlimited CPU (kubelet sends quota=-1 with a period whenever
+        // CFS quota is on but the pod has no CPU limit) — valid; the
+        // period, when present, must still be in range.
+        if r.cpu_period > 0 && !(1_000..=1_000_000).contains(&r.cpu_period) {
             return Err(Status::invalid_argument(
                 "sandbox cpu_period must be between 1ms and 1s",
             ));
@@ -337,11 +366,7 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
                         "namespace TARGET (target_id) is not supported at M2.3b",
                     ));
                 }
-                if ns.userns_options.is_some() {
-                    return Err(Status::unimplemented(
-                        "userns_options is not supported at M2.3b",
-                    ));
-                }
+                validate_userns_options(ns.userns_options.as_ref())?;
                 match NamespaceMode::try_from(ns.network).ok() {
                     Some(NamespaceMode::Pod) => {}
                     Some(NamespaceMode::Node) => host_network = true,
@@ -3828,7 +3853,13 @@ mod tests {
 
         let mut config = valid_config();
         config.linux = Some(LinuxPodSandboxConfig {
-            overhead: Some(LinuxContainerResources::default()),
+            // kubelet shape: overhead empty-ish with unlimited quota=-1
+            // + period (calculateLinuxResources with CFS quota on).
+            overhead: Some(LinuxContainerResources {
+                cpu_quota: -1,
+                cpu_period: 100_000,
+                ..LinuxContainerResources::default()
+            }),
             resources: Some(LinuxContainerResources {
                 cpu_shares: 2048,
                 cpu_quota: 400_000,
@@ -3841,6 +3872,12 @@ mod tests {
                     network: NamespaceMode::Pod as i32,
                     pid: NamespaceMode::Pod as i32,
                     ipc: NamespaceMode::Pod as i32,
+                    // kubelet sends host userns on every pod (stable
+                    // UserNamespacesSupport): NODE mode, no mappings.
+                    userns_options: Some(UserNamespace {
+                        mode: NamespaceMode::Node as i32,
+                        ..UserNamespace::default()
+                    }),
                     ..NamespaceOption::default()
                 }),
                 run_as_user: Some(Int64Value { value: 65534 }),
@@ -3865,6 +3902,7 @@ mod tests {
         assert_eq!(rec.state, RecordState::Ready);
         let overhead = rec.overhead.expect("overhead recorded");
         assert_eq!(overhead.cpu_shares, 0);
+        assert_eq!(overhead.cpu_quota, -1, "unlimited quota recorded verbatim");
         let resources = rec.resources.expect("resources recorded");
         assert_eq!(resources.cpu_shares, 2048);
         assert_eq!(resources.cpu_quota, 400_000);
