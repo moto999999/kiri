@@ -115,13 +115,42 @@ impl CriServer {
         engine: Arc<Engine>,
         config: CriConfig,
     ) -> io::Result<Self> {
+        // Resolve the streaming advertise host before binding anything:
+        // an unspecified bind with no advertised host is a config error
+        // (see `cri/config.rs`), surfaced here as a startup failure.
+        let stream_advertise = config.stream_advertise_host()?;
         let listener = daemon::bind_daemon_socket(path, access_group)?;
         let socket_id = socket_identity(path);
+        // M2.7b: bind the HTTP streaming endpoint synchronously too, so
+        // a bind failure fails CRI startup deterministically (instead
+        // of serving gRPC with streaming RPCs that can only fail). The
+        // advertised base URL uses the real bound port.
+        let stream_listener = match std::net::TcpListener::bind(config.stream_bind()) {
+            Ok(listener) => listener,
+            Err(e) => {
+                remove_own_socket(path, socket_id);
+                return Err(e);
+            }
+        };
+        let stream_base_url = match stream_listener.local_addr() {
+            Ok(addr) => format!("http://{}:{}", url_host(&stream_advertise), addr.port()),
+            Err(e) => {
+                remove_own_socket(path, socket_id);
+                return Err(e);
+            }
+        };
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let thread = match std::thread::Builder::new()
             .name("kiri-cri".into())
             .spawn(move || {
-                run_serving(listener, engine, config, shutdown_rx);
+                run_serving(
+                    listener,
+                    stream_listener,
+                    stream_base_url,
+                    engine,
+                    config,
+                    shutdown_rx,
+                );
             }) {
             Ok(thread) => thread,
             Err(e) => {
@@ -175,8 +204,20 @@ fn bounded_join(thread: std::thread::JoinHandle<()>) {
     let _ = done_rx.recv_timeout(std::time::Duration::from_secs(5));
 }
 
+/// Formats an advertised host for a URL authority: IPv6 literals get
+/// brackets, everything else (IPv4, hostnames) is used verbatim.
+fn url_host(advertise: &str) -> String {
+    if advertise.contains(':') {
+        format!("[{advertise}]")
+    } else {
+        advertise.to_string()
+    }
+}
+
 async fn serve_until_shutdown(
     std_listener: std::os::unix::net::UnixListener,
+    stream_listener: std::net::TcpListener,
+    stream_base_url: String,
     engine: Arc<Engine>,
     config: CriConfig,
     shutdown: oneshot::Receiver<()>,
@@ -221,15 +262,29 @@ async fn serve_until_shutdown(
         }
     }
 
+    // M2.7b: the HTTP streaming endpoint (Exec/Attach/PortForward
+    // sessions) starts and stops with this CRI server, on the same
+    // Tokio runtime. It shares the RuntimeServiceImpl's session
+    // manager; the advertised base URL carries the bound port.
+    let streaming_manager = Arc::new(crate::daemon::cri::streaming::SessionManager::new());
+    let mut streaming_server = crate::daemon::cri::streaming::StreamingServer::start(
+        stream_listener,
+        streaming_manager.clone(),
+        crate::daemon::cri::streaming::pending_handler(),
+    )
+    .map_err(|e| format!("starting CRI streaming server: {e}"))?;
+    diag::info!("CRI streaming server ready", bind = stream_base_url.clone());
+
     let image_service = image_service_server::ImageServiceServer::new(ImageServiceImpl::new(
         engine.clone(),
         config.clone(),
         pod_store.clone(),
     ));
     let runtime_service = runtime_service_server::RuntimeServiceServer::new(
-        RuntimeServiceImpl::new(engine.clone(), config, pod_store, recovery_diagnostics),
+        RuntimeServiceImpl::new(engine.clone(), config, pod_store, recovery_diagnostics)
+            .with_streaming(streaming_manager, Some(stream_base_url)),
     );
-    tonic::transport::Server::builder()
+    let served = tonic::transport::Server::builder()
         .add_service(runtime_service)
         .add_service(image_service)
         .serve_with_incoming_shutdown(
@@ -241,11 +296,17 @@ async fn serve_until_shutdown(
             },
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string());
+    // Shutdown order: gRPC stops accepting first (above), then every
+    // streaming session is aborted and cleared deterministically.
+    streaming_server.shutdown().await;
+    served
 }
 
 fn run_serving(
     listener: std::os::unix::net::UnixListener,
+    stream_listener: std::net::TcpListener,
+    stream_base_url: String,
     engine: Arc<Engine>,
     config: CriConfig,
     shutdown: oneshot::Receiver<()>,
@@ -254,7 +315,14 @@ fn run_serving(
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("CRI tokio runtime: {e}"));
-    if let Err(e) = rt.block_on(serve_until_shutdown(listener, engine, config, shutdown)) {
+    if let Err(e) = rt.block_on(serve_until_shutdown(
+        listener,
+        stream_listener,
+        stream_base_url,
+        engine,
+        config,
+        shutdown,
+    )) {
         diag::error!("CRI server thread stopped", error = e);
     }
 }

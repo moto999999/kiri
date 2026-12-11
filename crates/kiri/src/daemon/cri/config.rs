@@ -17,6 +17,7 @@
 //! `docs/native-cri/risks.md` §1.9.
 
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -42,6 +43,27 @@ pub(crate) const CNI_BIN_DIR_ENV: &str = "KIRI_CNI_BIN_DIR";
 /// seconds (M2.4). Unset/invalid-empty selects the default; a non-empty
 /// invalid value is rejected at startup capture time.
 pub(crate) const CNI_TIMEOUT_SECS_ENV: &str = "KIRI_CNI_TIMEOUT_SECS";
+
+/// Environment variable overriding the CRI HTTP streaming endpoint's
+/// bind address (M2.7b), as `ip:port` (port 0 = ephemeral). Unset or
+/// empty selects the loopback-only default `127.0.0.1:0`. The endpoint
+/// is plain HTTP protected by one-time high-entropy capability tokens;
+/// it is loopback by default and never bound to a public interface
+/// unless the operator explicitly binds it there.
+pub(crate) const STREAM_BIND_ENV: &str = "KIRI_CRI_STREAM_BIND";
+
+/// Environment variable overriding the host name/address advertised in
+/// the URLs returned by the Exec/Attach/PortForward RPCs (M2.7b). This
+/// is separate from the bind address: the URL must contain an address
+/// the kubelet (same host) can actually reach. When unset, the bind
+/// address's IP is advertised; binding an unspecified address
+/// (`0.0.0.0`/`::`) without an explicit advertised host is rejected at
+/// capture time rather than fabricating an unreachable URL. The value
+/// is a bare IP or hostname - no port, no scheme.
+pub(crate) const STREAM_ADVERTISE_ENV: &str = "KIRI_CRI_STREAM_ADVERTISE";
+
+/// Default streaming bind: loopback only, ephemeral port.
+pub(crate) const DEFAULT_STREAM_BIND: &str = "127.0.0.1:0";
 
 /// Default CNI configuration directories, in search order.
 pub(crate) const DEFAULT_CNI_CONF_DIRS: &[&str] =
@@ -75,6 +97,11 @@ pub(crate) struct CriConfig {
     cni_bin_dir: Option<PathBuf>,
     /// Per-plugin CNI execution timeout (M2.4).
     cni_timeout: Duration,
+    /// HTTP streaming endpoint bind address (M2.7b); port 0 = ephemeral.
+    stream_bind: SocketAddr,
+    /// Explicit advertised streaming host (`KIRI_CRI_STREAM_ADVERTISE`);
+    /// `None` advertises the bind address's IP.
+    stream_advertise: Option<String>,
 }
 
 impl CriConfig {
@@ -112,7 +139,63 @@ impl CriConfig {
                 config.cni_timeout = Duration::from_secs(secs);
             }
         }
+        // M2.7b streaming endpoint: bind + advertised host, validated
+        // once here (never per RPC). Unset/empty selects the loopback
+        // default bind and bind-IP advertisement.
+        if let Some(raw) = std::env::var_os(STREAM_BIND_ENV) {
+            let text = raw.to_string_lossy();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                config.stream_bind = trimmed.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid {STREAM_BIND_ENV} value {text:?}: expected ip:port (port 0 = ephemeral)"
+                        ),
+                    )
+                })?;
+            }
+        }
+        if let Some(host) = env_stream_advertise()? {
+            config.stream_advertise = Some(host);
+        }
+        // An unspecified bind with no explicit advertised host would
+        // fabricate an unreachable URL; refuse it at capture time.
+        config.stream_advertise_host()?;
         Ok(config)
+    }
+
+    /// Overrides the streaming bind/advertise (tests and any future
+    /// explicit configuration path; production uses `from_env`).
+    pub(crate) fn with_streaming(mut self, bind: SocketAddr, advertise: Option<String>) -> Self {
+        self.stream_bind = bind;
+        self.stream_advertise = advertise;
+        self
+    }
+
+    /// The streaming endpoint bind address (requested, not yet bound;
+    /// port 0 asks the OS for an ephemeral port at bind time).
+    pub(crate) fn stream_bind(&self) -> SocketAddr {
+        self.stream_bind
+    }
+
+    /// The host advertised in streaming URLs: the explicit override,
+    /// else the bind IP. An unspecified bind address without an
+    /// explicit override is an error, never a fabricated host.
+    pub(crate) fn stream_advertise_host(&self) -> io::Result<String> {
+        if let Some(host) = &self.stream_advertise {
+            return Ok(host.clone());
+        }
+        let ip = self.stream_bind.ip();
+        if ip.is_unspecified() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{STREAM_BIND_ENV} binds an unspecified address but {STREAM_ADVERTISE_ENV} is not set: set an advertised host the kubelet can reach"
+                ),
+            ));
+        }
+        Ok(ip.to_string())
     }
 
     /// Overrides the CNI directories and timeout (used by tests and any
@@ -180,6 +263,8 @@ impl CriConfig {
             cni_conf_dir: None,
             cni_bin_dir: None,
             cni_timeout: DEFAULT_CNI_TIMEOUT,
+            stream_bind: DEFAULT_STREAM_BIND.parse().expect("constant parses"),
+            stream_advertise: None,
         })
     }
 
@@ -215,6 +300,52 @@ impl CriConfig {
             "sandbox image {name:?} is not available locally; pull it with `kiri pull {name}` or set {SANDBOX_IMAGE_ENV} to a locally available image (default is {DEFAULT_SANDBOX_IMAGE:?})"
         ))
     }
+}
+
+/// Reads and validates the advertised streaming host override:
+/// unset/empty/whitespace → `None`; a bare IP literal or a valid
+/// hostname passes; anything with a port, scheme or other decoration
+/// is rejected at capture time.
+fn env_stream_advertise() -> io::Result<Option<String>> {
+    let Some(raw) = std::env::var_os(STREAM_ADVERTISE_ENV) else {
+        return Ok(None);
+    };
+    validate_stream_advertise(&raw.to_string_lossy())
+}
+
+/// Validates one advertised-host value (factored out of the env read so
+/// the rules are testable without mutating the process environment).
+fn validate_stream_advertise(text: &str) -> io::Result<Option<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() || valid_hostname(trimmed) {
+        return Ok(Some(trimmed.to_string()));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "invalid {STREAM_ADVERTISE_ENV} value {text:?}: expected a bare IP or hostname (no port, no scheme)"
+        ),
+    ))
+}
+
+/// Whether `host` is a syntactically valid DNS hostname (labels of
+/// letters/digits/hyphens, no leading/trailing hyphen or dot).
+fn valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Reads a directory env override: unset/empty/whitespace → `None`.
@@ -378,6 +509,66 @@ mod tests {
         assert_eq!(resolved.image().name, "registry.k8s.io/pause:3.10.2");
         assert_eq!(resolved.image().digest, image.digest);
         assert_eq!(resolved.image().config_digest, image.config_digest);
+    }
+
+    #[test]
+    fn streaming_defaults_to_loopback_ephemeral_and_advertises_bind_ip() {
+        // M2.7b: unset env selects 127.0.0.1:0 and advertises 127.0.0.1.
+        let config = CriConfig::from_value("").unwrap();
+        assert_eq!(config.stream_bind().to_string(), DEFAULT_STREAM_BIND);
+        assert_eq!(config.stream_advertise_host().unwrap(), "127.0.0.1");
+    }
+
+    #[test]
+    fn streaming_unspecified_bind_without_advertise_is_rejected() {
+        // Binding 0.0.0.0 with no advertised host would fabricate an
+        // unreachable URL; capture must refuse it.
+        let config = CriConfig::from_value("")
+            .unwrap()
+            .with_streaming("0.0.0.0:9999".parse().unwrap(), None);
+        let err = config.stream_advertise_host().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // With an explicit advertised host it is accepted verbatim.
+        let config = CriConfig::from_value("")
+            .unwrap()
+            .with_streaming("0.0.0.0:9999".parse().unwrap(), Some("node.local".into()));
+        assert_eq!(config.stream_advertise_host().unwrap(), "node.local");
+        // A specific bind IP advertises itself.
+        let config = CriConfig::from_value("")
+            .unwrap()
+            .with_streaming("192.0.2.7:9999".parse().unwrap(), None);
+        assert_eq!(config.stream_advertise_host().unwrap(), "192.0.2.7");
+    }
+
+    #[test]
+    fn streaming_advertise_validation() {
+        for good in [
+            "127.0.0.1",
+            "192.0.2.7",
+            "::1",
+            "node.local",
+            "a-b.c-d.example",
+        ] {
+            assert!(env_stream_advertise_value(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "127.0.0.1:9999",
+            "http://127.0.0.1",
+            "host/path",
+            "bad host",
+            "-leading.example",
+            "trailing-.example",
+            ".leading-dot.example",
+            "under_score.example",
+        ] {
+            assert!(env_stream_advertise_value(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// Validates one advertised-host value through the same rules
+    /// `env_stream_advertise` applies (factored for the test).
+    fn env_stream_advertise_value(value: &str) -> io::Result<Option<String>> {
+        super::validate_stream_advertise(value)
     }
 
     #[test]

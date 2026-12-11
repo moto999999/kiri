@@ -165,6 +165,14 @@ pub(crate) struct RuntimeServiceImpl {
     // reporting. CNI configuration stays file-driven (flannel owns
     // the subnet allocation), so this never drives plugin config.
     pod_cidr: Mutex<Option<String>>,
+    // CRI HTTP streaming sessions (M2.7b): the Exec/Attach/PortForward
+    // RPCs mint one-time capability-token sessions here; the HTTP
+    // streaming server in `server.rs` shares the same manager. Wired
+    // by `with_streaming` at server start; `None` base URL (unit-test
+    // impls that never start the HTTP server) makes those RPCs fail
+    // honestly instead of returning an unreachable URL.
+    streaming: Arc<crate::daemon::cri::streaming::SessionManager>,
+    stream_base_url: Option<String>,
 }
 
 impl std::fmt::Debug for RuntimeServiceImpl {
@@ -213,7 +221,40 @@ impl RuntimeServiceImpl {
             sandbox_locks: Mutex::new(HashMap::new()),
             stats_fn: Arc::new(|engine, id| engine.stats(id).map(|(_, _, s)| s)),
             pod_cidr: Mutex::new(None),
+            streaming: Arc::new(crate::daemon::cri::streaming::SessionManager::new()),
+            stream_base_url: None,
         }
+    }
+
+    /// Wires the HTTP streaming server's session manager and the
+    /// advertised base URL (`http://host:port`, no trailing slash) —
+    /// called once by `server.rs` after the listener is bound, so the
+    /// port in returned URLs is the real one.
+    pub(crate) fn with_streaming(
+        mut self,
+        streaming: Arc<crate::daemon::cri::streaming::SessionManager>,
+        stream_base_url: Option<String>,
+    ) -> Self {
+        self.streaming = streaming;
+        self.stream_base_url = stream_base_url;
+        self
+    }
+
+    /// The streaming session manager shared with the HTTP server.
+    pub(crate) fn streaming(&self) -> Arc<crate::daemon::cri::streaming::SessionManager> {
+        self.streaming.clone()
+    }
+
+    /// Builds the dialable URL for a minted session token. The token
+    /// is a capability: callers must not log the returned URL.
+    pub(crate) fn streaming_url(
+        &self,
+        kind: &crate::daemon::cri::streaming::SessionKind,
+        token: &str,
+    ) -> Option<String> {
+        self.stream_base_url
+            .as_ref()
+            .map(|base| format!("{base}/{}/{token}", kind.path_segment()))
     }
 
     /// Substitutes the container-stats sampler (tests; production uses
