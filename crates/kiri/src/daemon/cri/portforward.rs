@@ -276,7 +276,7 @@ async fn run_pair<W>(
 ) where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    if !session.ports.contains(&port) {
+    if !session.ports.is_empty() && !session.ports.contains(&port) {
         let _ = error
             .write_all(format!("port {port} was not in the PortForward request").as_bytes())
             .await;
@@ -393,9 +393,12 @@ impl RuntimeServiceImpl {
         if sandbox_id.is_empty() {
             return Err(Status::invalid_argument("pod_sandbox_id is required"));
         }
-        if request.port.is_empty() {
-            return Err(Status::invalid_argument("port is required"));
-        }
+        // The kubelet sends an empty port list here (verified in-VM:
+        // its GetPortForward passes no ports; each SPDY subrequest
+        // carries its own port header, and the upstream cri-streaming
+        // server accepts the empty list). Validate every requested
+        // port that IS present; an empty list authorizes any valid
+        // subrequest port, a non-empty list is enforced per subrequest.
         let mut ports: Vec<u16> = Vec::with_capacity(request.port.len());
         for p in &request.port {
             if !(1..=65535).contains(p) {
@@ -788,11 +791,13 @@ mod tests {
                 tonic::Code::InvalidArgument,
             ),
             (
+                // Empty port list is accepted by the kubelet contract;
+                // it reaches readiness validation (no pause here).
                 PortForwardRequest {
                     pod_sandbox_id: "sb1".into(),
                     port: vec![],
                 },
-                tonic::Code::InvalidArgument,
+                tonic::Code::FailedPrecondition,
             ),
             (
                 PortForwardRequest {
