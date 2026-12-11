@@ -419,12 +419,18 @@ impl Log {
         cri.buf.clear();
     }
 
-    /// `ReopenContainerLog`: forgets the open CRI file (after flushing),
-    /// so the next record reopens the path — where an external rotation
-    /// (logrotate moving the old file aside and creating a new one) has
-    /// put the new file. Returns whether a CRI sink existed: false is
-    /// not a successful reopen (there is nothing to reopen), and the
-    /// caller must not report success for it (M2.6a).
+    /// `ReopenContainerLog`: forgets the open CRI file (after flushing)
+    /// and immediately reopens the path, recreating it if the external
+    /// rotation (kubelet/logrotate moving the old file aside) left no
+    /// file there. Eager recreation matters: kubelet stats the active
+    /// log right after reopening it, and a container that produces no
+    /// further output would otherwise leave the path missing forever
+    /// (found in-VM at M2.6d: kubelet's log manager stat-looping on a
+    /// missing 0.log after rotating a finished flood pod). Buffered
+    /// records flush to the old handle — the rotated file — first.
+    /// Returns whether a CRI sink existed: false is not a successful
+    /// reopen (there is nothing to reopen), and the caller must not
+    /// report success for it (M2.6a).
     pub fn reopen_cri(&mut self) -> bool {
         if self.cri.is_none() {
             return false;
@@ -433,6 +439,7 @@ impl Log {
         if let Some(cri) = self.cri.as_mut() {
             cri.file = None;
         }
+        self.open_cri();
         true
     }
 
@@ -1157,6 +1164,13 @@ mod tests {
         fs::rename(&cri_path, &rotated).unwrap();
         fs::write(&cri_path, b"").unwrap();
         log.reopen_cri();
+        // Reopen also recreates the path eagerly when rotation removed
+        // it entirely (kubelet stats 0.log right after reopening; a
+        // container with no further output must not leave it missing).
+        let rotated2 = cri_dir.join("sub").join("app").join("0.log.2");
+        fs::rename(&cri_path, &rotated2).ok();
+        assert!(log.reopen_cri());
+        assert!(cri_path.exists(), "reopen recreates the active log file");
         log.append(Stream::Stdout, 1_700_000_000_000_000_005, b"after\n");
         log.flush();
         assert_eq!(
