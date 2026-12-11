@@ -760,6 +760,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_container_events_overflow_drains_eof_then_reconnect_reconciles() {
+        use tokio_stream::StreamExt as _;
+        // M2.10c end-to-end at the gRPC handler boundary (not just the
+        // bus): open the RPC stream, stop consuming, publish past the
+        // 256-event bound, then drain — exactly the buffered events
+        // arrive, then EOF; the subscriber is gone; publishing stayed
+        // non-blocking throughout (emit is try_send, exercised here in
+        // a tight loop that would hang on a blocking publish).
+        // Reconnecting reconciles through the list RPCs and the new
+        // stream receives future events. Live-only semantics are
+        // unchanged: no replay is added.
+        let (root, svc) = test_svc("rpc-overflow");
+        persist_workload(&svc, WorkloadState::Running);
+        let resp = svc.get_container_events(GetEventsRequest {}).await.unwrap();
+        let mut stream = resp.into_inner();
+        let bus = svc.container_events();
+        assert_eq!(bus.subscriber_count(), 1);
+        let event = |n: i64| ContainerEventResponse {
+            container_id: "cri-c1".into(),
+            container_event_type: 0,
+            created_at: n,
+            pod_sandbox_status: None,
+            containers_statuses: Vec::new(),
+        };
+        for n in 1..=(SUBSCRIBER_CAPACITY as i64 + 64) {
+            bus.emit(event(n));
+        }
+        assert_eq!(bus.subscriber_count(), 0, "overflowed subscriber removed");
+        let mut drained = Vec::new();
+        while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("stream must reach EOF promptly after draining")
+        {
+            drained.push(item.unwrap());
+        }
+        assert_eq!(
+            drained.len(),
+            SUBSCRIBER_CAPACITY,
+            "exactly the bounded pending events drain before EOF"
+        );
+        assert_eq!(drained.first().unwrap().created_at, 1);
+        assert_eq!(
+            drained.last().unwrap().created_at,
+            SUBSCRIBER_CAPACITY as i64
+        );
+        // Reconcile through the existing list/status RPCs, exactly as
+        // the kubelet does on reconnect.
+        let listed = svc
+            .list_containers(ListContainersRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            listed.containers.iter().any(|c| c.id == "cri-c1"),
+            "reconciliation sees the workload the lost events concerned"
+        );
+        // A fresh stream receives future events (and nothing replayed).
+        let resp2 = svc.get_container_events(GetEventsRequest {}).await.unwrap();
+        let mut stream2 = resp2.into_inner();
+        assert_eq!(bus.subscriber_count(), 1);
+        bus.emit(event(9999));
+        let fresh = tokio::time::timeout(Duration::from_secs(5), stream2.next())
+            .await
+            .expect("new stream delivers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fresh.created_at, 9999,
+            "future event, no replay of the lost backlog"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn get_container_events_rpc_streams_published_events() {
         use tokio_stream::StreamExt as _;
         let (root, svc) = test_svc("rpc");
