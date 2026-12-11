@@ -420,7 +420,39 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }
         Ok(Response::new(ListPodSandboxMetricsResponse { pod_metrics }))
     }
+
+    /// `StreamPodSandboxMetrics` (M2.9c): the unary
+    /// `ListPodSandboxMetrics` result delivered in bounded chunks
+    /// from one collection (the unary call's own), each sandbox in
+    /// exactly one response with all of its metrics together, then
+    /// EOF. Metrics are pre-collected once here — never recollected
+    /// per batch — so the stream is unary-identical by construction;
+    /// a collection failure propagates as the handler's `Err` before
+    /// any stream exists, never as a truncated successful stream.
+    /// No lock is held while sending.
+    pub(crate) async fn stream_pod_sandbox_metrics(
+        &self,
+        _request: StreamPodSandboxMetricsRequest,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamPodSandboxMetricsResponse>>, Status> {
+        let pod_metrics = self
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await?
+            .into_inner()
+            .pod_metrics;
+        let chunks: Vec<StreamPodSandboxMetricsResponse> = pod_metrics
+            .chunks(METRICS_STREAM_BATCH)
+            .map(|s| StreamPodSandboxMetricsResponse {
+                pod_sandbox_metrics: s.to_vec(),
+            })
+            .collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            chunks.into_iter().map(Ok),
+        ))))
+    }
 }
+
+/// Items per streaming response for `StreamPodSandboxMetrics`.
+const METRICS_STREAM_BATCH: usize = 64;
 
 #[cfg(test)]
 mod tests {
@@ -1185,6 +1217,282 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(resp.pod_metrics.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // --- M2.9c streaming -------------------------------------------------------
+
+    /// `count` Ready sandboxes (`sb-000`…), each with one running
+    /// workload whose sample carries CPU seconds = index+1.
+    fn many_sandboxes(
+        name: &str,
+        count: usize,
+    ) -> (
+        std::path::PathBuf,
+        RuntimeServiceImpl,
+        Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>>,
+    ) {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-metrics-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = boot_without_vm(&root);
+        let mut sandboxes = Vec::new();
+        let mut engine_ids = Vec::new();
+        for i in 0..count {
+            let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+                "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+            let image = kiri_image::Image {
+                mirror: None,
+                name: "example/app:v1".into(),
+                digest: "sha256:cfg".into(),
+                index_digest: None,
+                config_digest: "sha256:cfg".into(),
+                layers: Vec::new(),
+                size: 0,
+                platform: "linux/amd64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+            };
+            let id = engine
+                .create(Some(format!("many-{i}")), spec, &image)
+                .unwrap();
+            engine.set_status(&id, EngineStatus::Running);
+            engine_ids.push(id.clone());
+            let mut sb = sandbox_record(
+                &format!("sb-{i:03}"),
+                &format!("pod-{i:03}"),
+                RecordState::Ready,
+                Some(NamespaceOptionsRecord {
+                    network: 0,
+                    pid: 0,
+                    ipc: 0,
+                }),
+                vec![workload(&format!("w-{i:03}"), &id, WorkloadState::Running)],
+            );
+            sb.pause_container_id = None;
+            sandboxes.push(sb);
+        }
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        for sb in sandboxes {
+            pod_store.lock().unwrap().add_sandbox(sb).unwrap();
+        }
+        let samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (samples2, calls2) = (samples.clone(), calls.clone());
+        let sampler: Arc<
+            dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, EngineError> + Send + Sync,
+        > = Arc::new(move |_engine, id| {
+            calls2.lock().unwrap().push(id.to_string());
+            match samples2.lock().unwrap().get(id) {
+                Some(Some(s)) => Ok(*s),
+                Some(None) => Err(EngineError::Io(std::io::Error::other("sampler boom"))),
+                None => Err(EngineError::Conflict("not sampled".into())),
+            }
+        });
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("no-conf")),
+            Some(root.join("no-bin")),
+            std::time::Duration::from_secs(5),
+        );
+        let svc =
+            RuntimeServiceImpl::new(engine, config, pod_store, Vec::new()).with_stats_fn(sampler);
+        for (i, id) in engine_ids.iter().enumerate() {
+            let mut s = sample_a();
+            s.cpu_usage_usec = ((i as u64) + 1) * 1_000_000;
+            samples.lock().unwrap().insert(id.clone(), Some(s));
+        }
+        (root, svc, samples)
+    }
+
+    async fn drain_metrics_streams(
+        resp: Response<tonic::codegen::BoxStream<StreamPodSandboxMetricsResponse>>,
+    ) -> Vec<StreamPodSandboxMetricsResponse> {
+        use tokio_stream::StreamExt as _;
+        let mut stream = resp.into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.push(chunk.unwrap());
+        }
+        out
+    }
+
+    fn stream_pod_ids(chunks: &[StreamPodSandboxMetricsResponse]) -> Vec<String> {
+        chunks
+            .iter()
+            .flat_map(|c| {
+                c.pod_sandbox_metrics
+                    .iter()
+                    .map(|p| p.pod_sandbox_id.clone())
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn stream_metrics_empty_is_immediate_eof() {
+        use tokio_stream::StreamExt as _;
+        let (root, svc) = svc("stream-empty");
+        let resp = svc
+            .stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {})
+            .await
+            .unwrap();
+        let mut stream = resp.into_inner();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("empty stream must end promptly");
+        assert!(first.is_none(), "EOF with no batches, never an empty batch");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stream_metrics_batch_boundaries_and_unary_equivalence() {
+        for (count, expect_sizes) in [(1usize, vec![1usize]), (64, vec![64]), (65, vec![64, 1])] {
+            let (root, svc, _samples) = many_sandboxes(&format!("stream-{count}"), count);
+            let chunks = drain_metrics_streams(
+                svc.stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {})
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            let sizes: Vec<usize> = chunks.iter().map(|c| c.pod_sandbox_metrics.len()).collect();
+            assert_eq!(sizes, expect_sizes, "count={count}");
+            assert!(
+                chunks.iter().all(|c| !c.pod_sandbox_metrics.is_empty()),
+                "no empty batches (count={count})"
+            );
+            let ids = stream_pod_ids(&chunks);
+            let expected: Vec<String> = (0..count).map(|i| format!("sb-{i:03}")).collect();
+            assert_eq!(ids, expected, "exact-once, fixture order (count={count})");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 129 = 64 + 64 + 1, and the stream is the unary result
+        // item-for-item (all metrics, labels and values preserved).
+        let (root, svc, _samples) = many_sandboxes("stream-129", 129);
+        let chunks = drain_metrics_streams(
+            svc.stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {})
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.pod_sandbox_metrics.len()).collect();
+        assert_eq!(sizes, [64, 64, 1]);
+        let streamed: Vec<PodSandboxMetrics> = chunks
+            .into_iter()
+            .flat_map(|c| c.pod_sandbox_metrics)
+            .collect();
+        let unique: HashSet<&str> = streamed.iter().map(|p| p.pod_sandbox_id.as_str()).collect();
+        assert_eq!(unique.len(), 129, "no duplicate sandboxes across batches");
+        let unary = svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_metrics;
+        assert_eq!(streamed, unary, "stream is unary-identical");
+        assert_eq!(
+            value_of(
+                &streamed[0].container_metrics[0].metrics,
+                "container_cpu_usage_seconds_total"
+            ),
+            1,
+            "first sandbox sample preserved through streaming"
+        );
+        assert_eq!(
+            value_of(
+                &streamed[128].container_metrics[0].metrics,
+                "container_cpu_usage_seconds_total"
+            ),
+            129
+        );
+        assert_descriptor_consistent(&ListPodSandboxMetricsResponse {
+            pod_metrics: streamed,
+        });
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stream_metrics_collection_error_propagates() {
+        let (root, svc, _samples) = many_sandboxes("stream-collerr", 1);
+        let store = svc.pod_store().clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("poison the pod-store mutex");
+        });
+        assert!(poisoned.join().is_err());
+        let err = svc
+            .stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {})
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let err = svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stream_metrics_cancellation_while_collecting() {
+        // The sampler blocks until released: cancelling (dropping)
+        // the handler future mid-collection must abandon the call
+        // promptly instead of completing a stream.
+        let fx = fixture("stream-cancel");
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let rel = release.clone();
+        let svc = fx.svc.with_stats_fn(Arc::new(move |_engine, _id| {
+            let (lock, cv) = &*rel;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+            Err(EngineError::Conflict("released".into()))
+        }));
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            svc.stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {}),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "a cancelled collection must not complete a stream"
+        );
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_metrics_disconnect_mid_stream_leaves_service_healthy() {
+        use tokio_stream::StreamExt as _;
+        let (root, svc, _samples) = many_sandboxes("stream-disconnect", 129);
+        let resp = svc
+            .stream_pod_sandbox_metrics(StreamPodSandboxMetricsRequest {})
+            .await
+            .unwrap();
+        let mut stream = resp.into_inner();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.pod_sandbox_metrics.len(), 64);
+        drop(stream);
+        // The service is unaffected: a fresh unary collection works.
+        let resp = svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.pod_metrics.len(), 129);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
