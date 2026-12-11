@@ -2,6 +2,14 @@
 resolver = "3"
 members = ["crates/*", "xtask"]
 
+# Vendored h2 with one interop patch: treat an empty/unparsable
+# :authority pseudo-header as absent instead of resetting the stream
+# (Go gRPC clients dialing Unix sockets without an authority — notably
+# k3s's CRI readiness probe — send an empty :authority). See
+# vendor/h2/PATCH.md. Remove when upstream relaxes this validation.
+[patch.crates-io]
+h2 = { path = "vendor/h2" }
+
 [workspace.package]
 # Not a release number: a release takes its version from its tag (v0.2.0),
 # set by the release build. Builds from a checkout say 0.0.0.

@@ -14,7 +14,12 @@
 //!    (`daemon::run`) and passed in — nothing in this module reads the
 //!    environment.
 //! 2. `shutdown` — signals the serve loop to stop, joins the thread with a
-//!    bounded wait, and removes the socket file (same as the Docker socket).
+//!    bounded wait, and removes the socket file **only if it is still the
+//!    socket this server bound** (dev+inode recorded at bind): a successor
+//!    daemon that re-bound the path while this server was shutting down
+//!    must not have its live socket unlinked by its predecessor (observed
+//!    in the M2.6b lab, where a slow shutdown removed the next daemon's
+//!    `cri.sock` path and kubelet could no longer connect).
 //!
 //! Socket path (`cri_socket_path`): `KIRI_CRI_SOCKET` env override, else
 //! `/run/kiri/cri.sock` for the root daemon, else `~/.kiri/run/cri.sock`
@@ -66,8 +71,33 @@ impl std::fmt::Debug for CriServer {
 /// RAII handle on the CRI gRPC listener. Dropping it shuts the server down.
 pub(crate) struct CriServer {
     path: PathBuf,
+    /// (dev, inode) of the socket file as bound by `start`, so shutdown
+    /// removes only *our* socket file — never a successor's (see the
+    /// module docs). `None` only if the identity could not be read
+    /// right after binding, in which case shutdown falls back to the
+    /// historical unconditional removal.
+    socket_id: Option<(u64, u64)>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The (device, inode) identity of the file at `path`, on Unix.
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
+}
+
+/// Removes the socket file at `path` only when it is still the file
+/// identified by `expected` (or unconditionally when `expected` is
+/// `None`, the bind-identity-unavailable fallback).
+fn remove_own_socket(path: &Path, expected: Option<(u64, u64)>) {
+    match expected {
+        Some(id) if socket_identity(path) != Some(id) => {}
+        _ => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 impl CriServer {
@@ -86,6 +116,7 @@ impl CriServer {
         config: CriConfig,
     ) -> io::Result<Self> {
         let listener = daemon::bind_daemon_socket(path, access_group)?;
+        let socket_id = socket_identity(path);
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let thread = match std::thread::Builder::new()
             .name("kiri-cri".into())
@@ -94,19 +125,20 @@ impl CriServer {
             }) {
             Ok(thread) => thread,
             Err(e) => {
-                let _ = std::fs::remove_file(path);
+                remove_own_socket(path, socket_id);
                 return Err(e);
             }
         };
         Ok(Self {
             path: path.to_path_buf(),
+            socket_id,
             shutdown_tx: Some(shutdown_tx),
             thread: Some(thread),
         })
     }
 
-    /// Removes the socket file and joins the serving thread (bounded).
-    /// Idempotent.
+    /// Removes the socket file (only if it is still ours) and joins the
+    /// serving thread (bounded). Idempotent.
     pub(crate) fn shutdown(&mut self) {
         let path = self.path.clone();
         let tx = self.shutdown_tx.take();
@@ -119,7 +151,7 @@ impl CriServer {
         if let Some(thread) = thread {
             bounded_join(thread);
         }
-        let _ = std::fs::remove_file(&path);
+        remove_own_socket(&path, self.socket_id);
     }
 
     #[cfg(test)]
@@ -405,5 +437,138 @@ mod tests {
                 None => std::env::remove_var("KIRI_CRI_SOCKET"),
             }
         }
+    }
+
+    #[test]
+    fn shutdown_does_not_unlink_a_successor_socket() {
+        // M2.6b lab finding: a slow-shutting-down daemon unlinked the
+        // socket path a successor daemon had just bound, leaving the
+        // successor listening on an unlinked inode with no path for
+        // kubelet to connect to. Shutdown must remove only its own
+        // socket file (recorded dev+inode at bind).
+        let (_root, sock, engine) = socket_fixture("successor");
+        let mut server = CriServer::start(&sock, None, engine, default_config()).unwrap();
+        assert!(sock.exists());
+        // A successor re-binds the same path (unlink + bind, the same
+        // thing bind_daemon_socket does for a stale file).
+        std::fs::remove_file(&sock).unwrap();
+        let successor = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        server.shutdown();
+        assert!(
+            sock.exists(),
+            "shutdown removed a successor's socket file; clients can no longer connect by path"
+        );
+        drop(successor);
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    /// M2.6b regression: a Go gRPC client dialing a Unix socket without
+    /// setting an authority (k3s's CRI readiness probe,
+    /// `cri.Connection`/`WaitForService`) sends an **empty**
+    /// `:authority` pseudo-header. Upstream h2 resets such streams with
+    /// PROTOCOL_ERROR ("malformed authority"); our vendored h2 patch
+    /// (vendor/h2/PATCH.md) treats it as absent. This test speaks raw
+    /// HTTP/2 frames by hand — the `h2` client API cannot express an
+    /// empty authority — against a real CRI server and asserts the
+    /// Version RPC answers.
+    #[test]
+    fn version_answers_with_empty_authority_pseudo_header() {
+        use std::io::{Read, Write};
+        let (_root, sock, engine) = socket_fixture("empty-authority");
+        let server = CriServer::start(&sock, None, engine, default_config()).unwrap();
+
+        fn frame(out: &mut Vec<u8>, ty: u8, flags: u8, stream: u32, payload: &[u8]) {
+            out.extend_from_slice(&[
+                ((payload.len() >> 16) as u8),
+                ((payload.len() >> 8) as u8),
+                payload.len() as u8,
+            ]);
+            out.push(ty);
+            out.push(flags);
+            out.extend_from_slice(&(stream & 0x7fff_ffff).to_be_bytes());
+            out.extend_from_slice(payload);
+        }
+        // HPACK literal-without-indexing (0x00) fields, short lengths.
+        fn lit(out: &mut Vec<u8>, name: &str, value: &str) {
+            out.push(0x00);
+            out.push(name.len() as u8);
+            out.extend_from_slice(name.as_bytes());
+            out.push(value.len() as u8);
+            out.extend_from_slice(value.as_bytes());
+        }
+
+        let mut req = Vec::new();
+        req.extend_from_slice(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        frame(&mut req, 0x4, 0x0, 0, &[]); // SETTINGS (empty)
+        let mut hpack = Vec::new();
+        hpack.push(0x83); // :method: POST (indexed 3)
+        hpack.push(0x86); // :scheme: http (indexed 6)
+        lit(&mut hpack, ":authority", ""); // <-- the k3s-probe shape
+        lit(&mut hpack, ":path", "/runtime.v1.RuntimeService/Version");
+        lit(&mut hpack, "content-type", "application/grpc");
+        lit(&mut hpack, "te", "trailers");
+        frame(&mut req, 0x1, 0x4, 1, &hpack); // HEADERS, END_HEADERS
+        frame(&mut req, 0x0, 0x1, 1, &[0, 0, 0, 0, 0]); // DATA, END_STREAM: empty VersionRequest
+
+        let mut stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        stream.write_all(&req).unwrap();
+
+        // Read frames until stream 1 ends; collect DATA payloads.
+        let mut data = Vec::new();
+        let mut saw_headers = false;
+        let mut ended = false;
+        let mut buf = [0u8; 16384];
+        let mut pending: Vec<u8> = Vec::new();
+        while !ended {
+            if pending.len() < 9 {
+                let n = stream.read(&mut buf).expect("server closed connection");
+                assert!(n > 0, "connection closed before stream 1 completed");
+                pending.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            let len =
+                ((pending[0] as usize) << 16) | ((pending[1] as usize) << 8) | pending[2] as usize;
+            let ty = pending[3];
+            let flags = pending[4];
+            let stream_id =
+                u32::from_be_bytes([pending[5], pending[6], pending[7], pending[8]]) & 0x7fff_ffff;
+            if pending.len() < 9 + len {
+                let n = stream.read(&mut buf).expect("server closed connection");
+                assert!(n > 0, "connection closed mid-frame");
+                pending.extend_from_slice(&buf[..n]);
+                continue;
+            }
+            let payload: Vec<u8> = pending.drain(..9 + len).skip(9).collect();
+            if stream_id == 1 && ty == 0x3 {
+                panic!("stream 1 was reset (payload: {payload:02x?}) — empty :authority regressed");
+            }
+            if stream_id == 1 && ty == 0x1 {
+                saw_headers = true;
+            }
+            if stream_id == 1 && ty == 0x0 {
+                data.extend_from_slice(&payload);
+            }
+            if stream_id == 1 && flags & 0x1 != 0 {
+                ended = true;
+            }
+        }
+        assert!(saw_headers, "no response HEADERS for stream 1");
+        // VersionResponse proto bytes: contains "0.1.0" and "Kiri".
+        let text = String::from_utf8_lossy(&data);
+        assert!(
+            text.contains("0.1.0"),
+            "response DATA lacks version: {text:?}"
+        );
+        assert!(
+            text.contains("Kiri"),
+            "response DATA lacks runtime name: {text:?}"
+        );
+
+        drop(stream);
+        drop(server);
+        assert!(!sock.exists());
     }
 }
