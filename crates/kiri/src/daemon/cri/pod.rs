@@ -475,27 +475,41 @@ pub(crate) struct PodSandboxRecord {
 
 /// The mappable subset of CRI `LinuxContainerResources` as carried by
 /// sandbox overhead/resources (M2.6c). Unsupported sub-fields
-/// (hugepages, unified, oom_score_adj, cpusets) are rejected at
-/// validation, mirroring the workload-container policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// (hugepages, cpusets) are rejected at validation. Unified entries
+/// and oom_score_adj are validated and recorded here (kubelet always
+/// sends e.g. `memory.oom.group=1`); for the sandbox they stay
+/// record-only like the other sandbox resources (no pod cgroup),
+/// while workload containers apply them for real via host_opts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SandboxResourcesRecord {
     pub(crate) cpu_shares: i64,
     pub(crate) cpu_quota: i64,
     pub(crate) cpu_period: i64,
     pub(crate) memory_limit_in_bytes: i64,
     pub(crate) memory_swap_limit_in_bytes: i64,
+    #[serde(default)]
+    pub(crate) oom_score_adj: i64,
+    #[serde(default)]
+    pub(crate) unified: std::collections::BTreeMap<String, String>,
 }
 
 impl SandboxResourcesRecord {
     /// Compact honest rendering for verbose status info.
     pub(crate) fn describe(&self) -> String {
+        let unified = self
+            .unified
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(",");
         format!(
-            "cpu_shares={} cpu_quota={} cpu_period={} memory_limit_in_bytes={} memory_swap_limit_in_bytes={}",
+            "cpu_shares={} cpu_quota={} cpu_period={} memory_limit_in_bytes={} memory_swap_limit_in_bytes={} oom_score_adj={} unified=[{unified}]",
             self.cpu_shares,
             self.cpu_quota,
             self.cpu_period,
             self.memory_limit_in_bytes,
-            self.memory_swap_limit_in_bytes
+            self.memory_swap_limit_in_bytes,
+            self.oom_score_adj
         )
     }
 }

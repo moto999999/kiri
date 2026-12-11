@@ -447,6 +447,7 @@ struct HostApplied {
     selinux: Option<String>,
     selinux_mount: Option<String>,
     selinux_shared: Option<String>,
+    oom_score_adj: Option<i32>,
 }
 
 /// Docker's default capability set as a mask.
@@ -687,6 +688,9 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
     if spec.limits != kiri_proto::Limits::default() {
         super::cgroup::apply_limits(&cgroup, &spec.limits).map_err(cleanup)?;
     }
+    if !host.unified.is_empty() {
+        super::cgroup::apply_unified(&cgroup, &host.unified).map_err(cleanup)?;
+    }
     let cgroup_fd = fs::File::open(&cgroup).map_err(cleanup)?;
     if spec.flags & run_flags::NET_HOST != 0 && host.sysctls.iter().any(|s| s.ns == super::hostopts::Ns::Net) {
         return Err(cleanup(io::Error::new(io::ErrorKind::InvalidInput, "net.* sysctls are not allowed in the host network namespace")));
@@ -759,6 +763,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         selinux: host.selinux.clone(),
         selinux_mount: host.selinux_mount.clone(),
         selinux_shared: host.selinux_shared.clone(),
+        oom_score_adj: host.oom_score_adj,
     };
     // Small, short-lived files: kept in memory (/run is tmpfs), not on the data disk.
     let etc_dir = PathBuf::from("/run/kiri").join(spec.id);
@@ -1419,6 +1424,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         groups: host.groups,
         apparmor: host.apparmor,
         selinux: host.selinux,
+        oom_score_adj: host.oom_score_adj,
         ..Default::default()
     };
     // An exec runs under its container's profile, not the default.
@@ -3639,6 +3645,7 @@ fn child_fds(p: &Prepared, io: &ChildStdio) -> Vec<RawFd> {
             selinux: _,
             selinux_mount: _,
             selinux_shared: _,
+            oom_score_adj: _,
         },
         root_ready,
         cgroup_ready,
@@ -3977,6 +3984,13 @@ fn finish_child(p: &Prepared, io: &ChildStdio, console: bool) -> ! {
     // While still root with every capability: raising a hard limit needs
     // CAP_SYS_RESOURCE.
     apply_rlimits(&p.host.rlimits).unwrap_or_else(|e| fail("ulimits", e));
+
+    // CRI oom_score_adj (M2.6c): still root here, before the user
+    // switch and capability drop, so the write always succeeds as
+    // runc's would (a lowered score needs CAP_SYS_RESOURCE).
+    if let Some(adj) = p.host.oom_score_adj {
+        fs::write("/proc/self/oom_score_adj", adj.to_string()).unwrap_or_else(|e| fail("oom_score_adj", e));
+    }
     if console
         && let Some(ns) = p.timer_slack_ns
     {

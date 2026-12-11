@@ -366,6 +366,12 @@ struct ValidatedContainer {
     open_stdin: bool,
     stop_signal: Option<u32>,
     limits: Limits,
+    /// CRI unified cgroup entries + oom_score_adj (M2.6c), carried to
+    /// the agent via host_opts lines (daemon/hostopts.rs). `oom_score_adj`
+    /// 0 means unset (kubelet's QoS values are never exactly 0 in
+    /// practice; the sandbox/workload paths treat 0 as "not specified").
+    unified: std::collections::BTreeMap<String, String>,
+    oom_score_adj: i32,
     cap_add: Vec<String>,
     cap_drop: Vec<String>,
     caps: u64,
@@ -530,8 +536,14 @@ fn validate_container_config(
         (false, false, 0u64, Vec::new(), String::new());
 
     // 12. Linux resources — the representable subset applied honestly;
-    //     the unrepresentable ones rejected.
+    //     the unrepresentable ones rejected. Unified + oom_score_adj
+    //     (M2.6c): kubelet always sends them on cgroup v2
+    //     (memory.oom.group / memory.high from MemoryQoS, QoS-derived
+    //     oom_score_adj), so they are validated and carried to the
+    //     agent via host_opts lines and applied for real there.
     let mut limits = Limits::default();
+    let mut unified: std::collections::BTreeMap<String, String> = Default::default();
+    let mut oom_score_adj: i32 = 0;
     let linux_cfg = config.linux.as_ref();
     if let Some(linux_cfg) = linux_cfg {
         if let Some(resources) = linux_cfg.resources.as_ref() {
@@ -540,15 +552,26 @@ fn validate_container_config(
                     "hugepage limits are not supported at M2.3c",
                 ));
             }
-            if !resources.unified.is_empty() {
-                return Err(Status::unimplemented(
-                    "unified cgroup v2 resources are not supported at M2.3c",
-                ));
+            for (key, value) in &resources.unified {
+                if !crate::daemon::hostopts::valid_unified_key(key) {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid unified cgroup key {key:?}"
+                    )));
+                }
+                if value.is_empty() || value.contains(['\t', '\n', '\r', '\0']) {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid unified cgroup value for {key:?}"
+                    )));
+                }
+                unified.insert(key.clone(), value.clone());
             }
             if resources.oom_score_adj != 0 {
-                return Err(Status::unimplemented(
-                    "oom_score_adj is not supported at M2.3c",
-                ));
+                if !(-1000..=1000).contains(&resources.oom_score_adj) {
+                    return Err(Status::invalid_argument(
+                        "oom_score_adj must be between -1000 and 1000",
+                    ));
+                }
+                oom_score_adj = resources.oom_score_adj as i32;
             }
             if !resources.cpuset_cpus.trim().is_empty() || !resources.cpuset_mems.trim().is_empty()
             {
@@ -725,6 +748,8 @@ fn validate_container_config(
         open_stdin: config.stdin,
         stop_signal,
         limits,
+        unified,
+        oom_score_adj,
         cap_add: Vec::new(),
         cap_drop: Vec::new(),
         caps,
@@ -2277,7 +2302,7 @@ fn build_spec(
         PidMode::Own => String::new(),
     };
 
-    let host_opts = match validated.joins.ipc {
+    let mut host_opts = match validated.joins.ipc {
         IpcMode::JoinPause => {
             if join_pause.is_empty() {
                 return Err(Status::failed_precondition(
@@ -2289,6 +2314,15 @@ fn build_spec(
         IpcMode::Host => serde_json::json!({ "IpcMode": "host" }),
         IpcMode::Private => serde_json::json!({}),
     };
+    // CRI unified cgroup entries + oom_score_adj (M2.6c): carried in
+    // host_opts, emitted as guest lines by daemon/hostopts.rs and
+    // applied by the agent (cgroup writes / init oom_score_adj).
+    if !validated.unified.is_empty() {
+        host_opts["Unified"] = serde_json::json!(validated.unified);
+    }
+    if validated.oom_score_adj != 0 {
+        host_opts["OomScoreAdj"] = serde_json::json!(validated.oom_score_adj);
+    }
 
     // Mount flags from the validated record: `ro` for the readonly
     // contract plus the `noexec`/`nodev`/`nosuid` trio in first-occurrence
@@ -3304,11 +3338,53 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
-        // oom_score_adj → Unimplemented.
+        // oom_score_adj + unified (M2.6c): kubelet always sends both on
+        // cgroup v2; accepted and carried into the Engine spec's
+        // host_opts for the agent to apply.
         let mut config = valid_config("registry.k8s.io/test:1");
+        config.metadata = Some(ContainerMetadata {
+            name: "app-oom".into(),
+            attempt: 0,
+        });
         config.linux = Some(LinuxContainerConfig {
             resources: Some(LinuxContainerResources {
                 oom_score_adj: 100,
+                unified: HashMap::from([("memory.oom.group".to_string(), "1".to_string())]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "create-resources-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        let created_id = resp.get_ref().container_id.clone();
+        let engine_id = workload_of(&svc, "create-resources-sandbox", &created_id)
+            .engine_container_id
+            .unwrap();
+        let host_opts = engine
+            .with(&engine_id, |c| c.spec.host_opts.clone())
+            .unwrap();
+        assert_eq!(host_opts["OomScoreAdj"].as_i64(), Some(100), "{host_opts}");
+        assert_eq!(
+            host_opts["Unified"]["memory.oom.group"].as_str(),
+            Some("1"),
+            "{host_opts}"
+        );
+
+        // Out-of-range oom_score_adj → InvalidArgument.
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.metadata = Some(ContainerMetadata {
+            name: "app2".into(),
+            attempt: 0,
+        });
+        config.linux = Some(LinuxContainerConfig {
+            resources: Some(LinuxContainerResources {
+                oom_score_adj: 5000,
                 ..Default::default()
             }),
             ..Default::default()
@@ -3321,7 +3397,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
         let _ = fs::remove_dir_all(&root);
     }
 

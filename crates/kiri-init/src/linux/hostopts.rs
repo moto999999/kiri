@@ -100,6 +100,12 @@ pub struct HostOpts {
     pub selinux_mount: Option<String>,
     /// SELinux shared file label (`system_u:object_r:container_file_t:s0`).
     pub selinux_shared: Option<String>,
+    /// CRI cgroup v2 unified entries (`memory.high`, `memory.oom.group`,
+    /// …) written into the container cgroup at start (M2.6c).
+    pub unified: Vec<(String, String)>,
+    /// CRI oom_score_adj written to the container init's
+    /// `/proc/self/oom_score_adj` before exec (M2.6c).
+    pub oom_score_adj: Option<i32>,
 }
 
 fn bad(line: &str) -> io::Error {
@@ -182,6 +188,16 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
             ["selinux", c] if super::selinux::valid_context(c) => o.selinux = Some((*c).to_owned()),
             ["selinux-mount", c] if super::selinux::valid_context(c) => o.selinux_mount = Some((*c).to_owned()),
             ["selinux-shared", c] if super::selinux::valid_context(c) => o.selinux_shared = Some((*c).to_owned()),
+            ["unified", key, value] if valid_unified_key(key) && !value.is_empty() => {
+                o.unified.push(((*key).to_owned(), (*value).to_owned()));
+            }
+            ["oomscoreadj", n] => {
+                let n: i32 = n.parse().map_err(|_| bad(line))?;
+                if !(-1000..=1000).contains(&n) {
+                    return Err(bad(line));
+                }
+                o.oom_score_adj = Some(n);
+            }
             _ => return Err(bad(line)),
         }
     }
@@ -192,6 +208,17 @@ pub fn parse(list: StrList<'_>) -> io::Result<HostOpts> {
 /// request is `exec <name>`), not empty.
 fn valid_profile(name: &str) -> bool {
     !name.is_empty() && name.len() <= 255 && name.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// A cgroup v2 unified-control file name (`memory.high`): lowercase
+/// ASCII letters/digits plus `_`, `.`, `-`. Mirrors the daemon-side
+/// validation (`daemon/hostopts.rs`); the key becomes a file name
+/// inside the container cgroup, so no separators are allowed.
+fn valid_unified_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 64
+        && k.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 /// Docker's error for a device it cannot add.
@@ -575,6 +602,17 @@ mod tests {
         let buf = list(&["ipc\tcontainer\t0123456789ab"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         assert_eq!(parse(l).unwrap().ipc, IpcMode::Container("0123456789ab".into()));
+        // CRI unified + oom_score_adj lines (M2.6c).
+        let buf = list(&["unified\tmemory.oom.group\t1", "unified\tmemory.high\tmax", "oomscoreadj\t-100"]);
+        let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+        let o = parse(l).unwrap();
+        assert_eq!(o.unified, [("memory.oom.group".to_string(), "1".to_string()), ("memory.high".to_string(), "max".to_string())]);
+        assert_eq!(o.oom_score_adj, Some(-100));
+        for bad_line in ["unified\t../memory.max\t1", "unified\tmemory.high\t", "oomscoreadj\t5000", "oomscoreadj\tabc"] {
+            let buf = list(&[bad_line]);
+            let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
+            assert!(parse(l).is_err(), "refused: {bad_line:?}");
+        }
         let buf = list(&["group\tvideo"]);
         let kiri_proto::Msg::Retain(l) = kiri_proto::decode(&buf).unwrap() else { panic!() };
         assert_eq!(parse(l).unwrap().apparmor, None);

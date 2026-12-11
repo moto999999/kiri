@@ -315,6 +315,42 @@ pub fn guest_lines(opts: &Value, net_host: bool) -> Result<Vec<String>, String> 
         }
         out.push(format!("group\t{g}"));
     }
+    // CRI cgroup v2 unified resources + oom_score_adj (M2.6c): kubelet
+    // always sends unified entries (memory.oom.group, memory.high/…)
+    // and a QoS-derived oom_score_adj. Carried in host_opts by the CRI
+    // layer only; Docker-API containers never set these keys.
+    if let Some(map) = opts["Unified"].as_object() {
+        let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in entries {
+            let value = value
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.to_string());
+            if !valid_unified_key(key) {
+                return Err(format!("invalid unified cgroup key {key:?}"));
+            }
+            if value.is_empty() || value.contains(['\t', '\n', '\r', '\0']) {
+                return Err(format!("invalid unified cgroup value for {key:?}"));
+            }
+            out.push(format!("unified\t{key}\t{value}"));
+        }
+    } else if !opts["Unified"].is_null() {
+        return Err("invalid Unified: expected an object".into());
+    }
+    match &opts["OomScoreAdj"] {
+        Value::Null => {}
+        Value::Number(n) => {
+            let adj = n
+                .as_i64()
+                .ok_or_else(|| format!("invalid oom_score_adj: {n}"))?;
+            if !(-1000..=1000).contains(&adj) {
+                return Err(format!("oom_score_adj out of range (-1000..=1000): {adj}"));
+            }
+            out.push(format!("oomscoreadj\t{adj}"));
+        }
+        other => return Err(format!("invalid oom_score_adj: {other}")),
+    }
     if let Some(opt) = opts["SecurityOpt"].as_str() {
         return Err(format!("invalid --security-opt: {opt:?}"));
     }
@@ -373,6 +409,18 @@ fn strings(v: &Value) -> Vec<String> {
 
 fn valid_perms(p: &str) -> bool {
     !p.is_empty() && p.len() <= 3 && p.chars().all(|c| "rwm".contains(c))
+}
+
+/// A cgroup v2 unified-control file name (`memory.high`, `cpu.weight`):
+/// lowercase ASCII letters/digits plus `_`, `.` and `-`. No path
+/// separators — the key becomes a file name inside the container
+/// cgroup, so this also blocks escaping it.
+pub(crate) fn valid_unified_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 64
+        && k.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+        })
 }
 
 /// `c 10:200 rwm`, `b 8:* r`, `a *:* rwm`: Docker's
@@ -676,6 +724,37 @@ mod tests {
                 format!("invalid device cgroup format '{rule}'")
             );
         }
+    }
+
+    #[test]
+    fn unified_and_oom_score_adj_lines() {
+        // CRI carries kubelet's unified cgroup entries + oom_score_adj
+        // in host_opts (M2.6c); guest_lines emits sorted unified lines.
+        let opts = json!({
+            "Unified": {"memory.oom.group": "1", "memory.high": "max"},
+            "OomScoreAdj": 100,
+        });
+        assert_eq!(
+            guest_lines(&opts, false).unwrap()[1..],
+            [
+                "unified\tmemory.high\tmax",
+                "unified\tmemory.oom.group\t1",
+                "oomscoreadj\t100",
+            ]
+        );
+        let bad = |o: Value| guest_lines(&o, false).unwrap_err();
+        assert!(
+            bad(json!({"Unified": {"../memory.max": "1"}})).contains("invalid unified"),
+            "path-escaping keys are refused"
+        );
+        assert!(
+            bad(json!({"Unified": {"memory.high": ""}})).contains("invalid unified"),
+            "empty values are refused"
+        );
+        assert!(
+            bad(json!({"OomScoreAdj": 5000})).contains("out of range"),
+            "oom_score_adj range is enforced"
+        );
     }
 
     #[test]

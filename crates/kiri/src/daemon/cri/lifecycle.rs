@@ -31,8 +31,8 @@
 //! (`rpc-coverage.md` M2.3): Windows config, pid/ipc CONTAINER/TARGET,
 //! network CONTAINER/TARGET, `target_id`, `userns_options`, SELinux
 //! options, Localhost seccomp/AppArmor profiles, non-empty sysctls,
-//! and unmappable overhead/resources sub-fields (hugepages, unified,
-//! oom_score_adj, cpusets). `cgroup_parent` and sandbox
+//! and unmappable overhead/resources sub-fields (hugepages, cpusets).
+//! `cgroup_parent` and sandbox
 //! overhead/resources are **recorded, never applied to a pod cgroup**
 //! (design §3.7, risks.md R10 — no per-pod cgroup exists yet; workload
 //! containers enforce their own limits). Sandbox resources are
@@ -110,10 +110,10 @@ enum CreationOutcome {
 }
 
 /// Validates one sandbox overhead/resources value with the same field
-/// policy as workload container resources (containers.rs): hugepages,
-/// unified, oom_score_adj and cpusets are rejected honestly; CPU
-/// quota/period and memory/swap consistency are InvalidArgument. The
-/// mappable subset is recorded (never applied to a pod cgroup).
+/// policy as workload container resources (containers.rs): hugepages
+/// and cpusets are rejected honestly; unified/oom_score_adj are
+/// validated and recorded; CPU quota/period and memory/swap
+/// consistency are InvalidArgument. Never applied to a pod cgroup.
 pub(crate) fn validate_sandbox_resources(
     r: &LinuxContainerResources,
 ) -> Result<SandboxResourcesRecord, Status> {
@@ -122,14 +122,26 @@ pub(crate) fn validate_sandbox_resources(
             "sandbox hugepage limits are not supported",
         ));
     }
-    if !r.unified.is_empty() {
-        return Err(Status::unimplemented(
-            "sandbox unified cgroup v2 resources are not supported",
-        ));
+    // Unified + oom_score_adj (M2.6c): kubelet always sends them on
+    // cgroup v2 (memory.oom.group etc.); validated like workload
+    // containers and recorded (sandbox resources stay record-only).
+    let mut unified: std::collections::BTreeMap<String, String> = Default::default();
+    for (key, value) in &r.unified {
+        if !crate::daemon::hostopts::valid_unified_key(key) {
+            return Err(Status::invalid_argument(format!(
+                "invalid sandbox unified cgroup key {key:?}"
+            )));
+        }
+        if value.is_empty() || value.contains(['\t', '\n', '\r', '\0']) {
+            return Err(Status::invalid_argument(format!(
+                "invalid sandbox unified cgroup value for {key:?}"
+            )));
+        }
+        unified.insert(key.clone(), value.clone());
     }
-    if r.oom_score_adj != 0 {
-        return Err(Status::unimplemented(
-            "sandbox oom_score_adj is not supported",
+    if r.oom_score_adj != 0 && !(-1000..=1000).contains(&r.oom_score_adj) {
+        return Err(Status::invalid_argument(
+            "sandbox oom_score_adj must be between -1000 and 1000",
         ));
     }
     if !r.cpuset_cpus.trim().is_empty() || !r.cpuset_mems.trim().is_empty() {
@@ -171,6 +183,8 @@ pub(crate) fn validate_sandbox_resources(
         cpu_period: r.cpu_period,
         memory_limit_in_bytes: r.memory_limit_in_bytes,
         memory_swap_limit_in_bytes: r.memory_swap_limit_in_bytes,
+        oom_score_adj: r.oom_score_adj,
+        unified,
     })
 }
 
@@ -583,8 +597,8 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             } else {
                 CniAttachmentRecord::pending()
             },
-            overhead: validated.overhead,
-            resources: validated.resources,
+            overhead: validated.overhead.clone(),
+            resources: validated.resources.clone(),
             privileged: validated.privileged,
             readonly_rootfs: validated.readonly_rootfs,
             run_as: validated.user.clone(),

@@ -54,6 +54,20 @@ pub fn apply_limits(dir: &Path, l: &Limits) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes CRI unified cgroup entries (`memory.high`, `memory.oom.group`,
+/// …) into the container cgroup (M2.6c). Same missing-controller
+/// semantics as the fixed limits: a control file the hierarchy does
+/// not delegate is skipped with a note, never fabricated.
+pub fn apply_unified(dir: &Path, entries: &[(String, String)]) -> io::Result<()> {
+    if !dir.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{}: cgroup directory not found", dir.display())));
+    }
+    for (key, value) in entries {
+        write_control(dir, key, value, true)?;
+    }
+    Ok(())
+}
+
 /// Freezes or thaws every process in the cgroup, and waits until it is so.
 pub fn freeze(dir: &Path, frozen: bool) -> io::Result<()> {
     fs::write(dir.join("cgroup.freeze"), if frozen { "1" } else { "0" })?;
@@ -323,6 +337,27 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("memory.swap.max")).unwrap(), "0");
         apply_limits(&dir, &Limits { swap_max: kiri_proto::NO_LIMIT, ..lim }).unwrap();
         assert_eq!(fs::read_to_string(dir.join("memory.swap.max")).unwrap(), "max");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_unified_writes_entries_and_skips_missing_files() {
+        let dir = temp_cgroup("unified");
+        fs::write(dir.join("memory.high"), "").unwrap();
+        fs::write(dir.join("memory.oom.group"), "").unwrap();
+        apply_unified(
+            &dir,
+            &[
+                ("memory.high".to_string(), "max".to_string()),
+                ("memory.oom.group".to_string(), "1".to_string()),
+                // Not delegated in this fake tree: skipped, not created.
+                ("memory.min".to_string(), "0".to_string()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(dir.join("memory.high")).unwrap(), "max");
+        assert_eq!(fs::read_to_string(dir.join("memory.oom.group")).unwrap(), "1");
+        assert!(!dir.join("memory.min").exists(), "missing control files are never fabricated");
         let _ = fs::remove_dir_all(&dir);
     }
 
