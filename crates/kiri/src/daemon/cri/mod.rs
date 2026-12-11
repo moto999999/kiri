@@ -12,10 +12,14 @@
 //! (`RunPodSandbox`, `StopPodSandbox`, `RemovePodSandbox`,
 //! `PodSandboxStatus`, `ListPodSandbox`) and the six workload-container
 //! RPCs (`CreateContainer`, `StartContainer`, `StopContainer`,
-//! `RemoveContainer`, `ContainerStatus`, `ListContainers`) and the six
+//! `RemoveContainer`, `ContainerStatus`, `ListContainers`), the six
 //! ImageService RPCs (`ListImages`, `StreamImages`, `ImageStatus`,
-//! `ImageFsInfo`, `PullImage`, `RemoveImage` in `image.rs`). Everything
-//! else returns `tonic::Status::unimplemented`.
+//! `ImageFsInfo`, `PullImage`, `RemoveImage` in `image.rs`), and the
+//! M2.5c observability RPCs (`ReopenContainerLog` in `containers.rs`;
+//! `ContainerStats`, `ListContainerStats`, `PodSandboxStats`,
+//! `ListPodSandboxStats` in `stats.rs`, with the CRI log tee in
+//! `logfile.rs` driven by `Spec.cri_log_path`). Everything else returns
+//! `tonic::Status::unimplemented`.
 //! `cni.rs` (M2.4) is the native CNI discovery/executor; RunPodSandbox
 //! runs CNI ADD against the pause netns before READY (lifecycle.rs).
 //!
@@ -85,3 +89,4 @@ pub(crate) mod mounts;
 pub(crate) mod pod;
 pub(crate) mod runtime;
 pub(crate) mod server;
+pub(crate) mod stats;

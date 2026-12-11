@@ -218,6 +218,25 @@ pub struct Log {
     followers: Vec<Sender<Record>>,
     /// Kept in memory, not on disk (see `keep_in_memory`).
     ring: Option<Ring>,
+    /// The CRI log tee (see `with_cri_path`): a second, kubelet-readable
+    /// copy of the same records at the CRI log path.
+    cri: Option<CriSink>,
+}
+
+/// The CRI-format copy of a container's output: `<RFC3339Nano> <stream>
+/// <F|P> <line>` records at the kubelet's log path
+/// (`<pod log directory>/<container log path>`), the format kubelet's
+/// `ReadLogs` parses for `kubectl logs`. Writes are buffered like the
+/// engine log's and reach the file on `flush` (every 32 KiB or second,
+/// and whenever a reader asks). The file is kubelet's (logrotate may
+/// move it; `reopen_cri` reopens by path), so it is never rotated or
+/// deleted here.
+#[derive(Debug)]
+struct CriSink {
+    path: PathBuf,
+    file: Option<File>,
+    buf: Vec<u8>,
+    warned: bool,
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -268,6 +287,129 @@ impl Log {
             flushed: Instant::now(),
             followers: Vec::new(),
             ring: None,
+            cri: None,
+        }
+    }
+
+    /// Also keeps this container's output in CRI log format at `path`
+    /// (the joined sandbox log directory + container log path), for
+    /// CRI-owned containers whose Engine Spec carries one. The file is
+    /// created eagerly (parent directories included) so the path
+    /// `ContainerStatus` reports exists and is readable before the
+    /// first line; a failure is warned once and retried on the next
+    /// write, never failing the container.
+    pub fn with_cri_path(mut self, path: &str) -> Log {
+        if !path.trim().is_empty() {
+            self.cri = Some(CriSink {
+                path: PathBuf::from(path),
+                file: None,
+                buf: Vec::new(),
+                warned: false,
+            });
+            self.open_cri();
+        }
+        self
+    }
+
+    /// Opens (creating parent directories) the CRI sink's file for
+    /// appending, when it is not open yet. Warns once per sink.
+    fn open_cri(&mut self) {
+        let Some(cri) = self.cri.as_mut() else {
+            return;
+        };
+        if cri.file.is_some() {
+            return;
+        }
+        let opened = (|| -> io::Result<File> {
+            if let Some(parent) = cri.path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            OpenOptions::new().create(true).append(true).open(&cri.path)
+        })();
+        match opened {
+            Ok(f) => cri.file = Some(f),
+            Err(e) => {
+                if !cri.warned {
+                    cri.warned = true;
+                    crate::diag::warn!(
+                        "opening CRI container log failed",
+                        path = cri.path.display(),
+                        error = e
+                    );
+                }
+            }
+        }
+    }
+
+    /// One record in CRI format into the sink's buffer: `F` when the
+    /// piece ends the line (it carries the newline), `P` for a partial
+    /// piece (the record newline is the terminator, stripped again by
+    /// the reader).
+    fn write_cri(&mut self, stream: Stream, time_ns: u64, line: &[u8]) {
+        if self.cri.is_none() {
+            return;
+        }
+        let full = line.ends_with(b"\n");
+        let stamp =
+            super::time::rfc3339(std::time::UNIX_EPOCH + std::time::Duration::from_nanos(time_ns));
+        let stream_name = match stream {
+            Stream::Stdout => "stdout",
+            Stream::Stderr => "stderr",
+        };
+        let tag = if full { "F" } else { "P" };
+        let mut full_buf = false;
+        if let Some(cri) = self.cri.as_mut() {
+            cri.buf
+                .extend_from_slice(format!("{stamp} {stream_name} {tag} ").as_bytes());
+            cri.buf.extend_from_slice(line);
+            if !full {
+                cri.buf.push(b'\n');
+            }
+            full_buf = cri.buf.len() >= FLUSH_BYTES;
+        }
+        if full_buf {
+            self.flush_cri();
+        }
+    }
+
+    /// Writes the CRI sink's buffered records to its file.
+    fn flush_cri(&mut self) {
+        let Some(cri) = self.cri.as_mut() else {
+            return;
+        };
+        if cri.buf.is_empty() {
+            return;
+        }
+        self.open_cri();
+        let Some(cri) = self.cri.as_mut() else {
+            return;
+        };
+        let Some(file) = cri.file.as_mut() else {
+            // Opening failed (already warned): the buffered copy is
+            // dropped rather than growing without bound; the engine
+            // log remains the durable record.
+            cri.buf.clear();
+            return;
+        };
+        if let Err(e) = file.write_all(&cri.buf) {
+            crate::diag::warn!(
+                "writing CRI container log failed",
+                path = cri.path.display(),
+                error = e
+            );
+            cri.file = None;
+        }
+        cri.buf.clear();
+    }
+
+    /// `ReopenContainerLog`: forgets the open CRI file (after flushing),
+    /// so the next record reopens the path — where an external rotation
+    /// (logrotate moving the old file aside and creating a new one) has
+    /// put the new file. A no-op without a CRI sink.
+    pub fn reopen_cri(&mut self) {
+        self.flush();
+        if let Some(cri) = self.cri.as_mut() {
+            cri.file = None;
         }
     }
 
@@ -306,6 +448,9 @@ impl Log {
             if self.off {
                 continue;
             }
+            // The CRI copy is independent of where the engine copy
+            // lands (file or memory ring).
+            self.write_cri(stream, time, line);
             if let Some(ring) = &mut self.ring {
                 ring.push(stream, time, line);
                 continue;
@@ -330,6 +475,7 @@ impl Log {
 
     /// Writes what is buffered (no fsync).
     pub fn flush(&mut self) {
+        self.flush_cri();
         self.flushed = Instant::now();
         if self.buf.is_empty() {
             return;
@@ -356,8 +502,16 @@ impl Log {
         self.flush();
     }
 
-    /// Deletes the files: the container is gone.
+    /// Deletes the files: the container is gone. The CRI copy's file is
+    /// kubelet's (in the pod log directory, outside this log's
+    /// directory): it is flushed and closed here, but left in place for
+    /// kubelet's own cleanup — deleting it would race `kubectl logs`
+    /// on a just-removed container.
     pub fn remove(&mut self) {
+        self.flush_cri();
+        if let Some(cri) = self.cri.as_mut() {
+            cri.file = None;
+        }
         self.gone = true;
         self.followers.clear();
         self.buf.clear();
@@ -943,5 +1097,55 @@ mod tests {
         assert!(!d.exists());
         assert_eq!(log.path(), "");
         assert_eq!(log.snapshot(None).tail(None).count(), 0);
+    }
+
+    #[test]
+    fn cri_tee_writes_cri_format_and_reopens_after_rotation() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let stamp = |ns: u64| super::super::time::rfc3339(UNIX_EPOCH + Duration::from_nanos(ns));
+        let dir = tmp("cri-tee");
+        let cri_dir = tmp("cri-tee-out");
+        let cri_path = cri_dir.join("sub").join("app").join("0.log");
+        let mut log =
+            Log::new(dir.clone(), &LogConfig::default()).with_cri_path(cri_path.to_str().unwrap());
+        // Created eagerly, parents included, before any output.
+        assert!(cri_path.exists());
+
+        log.append(Stream::Stdout, 1_700_000_000_000_000_001, b"hello\n");
+        log.append(Stream::Stderr, 1_700_000_000_000_000_002, b"partial");
+        log.append(Stream::Stdout, 1_700_000_000_000_000_003, b" rest\n");
+        log.append(Stream::Stdout, 1_700_000_000_000_000_004, b"\n");
+        log.flush();
+
+        let content = fs::read_to_string(&cri_path).unwrap();
+        let expected = format!(
+            "{} stdout F hello\n{} stderr P partial\n{} stdout F  rest\n{} stdout F \n",
+            stamp(1_700_000_000_000_000_001),
+            stamp(1_700_000_000_000_000_002),
+            stamp(1_700_000_000_000_000_003),
+            stamp(1_700_000_000_000_000_004),
+        );
+        assert_eq!(content, expected);
+
+        // External rotation: the file is moved aside and a new one
+        // created; reopening sends later records to the new file and
+        // leaves the rotated one untouched.
+        let rotated = cri_dir.join("sub").join("app").join("0.log.1");
+        fs::rename(&cri_path, &rotated).unwrap();
+        fs::write(&cri_path, b"").unwrap();
+        log.reopen_cri();
+        log.append(Stream::Stdout, 1_700_000_000_000_000_005, b"after\n");
+        log.flush();
+        assert_eq!(
+            fs::read_to_string(&cri_path).unwrap(),
+            format!("{} stdout F after\n", stamp(1_700_000_000_000_000_005))
+        );
+        assert_eq!(fs::read_to_string(&rotated).unwrap(), expected);
+
+        // Removal deletes the engine log directory, not the CRI file.
+        log.remove();
+        assert!(!dir.exists());
+        assert!(cri_path.exists());
+        let _ = fs::remove_dir_all(&cri_dir);
     }
 }

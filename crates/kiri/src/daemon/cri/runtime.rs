@@ -1,9 +1,12 @@
 //! `RuntimeService` handlers — M2.2 scope.
 //!
 //! Implemented: Version, RuntimeConfig, Status (M2.2), the five PodSandbox
-//! lifecycle RPCs (M2.3b) and the six workload-container lifecycle RPCs
+//! lifecycle RPCs (M2.3b), the six workload-container lifecycle RPCs
 //! (M2.3c: CreateContainer, StartContainer, StopContainer, RemoveContainer,
-//! ContainerStatus, ListContainers). Every other RPC is
+//! ContainerStatus, ListContainers) and the M2.5c observability RPCs
+//! (ReopenContainerLog, ContainerStats, ListContainerStats,
+//! PodSandboxStats, ListPodSandboxStats — handlers in `containers.rs`
+//! and `stats.rs`, delegated below). Every other RPC is
 //! `tonic::Status::unimplemented` via the generated default stubs
 //! (`generate_default_stubs(true)`, checked in at `generated/runtime.v1.rs`).
 //!
@@ -148,6 +151,15 @@ pub(crate) struct RuntimeServiceImpl {
     // put-then-lock dance before any lifecycle state mutation, held across
     // the whole RPC's engine work — unrelated sandboxes stay independent.
     sandbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    // How one container's raw usage sample is collected (M2.5c):
+    // production is `Engine::stats` (the guest cgroup/netns sample);
+    // tests substitute a fixed sample, the same injection seam the
+    // netns resolver above uses. Always called in `spawn_blocking`.
+    stats_fn: Arc<
+        dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, crate::daemon::engine::Error>
+            + Send
+            + Sync,
+    >,
 }
 
 impl std::fmt::Debug for RuntimeServiceImpl {
@@ -194,7 +206,37 @@ impl RuntimeServiceImpl {
             cni,
             netns_resolver,
             sandbox_locks: Mutex::new(HashMap::new()),
+            stats_fn: Arc::new(|engine, id| engine.stats(id).map(|(_, _, s)| s)),
         }
+    }
+
+    /// Substitutes the container-stats sampler (tests; production uses
+    /// `Engine::stats`). Mirrors `with_netns_resolver`'s seam.
+    pub(crate) fn with_stats_fn(
+        mut self,
+        stats_fn: Arc<
+            dyn Fn(
+                    &Engine,
+                    &str,
+                )
+                    -> Result<kiri_proto::ContainerStats, crate::daemon::engine::Error>
+                + Send
+                + Sync,
+        >,
+    ) -> Self {
+        self.stats_fn = stats_fn;
+        self
+    }
+
+    /// The container-stats sampler (M2.5c).
+    pub(crate) fn stats_fn(
+        &self,
+    ) -> Arc<
+        dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, crate::daemon::engine::Error>
+            + Send
+            + Sync,
+    > {
+        self.stats_fn.clone()
     }
 
     /// The native CNI executor (M2.4).
@@ -487,6 +529,41 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         request: Request<ListContainersRequest>,
     ) -> Result<Response<ListContainersResponse>, Status> {
         self.list_containers(request.into_inner()).await
+    }
+
+    async fn reopen_container_log(
+        &self,
+        request: Request<ReopenContainerLogRequest>,
+    ) -> Result<Response<ReopenContainerLogResponse>, Status> {
+        self.reopen_container_log(request.into_inner()).await
+    }
+
+    async fn container_stats(
+        &self,
+        request: Request<ContainerStatsRequest>,
+    ) -> Result<Response<ContainerStatsResponse>, Status> {
+        self.container_stats(request.into_inner()).await
+    }
+
+    async fn list_container_stats(
+        &self,
+        request: Request<ListContainerStatsRequest>,
+    ) -> Result<Response<ListContainerStatsResponse>, Status> {
+        self.list_container_stats(request.into_inner()).await
+    }
+
+    async fn pod_sandbox_stats(
+        &self,
+        request: Request<PodSandboxStatsRequest>,
+    ) -> Result<Response<PodSandboxStatsResponse>, Status> {
+        self.pod_sandbox_stats(request.into_inner()).await
+    }
+
+    async fn list_pod_sandbox_stats(
+        &self,
+        request: Request<ListPodSandboxStatsRequest>,
+    ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
+        self.list_pod_sandbox_stats(request.into_inner()).await
     }
 }
 

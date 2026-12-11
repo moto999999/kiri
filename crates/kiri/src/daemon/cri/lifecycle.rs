@@ -543,6 +543,8 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 init: None,
                 extra_networks: Vec::new(),
                 log_config: crate::daemon::logfile::LogConfig::default(),
+                // The pause is not a CRI workload: no CRI log tee.
+                cri_log_path: String::new(),
                 ipv4_address: String::new(),
                 ipv6_address: String::new(),
                 mac_address: String::new(),

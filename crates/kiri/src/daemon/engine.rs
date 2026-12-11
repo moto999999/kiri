@@ -776,6 +776,12 @@ pub struct Spec {
     /// `--log-driver` / `--log-opt`; containers from before it have the default.
     #[serde(default)]
     pub log_config: super::logfile::LogConfig,
+    /// CRI only: the kubelet log file this container's output is also
+    /// written to in CRI format (`<pod log directory>/<log path>`),
+    /// set at CRI create from the durable sandbox record. Empty for
+    /// Docker containers (and CRI containers created before it).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cri_log_path: String,
     /// `--ip` / Compose `ipv4_address` on `network_mode`; empty for any.
     #[serde(default)]
     pub ipv4_address: String,
@@ -4279,10 +4285,13 @@ impl Engine {
                     extra_ifs: Vec::new(),
                     ip6: None,
                     extra_ip6s: Vec::new(),
-                    log: Arc::new(Mutex::new(super::logfile::Log::new(
-                        super::logfile::dir(self.store.root(), &s.id),
-                        &s.spec.log_config,
-                    ))),
+                    log: Arc::new(Mutex::new(
+                        super::logfile::Log::new(
+                            super::logfile::dir(self.store.root(), &s.id),
+                            &s.spec.log_config,
+                        )
+                        .with_cri_path(&s.spec.cri_log_path),
+                    )),
                     attached: Vec::new(),
                     spec: s.spec,
                 };
@@ -5562,9 +5571,10 @@ impl Engine {
         }
         let id = random_hex(32);
         let persist = !spec.auto_remove;
-        let (log_dir, log_config) = (
+        let (log_dir, log_config, cri_log_path) = (
             super::logfile::dir(self.store.root(), &id),
             spec.log_config.clone(),
+            spec.cri_log_path.clone(),
         );
         let mut st = self.lock();
         let name = match name.filter(|n| !n.is_empty()) {
@@ -5654,7 +5664,9 @@ impl Engine {
                 extra_ifs: Vec::new(),
                 ip6: None,
                 extra_ip6s: Vec::new(),
-                log: Arc::new(Mutex::new(super::logfile::Log::new(log_dir, &log_config))),
+                log: Arc::new(Mutex::new(
+                    super::logfile::Log::new(log_dir, &log_config).with_cri_path(&cri_log_path),
+                )),
                 attached: Vec::new(),
             },
         );
@@ -7817,6 +7829,23 @@ impl Engine {
     /// Where a container's log is, for inspect's `LogPath`.
     pub fn log_path(c: &Container) -> String {
         lock_log(&c.log).path()
+    }
+
+    /// Reopens the container's CRI log file by path (CRI
+    /// `ReopenContainerLog`, after an external rotation). A container
+    /// without a CRI log path has nothing to reopen and succeeds.
+    pub fn reopen_log(&self, key: &str) -> Result<(), Error> {
+        let log = {
+            let st = self.lock();
+            let id = resolve(&st, key)?;
+            st.containers
+                .get(&id)
+                .expect("resolved container")
+                .log
+                .clone()
+        };
+        lock_log(&log).reopen_cri();
+        Ok(())
     }
 
     pub fn input(&self, id: &str, data: &[u8]) -> io::Result<()> {
@@ -17070,6 +17099,7 @@ mod volume_remove_tests {
                     ("max-size".into(), "20m".into()),
                 ]),
             },
+            cri_log_path: String::new(),
             ipv4_address: "172.20.0.9".into(),
             ipv6_address: "fd00:20::9".into(),
             mac_address: "02:42:ac:14:00:09".into(),

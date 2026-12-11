@@ -1,0 +1,916 @@
+//! Container and pod-sandbox statistics RPCs (M2.5c).
+//!
+//! `ContainerStats`, `ListContainerStats`, `PodSandboxStats` and
+//! `ListPodSandboxStats`, mapped from the one sample the Engine already
+//! collects for `docker stats` (`Engine::stats` → the guest agent's
+//! cgroup/netns reading, `kiri_proto::ContainerStats`).
+//!
+//! What maps honestly, and what is deliberately omitted rather than
+//! zero-filled:
+//!
+//! - CPU: `usage_core_nano_seconds` from `cpu_usage_usec` (µs → ns). No
+//!   windowed rate (`usage_nano_cores`) — that needs two samples and a
+//!   retained previous value per container, which Kiri does not keep;
+//!   kubelet/cAdvisor derives rates from successive cumulative samples.
+//!   No PSI (the agent does not collect it for containers).
+//! - Memory: `working_set_bytes` = `mem_current − mem_inactive_file`
+//!   (the reclaimable page cache Docker also leaves out of usage),
+//!   `usage_bytes` = `mem_current`, and `available_bytes` =
+//!   limit − working set only when the container has a finite limit
+//!   (`mem_max > 0`; the agent reads cgroup `memory.max`, where `max`
+//!   parses to 0). RSS and page faults are not collected — omitted.
+//! - `writable_layer`, `swap` and `io`: omitted. The writable-layer
+//!   size exists only as a guest-wide disk walk (`system df`), far too
+//!   heavy per stats call; swap usage and blkio PSI are not collected
+//!   by the agent at all. An omitted CRI field is "not measured";
+//!   a zero field would claim a measurement that never happened.
+//! - Pod aggregates are sums over the sandbox's workload containers
+//!   that produced a sample (the pause container is not a workload
+//!   record — consistent with `ListContainers` — so pod CPU/memory
+//!   exclude pause overhead; network usage is omitted entirely
+//!   because the agent sums interfaces without names or error
+//!   counters, and summing one netns across its containers would
+//!   double-count). Process count is the sum of the sampled
+//!   containers' cgroup pids (`pids.current`).
+//! - Timestamps are when the daemon received the sample (Unix ns):
+//!   the agent's `read_ns` is guest CLOCK_BOOTTIME, a different clock
+//!   that cannot be converted here.
+//!
+//! A container that is not running (or has no Engine container yet)
+//! produces attributes with no measurements, never zeros. Single
+//! `ContainerStats` on a running container whose sample fails is an
+//! `Internal` error; list calls skip containers without a sample.
+//! Unknown/removed containers are `NotFound` (single) or absent (list).
+
+use std::collections::HashMap;
+
+use tonic::{Response, Status};
+
+use crate::daemon::cri::containers::find_container;
+use crate::daemon::cri::generated::runtime_v1::*;
+use crate::daemon::cri::pod::{ContainerRecord, PodSandboxRecord, WorkloadState, unix_ns};
+use crate::daemon::engine::{Error as EngineError, Status as EngineStatus};
+
+fn attributes_of(record: &ContainerRecord) -> ContainerAttributes {
+    ContainerAttributes {
+        id: record.container_id.clone(),
+        metadata: Some(ContainerMetadata {
+            name: record.metadata_name.clone(),
+            attempt: record.metadata_attempt,
+        }),
+        labels: record
+            .labels
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        annotations: record
+            .annotations
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    }
+}
+
+/// The working set of one sample: current memory minus the reclaimable
+/// inactive page cache.
+fn working_set(sample: &kiri_proto::ContainerStats) -> u64 {
+    sample.mem_current.saturating_sub(sample.mem_inactive_file)
+}
+
+fn cpu_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> CpuUsage {
+    CpuUsage {
+        timestamp,
+        usage_core_nano_seconds: Some(UInt64Value {
+            value: sample.cpu_usage_usec.saturating_mul(1000),
+        }),
+        usage_nano_cores: None,
+        psi: None,
+    }
+}
+
+fn memory_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> MemoryUsage {
+    let working = working_set(sample);
+    MemoryUsage {
+        timestamp,
+        working_set_bytes: Some(UInt64Value { value: working }),
+        available_bytes: (sample.mem_max > 0).then(|| UInt64Value {
+            value: sample.mem_max.saturating_sub(working),
+        }),
+        usage_bytes: Some(UInt64Value {
+            value: sample.mem_current,
+        }),
+        rss_bytes: None,
+        page_faults: None,
+        major_page_faults: None,
+        psi: None,
+    }
+}
+
+fn map_sample(record: &ContainerRecord, sample: &kiri_proto::ContainerStats) -> ContainerStats {
+    let timestamp = unix_ns() as i64;
+    ContainerStats {
+        attributes: Some(attributes_of(record)),
+        cpu: Some(cpu_usage(sample, timestamp)),
+        memory: Some(memory_usage(sample, timestamp)),
+        writable_layer: None,
+        swap: None,
+        io: None,
+    }
+}
+
+impl crate::daemon::cri::runtime::RuntimeServiceImpl {
+    /// One workload's mapped stats plus its raw sample, when the Engine
+    /// confirms the container is running and a sample was collected.
+    /// `Ok(None)` is "no measurement available" (not created yet, not
+    /// running, exited between probe and sample); a sampler failure on
+    /// a running container is the `Err` arm for the caller to map.
+    async fn sampled_stats(
+        &self,
+        record: &ContainerRecord,
+    ) -> Result<Option<(ContainerStats, kiri_proto::ContainerStats)>, Status> {
+        let Some(engine_id) = record.engine_container_id.clone() else {
+            return Ok(None);
+        };
+        let probe = self.probe_workload(Some(engine_id.clone())).await;
+        if !matches!(probe, Some((EngineStatus::Running, _))) {
+            return Ok(None);
+        }
+        let engine = self.engine();
+        let sampler = self.stats_fn();
+        let sampled = tokio::task::spawn_blocking(move || sampler(&engine, &engine_id))
+            .await
+            .map_err(|e| Status::internal(format!("container stats failed: {e}")))?;
+        match sampled {
+            Ok(sample) => Ok(Some((map_sample(record, &sample), sample))),
+            // Raced with an exit between probe and sample: no sample,
+            // honestly absent rather than an error for a gone container.
+            Err(EngineError::Conflict(_)) | Err(EngineError::NotFound(_)) => Ok(None),
+            Err(e) => Err(Status::internal(format!(
+                "container stats for {} failed: {e:?}",
+                record.container_id
+            ))),
+        }
+    }
+
+    /// `ContainerStats` — one workload's stats. A stopped or
+    /// not-yet-created container answers with its attributes and no
+    /// measurements; unknown and removed containers are `NotFound`.
+    pub(crate) async fn container_stats(
+        &self,
+        request: ContainerStatsRequest,
+    ) -> Result<Response<ContainerStatsResponse>, Status> {
+        let container_id = request.container_id.trim().to_string();
+        if container_id.is_empty() {
+            return Err(Status::invalid_argument("container_id is required"));
+        }
+        let lock = self.sandbox_lock_for_container(&container_id).await?;
+        let _guard = lock.lock().await;
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            find_container(&store, &container_id)?.1
+        };
+        if record.state == WorkloadState::Removed {
+            return Err(Status::not_found(format!(
+                "no such container {container_id}"
+            )));
+        }
+        let stats = match self.sampled_stats(&record).await? {
+            Some((mapped, _)) => mapped,
+            None => ContainerStats {
+                attributes: Some(attributes_of(&record)),
+                cpu: None,
+                memory: None,
+                writable_layer: None,
+                swap: None,
+                io: None,
+            },
+        };
+        Ok(Response::new(ContainerStatsResponse { stats: Some(stats) }))
+    }
+
+    /// `ListContainerStats` — stats of the running workload containers
+    /// matching the id/pod/label filters (ANDed, exact). Containers
+    /// without a sample are absent, as the proto specifies ("stats of
+    /// all running containers").
+    pub(crate) async fn list_container_stats(
+        &self,
+        request: ListContainerStatsRequest,
+    ) -> Result<Response<ListContainerStatsResponse>, Status> {
+        let filter = request.filter.as_ref();
+        let id_filter = filter.map(|f| f.id.trim().to_string()).unwrap_or_default();
+        let pod_filter = filter
+            .map(|f| f.pod_sandbox_id.trim().to_string())
+            .unwrap_or_default();
+        let label_selector: HashMap<String, String> =
+            filter.map(|f| f.label_selector.clone()).unwrap_or_default();
+
+        let records: Vec<(String, ContainerRecord)> = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .list()
+                .iter()
+                .flat_map(|sandbox| {
+                    sandbox
+                        .workload_containers
+                        .iter()
+                        .filter(|c| !c.state.is_terminal())
+                        .map(|c| (sandbox.sandbox_id.clone(), c.clone()))
+                })
+                .collect()
+        };
+
+        let mut stats = Vec::new();
+        for (sandbox_id, record) in records {
+            if !id_filter.is_empty() && record.container_id != id_filter {
+                continue;
+            }
+            if !pod_filter.is_empty() && sandbox_id != pod_filter {
+                continue;
+            }
+            if !label_selector
+                .iter()
+                .all(|(k, v)| record.labels.get(k).is_some_and(|actual| actual == v))
+            {
+                continue;
+            }
+            match self.sampled_stats(&record).await {
+                Ok(Some((mapped, _))) => stats.push(mapped),
+                Ok(None) => {}
+                // A failed sample excludes this container (the next
+                // kubelet poll retries it); it does not fail the list.
+                Err(e) => {
+                    crate::diag::warn!(
+                        "skipping container without stats in list",
+                        container = record.container_id,
+                        error = e.message()
+                    );
+                }
+            }
+        }
+        Ok(Response::new(ListContainerStatsResponse { stats }))
+    }
+
+    /// One sandbox's aggregated stats from its workload records.
+    async fn pod_sandbox_stats_for(&self, sandbox: &PodSandboxRecord) -> PodSandboxStats {
+        let mut containers = Vec::new();
+        let mut samples = Vec::new();
+        for record in sandbox
+            .workload_containers
+            .iter()
+            .filter(|c| !c.state.is_terminal())
+        {
+            if let Ok(Some((mapped, sample))) = self.sampled_stats(record).await {
+                containers.push(mapped);
+                samples.push(sample);
+            }
+        }
+        let timestamp = unix_ns() as i64;
+        let linux = if samples.is_empty() {
+            LinuxPodSandboxStats {
+                cpu: None,
+                memory: None,
+                network: None,
+                process: None,
+                containers,
+                io: None,
+            }
+        } else {
+            let cpu = CpuUsage {
+                timestamp,
+                usage_core_nano_seconds: Some(UInt64Value {
+                    value: samples
+                        .iter()
+                        .map(|s| s.cpu_usage_usec.saturating_mul(1000))
+                        .sum(),
+                }),
+                usage_nano_cores: None,
+                psi: None,
+            };
+            let working_total: u64 = samples.iter().map(working_set).sum();
+            // Available is the sum of limits minus the sum of working
+            // sets, only when every sampled container has a finite
+            // limit — a partial sum would invent a pod limit.
+            let available = samples.iter().all(|s| s.mem_max > 0).then(|| UInt64Value {
+                value: samples
+                    .iter()
+                    .map(|s| s.mem_max)
+                    .sum::<u64>()
+                    .saturating_sub(working_total),
+            });
+            let memory = MemoryUsage {
+                timestamp,
+                working_set_bytes: Some(UInt64Value {
+                    value: working_total,
+                }),
+                available_bytes: available,
+                usage_bytes: Some(UInt64Value {
+                    value: samples.iter().map(|s| s.mem_current).sum(),
+                }),
+                rss_bytes: None,
+                page_faults: None,
+                major_page_faults: None,
+                psi: None,
+            };
+            let process = ProcessUsage {
+                timestamp,
+                process_count: Some(UInt64Value {
+                    value: samples.iter().map(|s| u64::from(s.pids)).sum(),
+                }),
+            };
+            LinuxPodSandboxStats {
+                cpu: Some(cpu),
+                memory: Some(memory),
+                network: None,
+                process: Some(process),
+                containers,
+                io: None,
+            }
+        };
+        PodSandboxStats {
+            attributes: Some(PodSandboxAttributes {
+                id: sandbox.sandbox_id.clone(),
+                metadata: Some(PodSandboxMetadata {
+                    name: sandbox.metadata_name.clone(),
+                    namespace: sandbox.namespace.clone(),
+                    uid: sandbox.uid.clone(),
+                    attempt: sandbox.attempt,
+                }),
+                labels: sandbox
+                    .labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                annotations: sandbox
+                    .annotations
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            }),
+            linux: Some(linux),
+            windows: None,
+        }
+    }
+
+    /// `PodSandboxStats` — one sandbox's aggregated stats. An unknown
+    /// or removed sandbox is `NotFound`; a sandbox with no running
+    /// workloads answers with attributes and empty linux stats.
+    pub(crate) async fn pod_sandbox_stats(
+        &self,
+        request: PodSandboxStatsRequest,
+    ) -> Result<Response<PodSandboxStatsResponse>, Status> {
+        let sandbox_id = request.pod_sandbox_id.trim().to_string();
+        if sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("pod_sandbox_id is required"));
+        }
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+        let sandbox = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .get(&sandbox_id)
+                .filter(|s| s.state != crate::daemon::cri::pod::RecordState::Removed)
+                .cloned()
+                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?
+        };
+        let stats = self.pod_sandbox_stats_for(&sandbox).await;
+        Ok(Response::new(PodSandboxStatsResponse {
+            stats: Some(stats),
+        }))
+    }
+
+    /// `ListPodSandboxStats` — stats of the non-removed sandboxes
+    /// matching the id/label filters (ANDed, exact).
+    pub(crate) async fn list_pod_sandbox_stats(
+        &self,
+        request: ListPodSandboxStatsRequest,
+    ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
+        let filter = request.filter.as_ref();
+        let id_filter = filter.map(|f| f.id.trim().to_string()).unwrap_or_default();
+        let label_selector: HashMap<String, String> =
+            filter.map(|f| f.label_selector.clone()).unwrap_or_default();
+        let sandboxes: Vec<PodSandboxRecord> = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .list()
+                .iter()
+                .filter(|s| s.state != crate::daemon::cri::pod::RecordState::Removed)
+                .filter(|s| id_filter.is_empty() || s.sandbox_id == id_filter)
+                .filter(|s| {
+                    label_selector
+                        .iter()
+                        .all(|(k, v)| s.labels.get(k).is_some_and(|actual| actual == v))
+                })
+                .cloned()
+                .collect()
+        };
+        let mut stats = Vec::new();
+        for sandbox in &sandboxes {
+            stats.push(self.pod_sandbox_stats_for(sandbox).await);
+        }
+        Ok(Response::new(ListPodSandboxStatsResponse { stats }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::cri::config::CriConfig;
+    use crate::daemon::cri::pod::{
+        ContainerRecord, ImageRecord, PodSandboxRecord, PodSandboxStore, RecordState, WorkloadState,
+    };
+    use crate::daemon::cri::runtime::RuntimeServiceImpl;
+    use crate::daemon::engine::{Engine, Status as EngineStatus, boot_without_vm};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    fn sample(
+        cpu_usec: u64,
+        current: u64,
+        inactive: u64,
+        max: u64,
+        pids: u32,
+    ) -> kiri_proto::ContainerStats {
+        kiri_proto::ContainerStats {
+            cpu_usage_usec: cpu_usec,
+            mem_current: current,
+            mem_inactive_file: inactive,
+            mem_max: max,
+            pids,
+            ..Default::default()
+        }
+    }
+
+    struct Fixture {
+        root: std::path::PathBuf,
+        svc: RuntimeServiceImpl,
+        // engine container id -> sample the fake sampler returns, or
+        // None to make the sampler fail with an Internal-shaped error.
+        samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>>,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// A service over a VM-free engine, one sandbox (`sb1`) with two
+    /// workloads: `running` (Engine Running, sampled) and `stopped`
+    /// (Engine Created, never sampled). Returns also the engine ids.
+    fn fixture(name: &str) -> (Fixture, String, String) {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-stats-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = boot_without_vm(&root);
+        let make_container = |engine: &Arc<Engine>, cname: &str, running: bool| {
+            let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+                "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+            let image = kiri_image::Image {
+                mirror: None,
+                name: "example/app:v1".into(),
+                digest: "sha256:cfg".into(),
+                index_digest: None,
+                config_digest: "sha256:cfg".into(),
+                layers: Vec::new(),
+                size: 0,
+                platform: "linux/amd64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+            };
+            let id = engine.create(Some(cname.into()), spec, &image).unwrap();
+            if running {
+                engine.set_status(&id, EngineStatus::Running);
+            }
+            id
+        };
+        let running_engine_id = make_container(&engine, "running-one", true);
+        let stopped_engine_id = make_container(&engine, "stopped-one", false);
+
+        let workload = |container_id: &str,
+                        engine_id: &str,
+                        state: WorkloadState,
+                        labels: &[(&str, &str)]| ContainerRecord {
+            container_id: container_id.into(),
+            engine_container_id: Some(engine_id.into()),
+            metadata_name: container_id.into(),
+            metadata_attempt: 0,
+            image: ImageRecord {
+                image: "example/app:v1".into(),
+                image_ref: String::new(),
+                image_id: "sha256:cfg".into(),
+                annotations: BTreeMap::new(),
+            },
+            labels: labels
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            annotations: BTreeMap::new(),
+            log_path: "app/0.log".into(),
+            mounts: Vec::new(),
+            state,
+            created_ns: 1,
+            started_ns: None,
+            finished_ns: None,
+            exit_code: 0,
+        };
+        let sandbox = PodSandboxRecord {
+            sandbox_id: "sb1".into(),
+            pause_container_id: None,
+            metadata_name: "web".into(),
+            namespace: "default".into(),
+            uid: "uid-1".into(),
+            attempt: 2,
+            hostname: "web".into(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::from([("app".into(), "web".into())]),
+            annotations: BTreeMap::new(),
+            state: RecordState::Ready,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: None,
+            workload_containers: vec![
+                workload(
+                    "running",
+                    &running_engine_id,
+                    WorkloadState::Running,
+                    &[("app", "web")],
+                ),
+                workload(
+                    "stopped",
+                    &stopped_engine_id,
+                    WorkloadState::Created,
+                    &[("app", "db")],
+                ),
+            ],
+            cni: Default::default(),
+        };
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        pod_store.lock().unwrap().add_sandbox(sandbox).unwrap();
+
+        let samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (samples2, calls2) = (samples.clone(), calls.clone());
+        let sampler: Arc<
+            dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, EngineError> + Send + Sync,
+        > = Arc::new(move |_engine, id| {
+            calls2.lock().unwrap().push(id.to_string());
+            match samples2.lock().unwrap().get(id) {
+                Some(Some(s)) => Ok(*s),
+                Some(None) => Err(EngineError::Io(std::io::Error::other("sampler boom"))),
+                None => Err(EngineError::Conflict("not sampled".into())),
+            }
+        });
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("no-conf")),
+            Some(root.join("no-bin")),
+            std::time::Duration::from_secs(5),
+        );
+        let svc =
+            RuntimeServiceImpl::new(engine, config, pod_store, Vec::new()).with_stats_fn(sampler);
+        (
+            Fixture {
+                root,
+                svc,
+                samples,
+                calls,
+            },
+            running_engine_id,
+            stopped_engine_id,
+        )
+    }
+
+    fn set_sample(fx: &Fixture, engine_id: &str, s: Option<kiri_proto::ContainerStats>) {
+        fx.samples.lock().unwrap().insert(engine_id.into(), s);
+    }
+
+    #[tokio::test]
+    async fn container_stats_maps_running_and_attributes_only_when_stopped() {
+        let (fx, running_id, stopped_id) = fixture("single");
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+        // Even with a sample registered, a stopped container is not sampled.
+        set_sample(&fx, &stopped_id, Some(sample(9, 9, 0, 9, 9)));
+
+        let resp = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: "running".into(),
+            })
+            .await
+            .unwrap();
+        let st = resp.get_ref().stats.as_ref().unwrap();
+        assert_eq!(st.attributes.as_ref().unwrap().id, "running");
+        assert_eq!(
+            st.cpu
+                .as_ref()
+                .unwrap()
+                .usage_core_nano_seconds
+                .as_ref()
+                .unwrap()
+                .value,
+            2_000_000_000,
+            "microseconds become nanoseconds"
+        );
+        assert!(st.cpu.as_ref().unwrap().timestamp > 0);
+        assert!(st.cpu.as_ref().unwrap().usage_nano_cores.is_none());
+        let mem = st.memory.as_ref().unwrap();
+        assert_eq!(mem.working_set_bytes.as_ref().unwrap().value, 700);
+        assert_eq!(mem.usage_bytes.as_ref().unwrap().value, 1000);
+        assert_eq!(mem.available_bytes.as_ref().unwrap().value, 3300);
+        assert!(mem.rss_bytes.is_none() && mem.page_faults.is_none());
+        assert!(st.writable_layer.is_none() && st.swap.is_none() && st.io.is_none());
+
+        let resp = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: "stopped".into(),
+            })
+            .await
+            .unwrap();
+        let st = resp.get_ref().stats.as_ref().unwrap();
+        assert_eq!(st.attributes.as_ref().unwrap().id, "stopped");
+        assert!(
+            st.cpu.is_none() && st.memory.is_none(),
+            "no fabricated zeros"
+        );
+        assert!(
+            !fx.calls.lock().unwrap().iter().any(|c| *c == stopped_id),
+            "a stopped container is never sampled"
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn container_stats_validates_and_reports_missing() {
+        let (fx, _, _) = fixture("validate");
+        let err = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: " ".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: "no-such".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn container_stats_running_sample_failure_is_internal() {
+        let (fx, running_id, _) = fixture("sample-fails");
+        set_sample(&fx, &running_id, None);
+        let err = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: "running".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn list_container_stats_filters_and_matches_single() {
+        let (fx, running_id, _) = fixture("list");
+        set_sample(&fx, &running_id, Some(sample(5_000, 2000, 500, 0, 1)));
+
+        let all = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            all.stats.len(),
+            1,
+            "only the running container: {:?}",
+            all.stats
+        );
+        // Unlimited memory: no available figure is invented.
+        let mem = all.stats[0].memory.as_ref().unwrap();
+        assert_eq!(mem.working_set_bytes.as_ref().unwrap().value, 1500);
+        assert!(mem.available_bytes.is_none());
+
+        // Consistency with the single-container call.
+        let single = fx
+            .svc
+            .container_stats(ContainerStatsRequest {
+                container_id: "running".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .stats
+            .unwrap();
+        assert_eq!(
+            single.cpu.unwrap().usage_core_nano_seconds,
+            all.stats[0].cpu.clone().unwrap().usage_core_nano_seconds
+        );
+
+        let by_label = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest {
+                filter: Some(ContainerStatsFilter {
+                    id: String::new(),
+                    pod_sandbox_id: String::new(),
+                    label_selector: std::collections::HashMap::from([("app".into(), "web".into())]),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(by_label.stats.len(), 1);
+        let by_pod = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest {
+                filter: Some(ContainerStatsFilter {
+                    id: "running".into(),
+                    pod_sandbox_id: "sb1".into(),
+                    label_selector: std::collections::HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(by_pod.stats.len(), 1);
+        let wrong_pod = fx
+            .svc
+            .list_container_stats(ListContainerStatsRequest {
+                filter: Some(ContainerStatsFilter {
+                    id: String::new(),
+                    pod_sandbox_id: "other".into(),
+                    label_selector: std::collections::HashMap::new(),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(wrong_pod.stats.is_empty());
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn pod_sandbox_stats_aggregates_sampled_workloads() {
+        let (fx, running_id, _) = fixture("pod");
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+
+        let resp = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: "sb1".into(),
+            })
+            .await
+            .unwrap();
+        let st = resp.get_ref().stats.as_ref().unwrap();
+        let attrs = st.attributes.as_ref().unwrap();
+        assert_eq!(attrs.id, "sb1");
+        assert_eq!(attrs.metadata.as_ref().unwrap().name, "web");
+        assert_eq!(attrs.metadata.as_ref().unwrap().attempt, 2);
+        let linux = st.linux.as_ref().unwrap();
+        assert_eq!(
+            linux.containers.len(),
+            1,
+            "the stopped workload has no sample"
+        );
+        assert_eq!(
+            linux
+                .cpu
+                .as_ref()
+                .unwrap()
+                .usage_core_nano_seconds
+                .as_ref()
+                .unwrap()
+                .value,
+            2_000_000_000
+        );
+        assert_eq!(
+            linux
+                .memory
+                .as_ref()
+                .unwrap()
+                .working_set_bytes
+                .as_ref()
+                .unwrap()
+                .value,
+            700
+        );
+        assert_eq!(
+            linux
+                .process
+                .as_ref()
+                .unwrap()
+                .process_count
+                .as_ref()
+                .unwrap()
+                .value,
+            3
+        );
+        assert!(linux.network.is_none() && linux.io.is_none());
+
+        let err = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: " ".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: "no-such".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        let list = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest {
+                filter: Some(PodSandboxStatsFilter {
+                    id: String::new(),
+                    label_selector: std::collections::HashMap::from([("app".into(), "web".into())]),
+                }),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.stats.len(), 1);
+        assert_eq!(list.stats[0].attributes.as_ref().unwrap().id, "sb1");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn pod_sandbox_stats_without_samples_has_empty_linux() {
+        let (fx, _, _) = fixture("pod-empty");
+        // No samples registered: the stopped workload only.
+        let resp = fx
+            .svc
+            .pod_sandbox_stats(PodSandboxStatsRequest {
+                pod_sandbox_id: "sb1".into(),
+            })
+            .await
+            .unwrap();
+        let linux = resp
+            .get_ref()
+            .stats
+            .as_ref()
+            .unwrap()
+            .linux
+            .as_ref()
+            .unwrap();
+        assert!(linux.containers.is_empty());
+        assert!(linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none());
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[test]
+    fn memory_mapping_saturates_and_omits_unlimited_available() {
+        let s = sample(0, 100, 250, 0, 0);
+        let mem = memory_usage(&s, 42);
+        assert_eq!(
+            mem.working_set_bytes.unwrap().value,
+            0,
+            "inactive > current saturates"
+        );
+        assert!(
+            mem.available_bytes.is_none(),
+            "unlimited has no available figure"
+        );
+        let s = sample(0, 100, 250, 80, 0);
+        let mem = memory_usage(&s, 42);
+        assert_eq!(mem.available_bytes.unwrap().value, 80);
+    }
+}

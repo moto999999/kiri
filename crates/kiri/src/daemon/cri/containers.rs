@@ -359,6 +359,9 @@ struct ValidatedContainer {
     labels: BTreeMap<String, String>,
     annotations: BTreeMap<String, String>,
     log_path: String,
+    /// The sandbox's log directory, from the durable record — joined
+    /// with `log_path` for the Engine Spec's CRI log tee (M2.5c).
+    log_directory: String,
     tty: bool,
     open_stdin: bool,
     stop_signal: Option<u32>,
@@ -493,6 +496,17 @@ fn validate_container_config(
     if log_path.starts_with('/') {
         return Err(Status::invalid_argument(format!(
             "config.log_path {log_path:?} must be relative to the pod's log directory"
+        )));
+    }
+    // The joined path is written to (the CRI log tee, M2.5c): a `..`
+    // component would escape the pod log directory, so it is refused
+    // rather than sanitized into a different file than asked for.
+    if std::path::Path::new(&log_path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(Status::invalid_argument(format!(
+            "config.log_path {log_path:?} must not contain '..' components"
         )));
     }
 
@@ -706,6 +720,7 @@ fn validate_container_config(
         labels,
         annotations,
         log_path,
+        log_directory: sandbox.log_directory.clone(),
         tty: config.tty,
         open_stdin: config.stdin,
         stop_signal,
@@ -1068,7 +1083,7 @@ fn build_reservation(
 impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// The per-sandbox lock for a container — resolves the sandbox ID from
     /// the durable store, then the per-sandbox guard.
-    async fn sandbox_lock_for_container(
+    pub(crate) async fn sandbox_lock_for_container(
         &self,
         container_id: &str,
     ) -> Result<Arc<tokio::sync::Mutex<()>>, Status> {
@@ -1386,7 +1401,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// Probe the actual Engine state for a workload container. `None` when
     /// the record has no Engine ID yet or the Engine container is missing/
     /// unresolvable — the caller must never fabricate a state from it.
-    async fn probe_workload(
+    pub(crate) async fn probe_workload(
         &self,
         engine_container_id: Option<String>,
     ) -> Option<(EngineStatus, i32)> {
@@ -1786,9 +1801,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     }
 
     /// `ContainerStatus` — actual durable record + actual Engine state.
-    /// Metadata, image identity, labels, annotations and log path are the
-    /// configured values; never a fabricated pod IP, never a removed record.
-    /// `info` is non-empty only when verbose.
+    /// Metadata, image identity, labels and annotations are the
+    /// configured values; the log path is the joined kubelet log file
+    /// the CRI tee writes (M2.5c). Never a fabricated pod IP, never a
+    /// removed record. `info` is non-empty only when verbose.
     pub(crate) async fn container_status(
         &self,
         request: ContainerStatusRequest,
@@ -1801,12 +1817,17 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let lock = self.sandbox_lock_for_container(&container_id).await?;
         let _guard = lock.lock().await;
 
-        let (sandbox_id, record) = {
+        let (sandbox_id, record, log_directory) = {
             let store = self
                 .pod_store()
                 .lock()
                 .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-            find_container(&store, &container_id)?
+            let (sandbox_id, record) = find_container(&store, &container_id)?;
+            let log_directory = store
+                .get(&sandbox_id)
+                .map(|s| s.log_directory.clone())
+                .unwrap_or_default();
+            (sandbox_id, record, log_directory)
         };
 
         // Terminal tombstones are invisible — never report a removed record.
@@ -1891,7 +1912,19 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
                 mounts,
-                log_path: record.log_path.clone(),
+                // Kubelet reads this path directly (`GetContainerLogs`
+                // passes it to its log reader), so it is the absolute
+                // joined location the CRI tee writes — never the bare
+                // relative configured path. Legacy records without a
+                // log directory keep the relative form.
+                log_path: if log_directory.trim().is_empty() {
+                    record.log_path.clone()
+                } else {
+                    std::path::Path::new(&log_directory)
+                        .join(&record.log_path)
+                        .display()
+                        .to_string()
+                },
                 resources: None,
                 image_id: record.image.image_id.clone(),
                 user: None,
@@ -1899,6 +1932,50 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             }),
             info,
         }))
+    }
+
+    /// `ReopenContainerLog` (M2.5c) — after kubelet-side log rotation,
+    /// forget the open CRI log file so the next record reopens the path
+    /// (the new file rotation created). The Engine log itself is
+    /// untouched. A container still being created has no Engine log to
+    /// reopen (`FailedPrecondition`); a removed or unknown container is
+    /// `NotFound`, an empty id `InvalidArgument`.
+    pub(crate) async fn reopen_container_log(
+        &self,
+        request: ReopenContainerLogRequest,
+    ) -> Result<Response<ReopenContainerLogResponse>, Status> {
+        let container_id = request.container_id.trim().to_string();
+        if container_id.is_empty() {
+            return Err(Status::invalid_argument("container_id is required"));
+        }
+        let lock = self.sandbox_lock_for_container(&container_id).await?;
+        let _guard = lock.lock().await;
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            find_container(&store, &container_id)?.1
+        };
+        if record.state == WorkloadState::Removed {
+            return Err(Status::not_found(format!(
+                "no such container {container_id}"
+            )));
+        }
+        let engine_id = record.engine_container_id.clone().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "container {container_id} is still being created; its log cannot be reopened yet"
+            ))
+        })?;
+        let engine = self.engine();
+        tokio::task::spawn_blocking(move || engine.reopen_log(&engine_id))
+            .await
+            .map_err(|e| Status::internal(format!("reopening container log failed: {e}")))?
+            .map_err(|e| match e {
+                EngineError::NotFound(m) => Status::not_found(m),
+                other => Status::internal(format!("reopening container log failed: {other:?}")),
+            })?;
+        Ok(Response::new(ReopenContainerLogResponse {}))
     }
 
     /// `ListContainers` — ID / pod-sandbox / state / label filters, all
@@ -2150,6 +2227,20 @@ fn build_spec(
         OWNER_LABEL: OWNER_WORKLOAD,
     });
 
+    // The CRI log tee (M2.5c): the kubelet-readable log file is the
+    // sandbox log directory joined with the container's relative log
+    // path (`..` was rejected at validation, so this stays inside the
+    // pod log directory). Empty only when the record carries no log
+    // directory (legacy records) — then no tee is written.
+    let cri_log_path = if validated.log_directory.trim().is_empty() {
+        String::new()
+    } else {
+        std::path::Path::new(&validated.log_directory)
+            .join(&validated.log_path)
+            .display()
+            .to_string()
+    };
+
     Ok(Spec {
         image: image.name.clone(),
         image_id: image.config_digest.clone(),
@@ -2197,6 +2288,7 @@ fn build_spec(
         init: None,
         extra_networks: Vec::new(),
         log_config: crate::daemon::logfile::LogConfig::default(),
+        cri_log_path,
         ipv4_address: String::new(),
         ipv6_address: String::new(),
         mac_address: String::new(),
@@ -2217,7 +2309,7 @@ fn build_spec(
 
 /// A workload record, found by its opaque CRI ID, with the sandbox ID it
 /// lives in. Never guesses.
-fn find_container(
+pub(crate) fn find_container(
     store: &PodSandboxStore,
     container_id: &str,
 ) -> Result<(String, ContainerRecord), Status> {
@@ -5008,8 +5100,12 @@ mod tests {
         assert_eq!(status.image_ref, "registry.k8s.io/test@sha256:index");
         assert_eq!(status.image_id, "sha256:config");
 
-        // Configured log path, labels and annotations round-trip.
-        assert_eq!(status.log_path, "app/0.log");
+        // Log path is the joined kubelet location (M2.5c), labels and
+        // annotations round-trip as configured.
+        assert_eq!(
+            status.log_path,
+            "/var/log/pods/default_web-abc123_uid-1234/app/0.log"
+        );
         assert_eq!(status.labels.get("app").map(String::as_str), Some("web"));
         assert!(resp.info.is_empty(), "info is empty unless verbose");
         let _ = fs::remove_dir_all(&root);
@@ -5353,6 +5449,89 @@ mod tests {
             .into_inner()
             .containers;
         assert!(mismatch.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- ReopenContainerLog + CRI log path (M2.5c) ----------------------
+
+    #[tokio::test]
+    async fn create_sets_cri_log_path_on_the_engine_spec() {
+        let root = fixture_root("cri-log-spec");
+        let (svc, engine) = ready_fixture(&root, "cri-log-spec-sandbox");
+        let id = create_workload(&svc, "cri-log-spec-sandbox", "app", &[]).await;
+        let engine_id = workload_of(&svc, "cri-log-spec-sandbox", &id)
+            .engine_container_id
+            .unwrap();
+        let cri_log_path = engine
+            .with(&engine_id, |c| c.spec.cri_log_path.clone())
+            .unwrap();
+        assert_eq!(
+            cri_log_path, "/var/log/pods/default_web-abc123_uid-1234/app/0.log",
+            "sandbox log directory joined with the relative log path"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn create_rejects_log_path_traversal() {
+        let root = fixture_root("cri-log-traversal");
+        let (svc, _engine) = ready_fixture(&root, "cri-log-traversal-sandbox");
+        for bad in ["../escape/0.log", "app/../../escape.log"] {
+            let mut config = valid_config("registry.k8s.io/test:1");
+            config.log_path = bad.into();
+            let err = svc
+                .create_container(CreateContainerRequest {
+                    pod_sandbox_id: "cri-log-traversal-sandbox".into(),
+                    config: Some(config),
+                    sandbox_config: None,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad}: {err}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reopen_container_log_succeeds_and_validates() {
+        let root = fixture_root("cri-reopen-log");
+        let (svc, engine) = ready_fixture(&root, "cri-reopen-sandbox");
+        let id = create_workload(&svc, "cri-reopen-sandbox", "app", &[]).await;
+        start_workload(&svc, &engine, &id).await;
+
+        svc.reopen_container_log(ReopenContainerLogRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let err = svc
+            .reopen_container_log(ReopenContainerLogRequest {
+                container_id: " ".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = svc
+            .reopen_container_log(ReopenContainerLogRequest {
+                container_id: "no-such-container".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // A removed container's log cannot be reopened.
+        svc.remove_container(RemoveContainerRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+        let err = svc
+            .reopen_container_log(ReopenContainerLogRequest { container_id: id })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
         let _ = fs::remove_dir_all(&root);
     }
 }

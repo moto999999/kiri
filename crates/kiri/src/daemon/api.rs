@@ -5583,6 +5583,8 @@ fn create_inner(
         extra_networks,
         log_config: super::logfile::LogConfig::from_host(&host["LogConfig"])
             .map_err(Error::BadRequest)?,
+        // Docker containers never tee to a CRI log file.
+        cri_log_path: String::new(),
         network_mode,
         ipv4_address,
         ipv6_address,
