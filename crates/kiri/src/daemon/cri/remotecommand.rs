@@ -1605,6 +1605,11 @@ mod tests {
             parse_resize_line(br#"{"width":80,"height":24}"#),
             Some((24, 80))
         );
+        // The kubelet's cri-streaming struct marshals capitalized keys.
+        assert_eq!(
+            parse_resize_line(br#"{"Width":80,"Height":24}"#),
+            Some((24, 80))
+        );
         assert_eq!(parse_resize_line(b"not json"), None);
         assert_eq!(parse_resize_line(br#"{"width":70000,"height":24}"#), None);
     }
