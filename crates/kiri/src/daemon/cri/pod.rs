@@ -812,8 +812,13 @@ impl PodSandboxStore {
     }
 
     /// Adds a sandbox record. Uniqueness is enforced: sandbox id, and
-    /// metadata identity while the previous record is not terminal — a
-    /// removed tombstone does not block re-creation of the same pod.
+    /// (namespace, name, attempt) identity while the previous record is
+    /// not terminal — a removed tombstone does not block re-creation of
+    /// the same pod, and neither does a stopped previous attempt:
+    /// kubelet's SandboxChanged path creates the next attempt *before*
+    /// removing the old sandbox (found in-VM at M2.6d after a daemon
+    /// restart, where keying on name alone deadlocked recreation
+    /// forever). Same-attempt concurrent duplicates still reject.
     pub(crate) fn add_sandbox(&mut self, record: PodSandboxRecord) -> Result<(), StoreError> {
         if self
             .sandboxes
@@ -825,6 +830,7 @@ impl PodSandboxStore {
         if self.sandboxes.iter().any(|s| {
             s.namespace == record.namespace
                 && s.metadata_name == record.metadata_name
+                && s.attempt == record.attempt
                 && !s.state.is_terminal()
         }) {
             return Err(StoreError::DuplicateSandboxMetadata);
@@ -1550,8 +1556,13 @@ mod tests {
             sandbox_id: "different-id".to_string(),
             ..sandbox_record("different-id")
         };
-        let err = store.add_sandbox(duplicate).unwrap_err();
+        let err = store.add_sandbox(duplicate.clone()).unwrap_err();
         assert!(matches!(err, StoreError::DuplicateSandboxMetadata));
+        // The next attempt of the same pod coexists with the live
+        // previous record (kubelet SandboxChanged recreation, M2.6d).
+        let mut next_attempt = duplicate;
+        next_attempt.attempt += 1;
+        store.add_sandbox(next_attempt).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
