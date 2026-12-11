@@ -209,6 +209,101 @@ pub(crate) struct PortMappingRecord {
     pub(crate) host_ip: String,
 }
 
+/// The durable CNI attachment state of a sandbox (M2.4), persisted inside
+/// `PodSandboxRecord` — never a second metadata database. It carries
+/// everything DEL needs after a restart: whether attachment is required,
+/// whether ADD was attempted/completed, the selected network's identity
+/// and verbatim snapshot, the netns path, and the final ADD result.
+///
+/// - `Unknown`: no attachment was ever recorded (a pre-M2.4 record).
+///   Whether one is *required* is derived from the namespace options
+///   (POD → required, NODE/hostNetwork → not required); no DEL is ever
+///   attempted for an `Unknown` record, because no ADD was recorded.
+/// - `NotRequired`: hostNetwork/NODE sandbox — no CNI, no IP, by design.
+/// - `Pending`: intent recorded (network selected), ADD not yet started.
+/// - `Adding`: ADD attempted, outcome not (yet) persisted — a crash here
+///   leaves the plugin chain possibly allocated; DEL is retryable.
+/// - `Attached`: ADD completed and its result is persisted.
+/// - `Detaching`: DEL intent persisted; cleanup is retryable.
+/// - `Detached`: DEL completed (or ADD never allocated anything).
+/// - `Failed`: ADD failed and rollback DEL has not (yet) completed —
+///   a DEL retry is still owed before the sandbox is terminal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CniAttachmentState {
+    #[default]
+    Unknown,
+    NotRequired,
+    Pending,
+    Adding,
+    Attached,
+    Detaching,
+    Detached,
+    Failed,
+}
+
+/// The durable CNI attachment attached to one `PodSandboxRecord`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct CniAttachmentRecord {
+    /// Durable attachment state; `Unknown` for pre-M2.4 records.
+    #[serde(default)]
+    pub(crate) state: CniAttachmentState,
+    /// Whether this sandbox requires a CNI attachment (POD network).
+    ///meaningful once `state` is past `Unknown`; for `Unknown` records
+    /// the requirement is derived from the namespace options instead.
+    #[serde(default)]
+    pub(crate) required: bool,
+    /// Selected network name (`SelectedNetwork.name`).
+    #[serde(default)]
+    pub(crate) network_name: String,
+    /// Selected configuration file path (durable network identity).
+    #[serde(default)]
+    pub(crate) conf_path: String,
+    /// The `cniVersion` the chain was invoked with.
+    #[serde(default)]
+    pub(crate) cni_version: String,
+    /// Verbatim configuration snapshot ADD ran with, so DEL replays the
+    /// same chain after a restart or an on-disk config change.
+    #[serde(default)]
+    pub(crate) snapshot: Option<serde_json::Value>,
+    /// The network namespace path ADD/DEL are invoked against
+    /// (`/proc/<pause-pid>/ns/net` on the daemon host).
+    #[serde(default)]
+    pub(crate) netns_path: String,
+    /// The final CNI ADD result, verbatim (DEL `prevResult` seed).
+    #[serde(default)]
+    pub(crate) result: Option<serde_json::Value>,
+    /// Primary IP (prefix stripped) from the ADD result.
+    #[serde(default)]
+    pub(crate) primary_ip: Option<String>,
+    /// Additional IPs (prefixes stripped) from the ADD result.
+    #[serde(default)]
+    pub(crate) additional_ips: Vec<String>,
+    /// Last CNI error (ADD or DEL), for honest retry diagnostics.
+    #[serde(default)]
+    pub(crate) last_error: Option<String>,
+}
+
+impl CniAttachmentRecord {
+    /// A POD sandbox's not-yet-attempted attachment.
+    pub(crate) fn pending() -> Self {
+        Self {
+            state: CniAttachmentState::Pending,
+            required: true,
+            ..Self::default()
+        }
+    }
+
+    /// A hostNetwork sandbox's attachment: never required, never run.
+    pub(crate) fn not_required() -> Self {
+        Self {
+            state: CniAttachmentState::NotRequired,
+            required: false,
+            ..Self::default()
+        }
+    }
+}
+
 /// A normalized mount, persisted so `ContainerStatus.mounts` reflects the
 /// configured mounts rather than the Engine's guest mount lines. Unsupported
 /// mount kinds are rejected at translation time (M2.3d) and never reach
@@ -274,7 +369,7 @@ pub(crate) struct NamespaceOptionsRecord {
 
 /// What `sandboxes.json` holds for one pod sandbox — including its workload
 /// association — with lifecycle state preserved for crash recovery.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PodSandboxRecord {
     /// Stable CRI ID — opaque, separate from the Engine ID.
     pub(crate) sandbox_id: String,
@@ -313,10 +408,55 @@ pub(crate) struct PodSandboxRecord {
     /// retry never creates a duplicate pause container.
     #[serde(default)]
     pub(crate) workload_containers: Vec<ContainerRecord>,
+    /// Durable CNI attachment state (M2.4). `#[serde(default)]` keeps
+    /// pre-M2.4 `sandboxes.json` records loadable as `Unknown`.
+    #[serde(default)]
+    pub(crate) cni: CniAttachmentRecord,
+}
+
+impl PodSandboxRecord {
+    /// Whether this sandbox requires a CNI attachment. Recorded explicitly
+    /// for M2.4 records; derived from the namespace options for legacy
+    /// (`Unknown`) records: POD (the default) requires one, NODE
+    /// (hostNetwork) does not.
+    pub(crate) fn cni_required(&self) -> bool {
+        match self.cni.state {
+            CniAttachmentState::Unknown => match &self.namespace_options {
+                Some(ns) => ns.network != 2, // 2 == NODE (hostNetwork)
+                None => true,                // no options recorded: POD default
+            },
+            CniAttachmentState::NotRequired => false,
+            _ => self.cni.required,
+        }
+    }
+
+    /// Whether the network side of readiness is satisfied: no attachment
+    /// required, or an `Attached` record carrying a real primary IP.
+    /// `Unknown` POD records are never satisfied — no ADD was ever proven.
+    pub(crate) fn cni_satisfied(&self) -> bool {
+        if !self.cni_required() {
+            return true;
+        }
+        matches!(self.cni.state, CniAttachmentState::Attached) && self.cni.primary_ip.is_some()
+    }
+
+    /// Whether a CNI DEL is owed: an ADD was attempted (possibly
+    /// completed) and no successful DEL has been persisted since.
+    /// `Pending` was never invoked; `Unknown` never recorded an ADD;
+    /// `Detached` already cleaned up.
+    pub(crate) fn cni_needs_del(&self) -> bool {
+        matches!(
+            self.cni.state,
+            CniAttachmentState::Adding
+                | CniAttachmentState::Attached
+                | CniAttachmentState::Detaching
+                | CniAttachmentState::Failed
+        )
+    }
 }
 
 /// On-disk format wrapper — versioned for forward compatibility.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SandboxFile {
     version: u32,
     sandboxes: Vec<PodSandboxRecord>,
@@ -723,13 +863,24 @@ impl PodSandboxStore {
                             ));
                         } else if record_state == RecordState::Creating && status == Status::Running
                         {
-                            // Died between the Engine start and the
-                            // READY transition: the pause is running, so
-                            // READY is the accurate state.
-                            diagnostics.push(format!(
-                                "sandbox {sandbox_id}: pause container is running; advanced CREATING to READY"
-                            ));
-                            self.sandboxes[i].state = RecordState::Ready;
+                            if self.sandboxes[i].cni_satisfied() {
+                                // Died between the Engine start/CNI ADD and
+                                // the READY transition: pause running and
+                                // attachment proven — READY is accurate.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container is running; advanced CREATING to READY"
+                                ));
+                                self.sandboxes[i].state = RecordState::Ready;
+                            } else {
+                                // Pause running but no completed CNI
+                                // attachment is persisted (M2.4): never
+                                // fabricate READY for a POD sandbox whose
+                                // network was never proven.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container is running but CNI attachment is not completed (state {:?}); record left in CREATING",
+                                    self.sandboxes[i].cni.state
+                                ));
+                            }
                         } else if record_state == RecordState::Creating {
                             diagnostics.push(format!(
                                 "sandbox {sandbox_id}: pause container {pause_id} exists but is not running (status {status:?}); record left in CREATING"
@@ -744,6 +895,16 @@ impl PodSandboxStore {
                                 // fabricate a completion; leave everything.
                                 diagnostics.push(format!(
                                     "sandbox {sandbox_id}: pause container {pause_id} is missing but live workload container(s) exist; record left untouched in CREATING"
+                                ));
+                            } else if self.sandboxes[i].cni_needs_del() {
+                                // A CNI DEL is still owed (M2.4): tombstoning
+                                // would strand the attachment state, so the
+                                // record — snapshot, netns path, ADD result —
+                                // is left intact for the DEL retry that
+                                // Stop/Remove performs.
+                                diagnostics.push(format!(
+                                    "sandbox {sandbox_id}: pause container {pause_id} is missing but a CNI DEL is still owed (attachment state {:?}); record left untouched in CREATING for DEL retry",
+                                    self.sandboxes[i].cni.state
                                 ));
                             } else {
                                 // Never-created/complete-never-created: the
@@ -781,10 +942,15 @@ impl PodSandboxStore {
                                     "sandbox {sandbox_id}: pause container {pause_id} created but never persisted (crash window); recovered from ownership labels"
                                 ));
                                 self.sandboxes[i].pause_container_id = Some(pause_id.clone());
-                                if status == Status::Running {
+                                if status == Status::Running && self.sandboxes[i].cni_satisfied() {
                                     self.sandboxes[i].state = RecordState::Ready;
                                     diagnostics.push(format!(
                                         "sandbox {sandbox_id}: pause container is running; advanced CREATING to READY"
+                                    ));
+                                } else if status == Status::Running {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: pause container is running but CNI attachment is not completed (state {:?}); record left in CREATING",
+                                        self.sandboxes[i].cni.state
                                     ));
                                 } else {
                                     diagnostics.push(format!(
@@ -796,6 +962,11 @@ impl PodSandboxStore {
                                 if has_real_workload {
                                     diagnostics.push(format!(
                                         "sandbox {sandbox_id}: pause container never reached Engine create but live workload container(s) exist; record left untouched in CREATING"
+                                    ));
+                                } else if self.sandboxes[i].cni_needs_del() {
+                                    diagnostics.push(format!(
+                                        "sandbox {sandbox_id}: pause container never reached Engine create but a CNI DEL is still owed (attachment state {:?}); record left untouched in CREATING for DEL retry",
+                                        self.sandboxes[i].cni.state
                                     ));
                                 } else {
                                     diagnostics.push(format!(
@@ -1118,6 +1289,7 @@ mod tests {
                 ipc: 0,
             }),
             workload_containers: vec![container_record("container-1")],
+            cni: CniAttachmentRecord::default(),
         }
     }
 
@@ -1493,6 +1665,14 @@ mod tests {
         let mut record = sandbox_record("advance-sandbox");
         record.state = RecordState::Creating;
         record.pause_container_id = Some(pause_id.clone());
+        // Died after CNI ADD completed but before READY was persisted:
+        // the attachment is proven, so READY is the accurate advance.
+        record.cni = CniAttachmentRecord {
+            state: CniAttachmentState::Attached,
+            required: true,
+            primary_ip: Some("10.42.0.5".into()),
+            ..CniAttachmentRecord::default()
+        };
         store.add_sandbox(record).unwrap();
         let diagnostics = store.recover(&engine);
         let rec = store.get("advance-sandbox").unwrap();
@@ -1501,6 +1681,103 @@ mod tests {
             diagnostics
                 .iter()
                 .any(|d| d.contains("advanced CREATING to READY"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovery_never_advances_pod_sandbox_without_completed_cni() {
+        // M2.4: a running pause is not enough — a POD record with no
+        // completed attachment (legacy Unknown, or Pending/Adding) must
+        // stay CREATING; recovery never fabricates network readiness.
+        for state in [
+            CniAttachmentState::Unknown,
+            CniAttachmentState::Pending,
+            CniAttachmentState::Adding,
+        ] {
+            let name = format!("no-cni-{:?}", state);
+            let root = fixture_root(&name.replace(' ', "-").replace(['(', ')', ':'], ""));
+            let (engine, pause_id) = engine_pause(&root, Some(&format!("{name}-sandbox")));
+            engine.set_status(&pause_id, crate::daemon::engine::Status::Running);
+            let mut store = PodSandboxStore::load(&root).0;
+            let mut record = sandbox_record(&format!("{name}-sandbox"));
+            record.state = RecordState::Creating;
+            record.pause_container_id = Some(pause_id.clone());
+            record.cni.state = state;
+            record.cni.required = state != CniAttachmentState::Unknown;
+            store.add_sandbox(record).unwrap();
+            let diagnostics = store.recover(&engine);
+            let rec = store.get(&format!("{name}-sandbox")).unwrap();
+            assert_eq!(
+                rec.state,
+                RecordState::Creating,
+                "{state:?} must not advance"
+            );
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|d| d.contains("CNI attachment is not completed")),
+                "{state:?}: {diagnostics:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn recovery_advances_hostnetwork_record_without_cni() {
+        // hostNetwork (network NODE) needs no attachment: a running
+        // pause with an Unknown (legacy) record still advances to READY.
+        let root = fixture_root("advance-host");
+        let (engine, pause_id) = engine_pause(&root, Some("advance-host-sandbox"));
+        engine.set_status(&pause_id, crate::daemon::engine::Status::Running);
+        let mut store = PodSandboxStore::load(&root).0;
+        let mut record = sandbox_record("advance-host-sandbox");
+        record.state = RecordState::Creating;
+        record.pause_container_id = Some(pause_id.clone());
+        record.namespace_options = Some(NamespaceOptionsRecord {
+            network: 2,
+            pid: 0,
+            ipc: 0,
+        });
+        store.add_sandbox(record).unwrap();
+        let diagnostics = store.recover(&engine);
+        let rec = store.get("advance-host-sandbox").unwrap();
+        assert_eq!(rec.state, RecordState::Ready);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains("advanced CREATING to READY"))
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_record_without_cni_field_loads_as_unknown() {
+        // A pre-M2.4 sandboxes.json (no `cni` key) must load: the field
+        // defaults to Unknown, POD-required is derived, and no DEL is owed.
+        let root = fixture_root("legacy-cni");
+        let mut record = sandbox_record("legacy-sandbox");
+        record.cni = CniAttachmentRecord::default();
+        let mut store = PodSandboxStore::load(&root).0;
+        store.add_sandbox(record.clone()).unwrap();
+        // Rewrite the file without the cni field (the pre-M2.4 shape).
+        let path = root.join("sandboxes.json");
+        let text = fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["sandboxes"][0].as_object_mut().unwrap().remove("cni");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (loaded, damage) = PodSandboxStore::load(&root);
+        assert!(damage.is_empty(), "{damage:?}");
+        let rec = loaded.get("legacy-sandbox").unwrap();
+        assert_eq!(rec.cni.state, CniAttachmentState::Unknown);
+        assert!(rec.cni_required(), "legacy POD record requires CNI");
+        assert!(
+            !rec.cni_satisfied(),
+            "legacy POD record proves no attachment"
+        );
+        assert!(
+            !rec.cni_needs_del(),
+            "no ADD was ever recorded for a legacy record"
         );
         let _ = fs::remove_dir_all(&root);
     }

@@ -21,10 +21,12 @@
 //!   started). Never hardcoded true. `info` is empty unless Verbose.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use tonic::{Request, Response, Status};
 
+use crate::daemon::cri::cni::CniExecutor;
 use crate::daemon::cri::config::CriConfig;
 use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::pod::PodSandboxStore;
@@ -75,7 +77,6 @@ fn network_ready_condition() -> RuntimeCondition {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct RuntimeServiceImpl {
     engine: Arc<Engine>,
     // Captured and validated once in `daemon::run`, never re-read per RPC.
@@ -90,10 +91,28 @@ pub(crate) struct RuntimeServiceImpl {
     // One-time diagnostics from the startup recovery pass, reported in
     // verbose status info so a crash recovery is visible without logs.
     recovery_diagnostics: Vec<String>,
+    // Native CNI executor (M2.4), built once from the captured config.
+    // Stateless; every call is synchronous work done in spawn_blocking.
+    cni: Arc<CniExecutor>,
+    // Resolves a pause pid to its network namespace path on this host.
+    // Production: /proc/<pid>/ns/net (Linux host pid semantics — see
+    // engine.rs `Container.pid`). Tests substitute a temp/resolvable path
+    // because the fake-start seam has no real pause process.
+    netns_resolver: Arc<dyn Fn(u32) -> PathBuf + Send + Sync>,
     // Per-sandbox coordination locks, keyed by stable CRI sandbox id. A
     // put-then-lock dance before any lifecycle state mutation, held across
     // the whole RPC's engine work — unrelated sandboxes stay independent.
     sandbox_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl std::fmt::Debug for RuntimeServiceImpl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeServiceImpl")
+            .field("engine", &self.engine)
+            .field("config", &self.config)
+            .field("cni", &self.cni)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RuntimeServiceImpl {
@@ -103,13 +122,44 @@ impl RuntimeServiceImpl {
         pod_store: Arc<Mutex<PodSandboxStore>>,
         recovery_diagnostics: Vec<String>,
     ) -> Self {
+        Self::with_netns_resolver(
+            engine,
+            config,
+            pod_store,
+            recovery_diagnostics,
+            Arc::new(|pid| PathBuf::from(format!("/proc/{pid}/ns/net"))),
+        )
+    }
+
+    /// Like `new`, with an explicit pause-pid → netns-path resolver
+    /// (tests; production uses `new`'s /proc default).
+    pub(crate) fn with_netns_resolver(
+        engine: Arc<Engine>,
+        config: CriConfig,
+        pod_store: Arc<Mutex<PodSandboxStore>>,
+        recovery_diagnostics: Vec<String>,
+        netns_resolver: Arc<dyn Fn(u32) -> PathBuf + Send + Sync>,
+    ) -> Self {
+        let cni = Arc::new(config.cni_executor());
         Self {
             engine,
             config,
             pod_store,
             recovery_diagnostics,
+            cni,
+            netns_resolver,
             sandbox_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The native CNI executor (M2.4).
+    pub(crate) fn cni_executor(&self) -> Arc<CniExecutor> {
+        self.cni.clone()
+    }
+
+    /// The netns path for a pause pid, per the configured resolver.
+    pub(crate) fn netns_path_for_pid(&self, pid: u32) -> PathBuf {
+        (self.netns_resolver)(pid)
     }
 
     /// The Engine, shared with the lifecycle handlers.

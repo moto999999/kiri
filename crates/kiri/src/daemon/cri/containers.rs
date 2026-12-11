@@ -54,9 +54,9 @@ use crate::daemon::cri::generated::runtime_v1::security_profile::ProfileType;
 use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::mounts::{self, wire_text};
 use crate::daemon::cri::pod::{
-    ContainerRecord, ImageRecord, MountRecord, OWNER_LABEL, OWNER_WORKLOAD, PodSandboxRecord,
-    PodSandboxStore, StoreError, WORKLOAD_LABEL, WORKLOAD_SANDBOX_LABEL, WorkloadState, new_cri_id,
-    unix_ns,
+    CniAttachmentRecord, CniAttachmentState, ContainerRecord, ImageRecord, MountRecord,
+    OWNER_LABEL, OWNER_WORKLOAD, PodSandboxRecord, PodSandboxStore, StoreError, WORKLOAD_LABEL,
+    WORKLOAD_SANDBOX_LABEL, WorkloadState, new_cri_id, unix_ns,
 };
 use crate::daemon::engine::{
     Error as EngineError, Limits, RestartPolicy, Spec, Status as EngineStatus,
@@ -2308,12 +2308,50 @@ mod tests {
 
     /// The M2.3a wiring: fresh durable store over a temp root, no recovery.
     fn test_impl(root: &Path, engine: Arc<Engine>) -> RuntimeServiceImpl {
+        // M2.4: fake CNI tree + resolvable netns + fake-exit seam, same
+        // as the lifecycle fixtures (RunPodSandbox now executes CNI ADD
+        // for POD sandboxes; these tests drive that production path).
+        use std::os::unix::fs::PermissionsExt;
+        let conf = root.join("cni/net.d");
+        let bin = root.join("cni/bin");
+        let log = root.join("cni/log");
+        for d in [&conf, &bin, &log] {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let out = root.join("cni/flannel-out.json");
+        let _ = std::fs::write(
+            &out,
+            r#"{"cniVersion":"1.0.0","interfaces":[{"name":"eth0"}],"ips":[{"address":"10.42.0.5/24","gateway":"10.42.0.1","interface":0}],"routes":[{"dst":"0.0.0.0/0","gw":"10.42.0.1"}]}"#,
+        );
+        for name in ["flannel", "portmap"] {
+            let script = format!(
+                "#!/bin/sh\nLOGDIR='{}'\nmkdir -p \"$LOGDIR\"\nN=$(ls \"$LOGDIR\"/{name}-*.txt 2>/dev/null | wc -l)\nF=\"$LOGDIR/{name}-$N.txt\"\ncat > \"$F.stdin\"\n{{ echo \"CNI_COMMAND=$CNI_COMMAND\"; echo \"---stdin---\"; cat \"$F.stdin\"; }} > \"$F\"\ncase \"$CNI_COMMAND\" in\nADD) cat '{}' ;;\nDEL) printf '{{}}' ;;\nVERSION) printf '%s' '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\"]}}' ;;\n*) printf '{{}}' ;;\nesac\n",
+                log.display(),
+                out.display()
+            );
+            let path = bin.join(name);
+            std::fs::write(&path, script).unwrap();
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        let _ = std::fs::write(
+            conf.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"},{"type":"portmap","capabilities":{"portMappings":true}}]}"#,
+        );
+        engine.arm_fake_exit_for_test();
         let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
-        RuntimeServiceImpl::new(
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(conf),
+            Some(bin),
+            std::time::Duration::from_secs(5),
+        );
+        RuntimeServiceImpl::with_netns_resolver(
             engine,
-            CriConfig::from_value("").unwrap(),
+            config,
             pod_store,
             Vec::new(),
+            Arc::new(|_| PathBuf::from("/proc/self/ns/net")),
         )
     }
 
@@ -2373,6 +2411,13 @@ mod tests {
                 ipc: 0,
             }),
             workload_containers: Vec::new(),
+            cni: CniAttachmentRecord {
+                state: CniAttachmentState::Attached,
+                required: true,
+                network_name: "cbr0".into(),
+                primary_ip: Some("10.42.0.5".into()),
+                ..CniAttachmentRecord::default()
+            },
         }
     }
 

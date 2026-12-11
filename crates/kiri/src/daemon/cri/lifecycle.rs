@@ -19,12 +19,13 @@
 //!   via the two ownership labels (`SANDBOX_LABEL` + `OWNER_LABEL`), never on
 //!   guessed names, timestamps or partial matches.
 //!
-//! Namespace semantics at M2.3b (no CNI, no fabricated IP):
+//! Namespace semantics (M2.4 adds native CNI; never a fabricated IP):
 //! - isolated sandbox (network POD) → `network_mode="none"` — an isolated
-//!   netns with no CNI; the pause is created and started, but no IP is
-//!   assigned or reported.
+//!   netns; the pause is created and started, then CNI ADD runs against
+//!   the pause's real netns (`/proc/<pause-pid>/ns/net`) and the sandbox
+//!   becomes READY only with the persisted ADD result attached.
 //! - hostNetwork sandbox (network NODE) → `network_mode="host"` — host
-//!   networking; still created and started, no CNI, no IP.
+//!   networking; no CNI is invoked and no IP is recorded.
 //!
 //! Unsupported settings are **rejected**, never silently ignored
 //! (`rpc-coverage.md` M2.3): Windows config, pid/ipc CONTAINER/TARGET,
@@ -39,8 +40,9 @@
 //! with its workloads).
 //!
 //! Status never reports readiness while the pause is missing/exited/
-//! unusable, never fabricates a network IP, and never reports a sandbox
-//! that has been removed (terminal records are invisible).
+//! unusable or the required CNI attachment is not completed, reports
+//! only the actual persisted CNI result's IP, and never reports a
+//! sandbox that has been removed (terminal records are invisible).
 //! `containers_statuses` is empty — sandbox status does not aggregate
 //! workload statuses at M2.3c; the kubelet uses `ContainerStatus` and
 //! `ListContainers` for that.
@@ -49,10 +51,12 @@ use std::collections::BTreeMap;
 
 use tonic::{Response, Status};
 
+use crate::daemon::cri::cni::{CniError, CniRequest, SelectedNetwork};
 use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::pod::{
-    DnsConfigRecord, NamespaceOptionsRecord, OWNER_LABEL, OWNER_POD_SANDBOX, PodSandboxRecord,
-    PortMappingRecord, RecordState, SANDBOX_LABEL, StoreError, new_cri_id, unix_ns,
+    CniAttachmentRecord, CniAttachmentState, DnsConfigRecord, NamespaceOptionsRecord, OWNER_LABEL,
+    OWNER_POD_SANDBOX, PodSandboxRecord, PortMappingRecord, RecordState, SANDBOX_LABEL, StoreError,
+    new_cri_id, unix_ns,
 };
 use crate::daemon::engine::{Error as EngineError, RestartPolicy, Spec, Status as EngineStatus};
 
@@ -349,6 +353,27 @@ fn map_store_error(error: StoreError, sandbox_id: &str) -> Status {
     }
 }
 
+/// Maps a CNI failure onto a CRI `Status`. Environment problems (no
+/// configuration, invalid configuration, missing/unusable plugin,
+/// unsupported capability) are `FailedPrecondition` — the sandbox was
+/// never attempted; plugin execution failures are `Internal`; an
+/// untranslatable port mapping is the caller's `InvalidArgument`.
+fn cni_error_status(error: CniError) -> Status {
+    match error {
+        CniError::CapabilityMissing { .. }
+        | CniError::NoConfig { .. }
+        | CniError::InvalidConfig { .. }
+        | CniError::PluginMissing { .. }
+        | CniError::PluginNotExecutable { .. } => {
+            Status::failed_precondition(format!("CNI network is not usable: {error}"))
+        }
+        CniError::InvalidPortMapping { .. } => {
+            Status::invalid_argument(format!("CNI port mappings are not usable: {error}"))
+        }
+        other => Status::internal(format!("CNI operation failed: {other}")),
+    }
+}
+
 impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// `RunPodSandbox` — validate, reserve the stable CRI ID + durable
     /// CREATING record, resolve + create + start the pause, then persist
@@ -397,6 +422,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             cgroup_parent: validated.cgroup_parent.clone(),
             namespace_options: Some(validated.namespace_options.clone()),
             workload_containers: Vec::new(),
+            // M2.4: hostNetwork sandboxes never run CNI; POD sandboxes
+            // record the attachment intent before ADD is attempted.
+            cni: if validated.host_network {
+                CniAttachmentRecord::not_required()
+            } else {
+                CniAttachmentRecord::pending()
+            },
         };
 
         // 5. Hold the per-sandbox lock for the whole RPC. The ID is
@@ -561,25 +593,50 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         })
         .await;
 
-        // 8. On success: persist Engine ID + READY — immediately.
+        // 8. On success: persist the pause Engine ID immediately (the
+        //    record stays CREATING), then — for POD sandboxes — run CNI
+        //    ADD against the pause netns and persist the attachment
+        //    before READY. A started pause alone is never network-ready.
+        //    hostNetwork sandboxes skip CNI entirely (recorded
+        //    NotRequired at reservation time) and go straight to READY.
         match outcome {
             Ok(CreationOutcome::Created(pause_container_id)) => {
-                let mut store = self
-                    .pod_store()
-                    .lock()
-                    .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-                if let Err(e) = store.with_sandbox(&sandbox_id, |r| {
-                    r.pause_container_id = Some(pause_container_id.clone());
-                    r.state = RecordState::Ready;
-                }) {
-                    // Unreachable in practice — the reservation cannot be
-                    // absent (we hold the per-sandbox lock) — but report
-                    // honestly rather than silently.
-                    return Err(map_store_error(e, &sandbox_id));
+                {
+                    let mut store = self.pod_store().lock().map_err(|e| {
+                        Status::internal(format!("sandbox records probe failed: {e}"))
+                    })?;
+                    if let Err(e) = store.with_sandbox(&sandbox_id, |r| {
+                        r.pause_container_id = Some(pause_container_id.clone());
+                    }) {
+                        // Unreachable in practice — the reservation cannot
+                        // be absent (we hold the per-sandbox lock) — but
+                        // report honestly rather than silently.
+                        return Err(map_store_error(e, &sandbox_id));
+                    }
                 }
-                Ok(Response::new(RunPodSandboxResponse {
-                    pod_sandbox_id: sandbox_id,
-                }))
+                if host_network {
+                    let mut store = self.pod_store().lock().map_err(|e| {
+                        Status::internal(format!("sandbox records probe failed: {e}"))
+                    })?;
+                    if let Err(e) = store.with_sandbox(&sandbox_id, |r| {
+                        r.state = RecordState::Ready;
+                    }) {
+                        return Err(map_store_error(e, &sandbox_id));
+                    }
+                    Ok(Response::new(RunPodSandboxResponse {
+                        pod_sandbox_id: sandbox_id,
+                    }))
+                } else {
+                    match self
+                        .cni_attach(&sandbox_id, &pause_container_id, &validated)
+                        .await
+                    {
+                        Ok(()) => Ok(Response::new(RunPodSandboxResponse {
+                            pod_sandbox_id: sandbox_id,
+                        })),
+                        Err(status) => Err(status),
+                    }
+                }
             }
             Ok(CreationOutcome::Failed(status)) => {
                 // Best-effort tombstone: the record was never real, so
@@ -787,6 +844,265 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }
     }
 
+    /// Persists a CNI attachment mutation (and saves atomically).
+    fn persist_cni(
+        &self,
+        sandbox_id: &str,
+        f: impl FnOnce(&mut CniAttachmentRecord),
+    ) -> Result<(), Status> {
+        let mut store = self
+            .pod_store()
+            .lock()
+            .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+        store
+            .with_sandbox(sandbox_id, |r| f(&mut r.cni))
+            .map_err(|e| map_store_error(e, sandbox_id))
+    }
+
+    /// The pause's host pid (0/filtered → None). On Linux this is the
+    /// daemon-host pid whose `/proc/<pid>/ns/net` CNI ADD enters; the
+    /// fake-start test seam reports 0 and therefore no netns.
+    async fn pause_pid(&self, pause_container_id: &str) -> Option<u32> {
+        let engine = self.engine();
+        let id = pause_container_id.to_string();
+        tokio::task::spawn_blocking(move || engine.with(&id, |c| c.pid).ok().filter(|p| *p > 0))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Best-effort removal of a pause this RPC just created: stop it if
+    /// running (its own stop timeout), then force-remove — the same
+    /// teardown `RemovePodSandbox` performs.
+    async fn force_remove_pause(&self, pause_container_id: &str) -> bool {
+        let engine = self.engine();
+        let id = pause_container_id.to_string();
+        match tokio::task::spawn_blocking(move || {
+            if matches!(engine.with(&id, |c| c.status), Ok(EngineStatus::Running)) {
+                let _ = engine.stop(&id, engine.stop_timeout(&id));
+            }
+            match engine.remove(&id, true, false) {
+                Ok(()) => true,
+                Err(EngineError::NotFound(_)) => true,
+                Err(_) => false,
+            }
+        })
+        .await
+        {
+            Ok(done) => done,
+            Err(_) => false,
+        }
+    }
+
+    /// Honest abort before any ADD ran: persist the failure on the
+    /// attachment, force-remove the pause, and tombstone the reservation
+    /// (nothing was ever allocated, so the tombstone is the safe
+    /// completion). Returns the status to report.
+    async fn cni_fail_before_add(
+        &self,
+        sandbox_id: &str,
+        pause_container_id: &str,
+        message: String,
+        status: Status,
+    ) -> Status {
+        let _ = self.persist_cni(sandbox_id, |c| {
+            c.state = CniAttachmentState::Failed;
+            c.required = true;
+            c.last_error = Some(message);
+        });
+        if self.force_remove_pause(pause_container_id).await {
+            if let Ok(mut store) = self.pod_store().lock() {
+                let _ = store.with_sandbox(sandbox_id, |r| r.state = RecordState::Removed);
+            }
+        }
+        status
+    }
+
+    /// M2.4 CNI ADD for a just-started POD pause: resolve the real netns,
+    /// persist the ADD intent (network snapshot + netns path) **before**
+    /// executing, run the chain, persist the actual result, and only
+    /// then let the caller transition to READY (persisted here together
+    /// with the Attached state in one save). On ADD failure the chain is
+    /// rolled back best-effort; when rollback DEL succeeds the pause is
+    /// removed and the record tombstoned, otherwise the record is left
+    /// in CREATING with the pause intact and a retryable DEL owed —
+    /// never a fabricated READY, never a silently dropped attachment.
+    async fn cni_attach(
+        &self,
+        sandbox_id: &str,
+        pause_container_id: &str,
+        validated: &ValidatedConfig,
+    ) -> Result<(), Status> {
+        // 1. The actual pause network namespace, on this host.
+        let Some(pid) = self.pause_pid(pause_container_id).await else {
+            let message = "pause container has no host pid; its network namespace cannot be resolved for CNI ADD".to_string();
+            return Err(self
+                .cni_fail_before_add(
+                    sandbox_id,
+                    pause_container_id,
+                    message.clone(),
+                    Status::internal(format!("CNI ADD failed: {message}")),
+                )
+                .await);
+        };
+        let netns = self.netns_path_for_pid(pid);
+        if !netns.exists() {
+            let message = format!(
+                "pause network namespace {} (pid {pid}) does not exist on this host; CNI requires Linux host pid semantics",
+                netns.display()
+            );
+            return Err(self
+                .cni_fail_before_add(
+                    sandbox_id,
+                    pause_container_id,
+                    message.clone(),
+                    Status::internal(format!("CNI ADD failed: {message}")),
+                )
+                .await);
+        }
+
+        // 2. Discover + select the network configuration (fresh read:
+        //    readiness reflects current config, not startup state).
+        let executor = self.cni_executor();
+        let network: SelectedNetwork = {
+            let executor = executor.clone();
+            match tokio::task::spawn_blocking(move || executor.discover()).await {
+                Ok(Ok(n)) => n,
+                Ok(Err(e)) => {
+                    let status = cni_error_status(e);
+                    let message = status.message().to_string();
+                    return Err(self
+                        .cni_fail_before_add(sandbox_id, pause_container_id, message, status)
+                        .await);
+                }
+                Err(join) => {
+                    return Err(Status::internal(format!(
+                        "CNI configuration discovery failed: {join}"
+                    )));
+                }
+            }
+        };
+
+        // 3. Persist the ADD intent BEFORE executing: if the daemon
+        //    crashes mid-chain, recovery finds `Adding` + the snapshot +
+        //    netns path and can retry DEL honestly.
+        self.persist_cni(sandbox_id, |c| {
+            c.state = CniAttachmentState::Adding;
+            c.required = true;
+            c.network_name = network.name.clone();
+            c.conf_path = network.source_path.display().to_string();
+            c.cni_version = network.cni_version.clone();
+            c.snapshot = Some(network.snapshot.clone());
+            c.netns_path = netns.display().to_string();
+            c.result = None;
+            c.primary_ip = None;
+            c.additional_ips = Vec::new();
+            c.last_error = None;
+        })?;
+
+        let request = CniRequest {
+            container_id: sandbox_id.to_string(),
+            netns: netns.clone(),
+            ifname: "eth0".to_string(),
+            port_mappings: validated.port_mappings.clone(),
+            pod_namespace: validated.pod_namespace.clone(),
+            pod_name: validated.pod_name.clone(),
+        };
+
+        // 4. Execute ADD (blocking plugin work off the async loop).
+        let add_outcome = {
+            let executor = executor.clone();
+            let network = network.clone();
+            let request = request.clone();
+            tokio::task::spawn_blocking(move || executor.add(&network, &request)).await
+        };
+        let result = match add_outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(add_error)) => {
+                let add_message = format!("CNI ADD failed: {add_error}");
+                let _ = self.persist_cni(sandbox_id, |c| {
+                    c.state = CniAttachmentState::Failed;
+                    c.last_error = Some(add_message.clone());
+                });
+                // 5a. Rollback: best-effort DEL of the whole chain.
+                let del_outcome = {
+                    let executor = executor.clone();
+                    let network = network.clone();
+                    let request = request.clone();
+                    tokio::task::spawn_blocking(move || executor.del(&network, &request, None))
+                        .await
+                };
+                return Err(match del_outcome {
+                    Ok(Ok(())) => {
+                        // Rollback clean: detach persisted, pause removed,
+                        // reservation tombstoned — nothing is owed.
+                        let _ = self.persist_cni(sandbox_id, |c| {
+                            c.state = CniAttachmentState::Detached;
+                        });
+                        if self.force_remove_pause(pause_container_id).await {
+                            if let Ok(mut store) = self.pod_store().lock() {
+                                let _ = store
+                                    .with_sandbox(sandbox_id, |r| r.state = RecordState::Removed);
+                            }
+                        }
+                        cni_error_status(add_error)
+                    }
+                    Ok(Err(del_error)) => {
+                        // Rollback incomplete: pause intentionally NOT
+                        // removed (its netns must survive for the DEL
+                        // retry); record stays CREATING, retryable.
+                        let _ = self.persist_cni(sandbox_id, |c| {
+                            c.state = CniAttachmentState::Detaching;
+                            c.last_error = Some(format!(
+                                "CNI ADD failed: {add_error}; rollback DEL failed: {del_error}"
+                            ));
+                        });
+                        cni_error_status(add_error)
+                    }
+                    Err(join) => {
+                        let _ = self.persist_cni(sandbox_id, |c| {
+                            c.state = CniAttachmentState::Detaching;
+                            c.last_error = Some(format!(
+                                "CNI ADD failed: {add_error}; rollback DEL did not run: {join}"
+                            ));
+                        });
+                        Status::internal(format!("CNI ADD failed: {add_error}"))
+                    }
+                });
+            }
+            Err(join) => {
+                return Err(Status::internal(format!("CNI ADD did not run: {join}")));
+            }
+        };
+
+        // 6. Persist the actual result + Attached + READY in one save.
+        let primary_ip = result.primary_ip().map(|s| s.to_string());
+        let additional_ips: Vec<String> = result
+            .additional_ips()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        let raw = result.raw.clone();
+        {
+            let mut store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            store
+                .with_sandbox(sandbox_id, |r| {
+                    r.cni.state = CniAttachmentState::Attached;
+                    r.cni.required = true;
+                    r.cni.result = Some(raw);
+                    r.cni.primary_ip = primary_ip;
+                    r.cni.additional_ips = additional_ips;
+                    r.cni.last_error = None;
+                    r.state = RecordState::Ready;
+                })
+                .map_err(|e| map_store_error(e, sandbox_id))?;
+        }
+        Ok(())
+    }
+
     /// The result of probing one pause container — the honest engine truth
     /// for readiness, and nothing else. `Option<EngineStatus>`:
     /// - `Some(status)` — the container exists and carries BOTH ownership
@@ -834,7 +1150,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     /// never fabricated. Separate from the durable state: a READY record
     /// with a missing/exited pause must never report readiness.
     pub(crate) async fn is_ready(&self, record: &PodSandboxRecord) -> bool {
+        // READY durable state + confidently-owned running pause + a
+        // satisfied CNI attachment (hostNetwork needs none; POD needs a
+        // persisted Attached result with a real IP).
         record.state.is_ready()
+            && record.cni_satisfied()
             && matches!(self.probe_pause(record).await, Some(EngineStatus::Running))
     }
 
@@ -913,6 +1233,17 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             if let Some(ref id) = record.pause_container_id {
                 info.insert("pause_container_id".to_string(), id.clone());
             }
+            // CNI attachment diagnostics (actual persisted state only).
+            info.insert("cni_state".to_string(), format!("{:?}", record.cni.state));
+            if !record.cni.network_name.is_empty() {
+                info.insert("cni_network".to_string(), record.cni.network_name.clone());
+            }
+            if let Some(ip) = &record.cni.primary_ip {
+                info.insert("cni_ip".to_string(), ip.clone());
+            }
+            if let Some(err) = &record.cni.last_error {
+                info.insert("cni_last_error".to_string(), err.clone());
+            }
             if !record.cgroup_parent.is_empty() {
                 // Record-only honesty: the cgroup parent is recorded but not
                 // enforced (M2.3); verbose info must say so.
@@ -937,7 +1268,27 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 }),
                 state,
                 created_at: record.created_ns as i64,
-                network: None, // never fabricated — no CNI at M2.3b
+                // From the actual persisted CNI ADD result only (M2.4):
+                // Attached sandboxes report their real IP(s); every
+                // other state (hostNetwork, never-attached, legacy)
+                // reports no network rather than a fabricated IP.
+                network: if matches!(record.cni.state, CniAttachmentState::Attached) {
+                    record
+                        .cni
+                        .primary_ip
+                        .as_ref()
+                        .map(|ip| PodSandboxNetworkStatus {
+                            ip: ip.clone(),
+                            additional_ips: record
+                                .cni
+                                .additional_ips
+                                .iter()
+                                .map(|extra| PodIp { ip: extra.clone() })
+                                .collect(),
+                        })
+                } else {
+                    None
+                },
                 linux: linux_status,
                 labels: record
                     .labels
@@ -1136,14 +1487,83 @@ mod tests {
         }
     }
 
+    /// Writes an executable fake CNI plugin script recording each
+    /// invocation under `log_dir` and answering per `behavior`
+    /// (`ok` / `fail-add` / `sleep`). Mirrors `cni.rs` test fakes.
+    fn write_fake_plugin(bin: &Path, log_dir: &Path, name: &str, behavior: &str, out: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let body = match behavior {
+            "ok" => format!(
+                "case \"$CNI_COMMAND\" in\nADD) cat '{}' ;;\nDEL) printf '{{}}' ;;\nVERSION) printf '%s' '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\"]}}' ;;\n*) printf '{{}}' ;;\nesac\n",
+                out.display()
+            ),
+            "fail-add" => "if [ \"$CNI_COMMAND\" = ADD ]; then echo fake-add-boom >&2; exit 7; fi\nprintf '{}'\n".to_string(),
+            other => panic!("unknown fake behavior {other}"),
+        };
+        let script = format!(
+            "#!/bin/sh\nLOGDIR='{}'\nmkdir -p \"$LOGDIR\"\nN=$(ls \"$LOGDIR\"/{name}-*.txt 2>/dev/null | wc -l)\nF=\"$LOGDIR/{name}-$N.txt\"\ncat > \"$F.stdin\"\n{{ echo \"CNI_COMMAND=$CNI_COMMAND\"; echo \"CNI_CONTAINERID=$CNI_CONTAINERID\"; echo \"CNI_NETNS=$CNI_NETNS\"; echo \"CNI_IFNAME=$CNI_IFNAME\"; echo \"---stdin---\"; cat \"$F.stdin\"; }} > \"$F\"\n{body}",
+            log_dir.display()
+        );
+        let path = bin.join(name);
+        fs::write(&path, script).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+    }
+
+    /// A fake CNI tree (conf + bin + log) under `root`, with a flannel +
+    /// portmap chain whose plugins succeed with a real-shaped result.
+    /// Returns (conf_dir, bin_dir, log_dir).
+    fn fake_cni_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let conf = root.join("cni/net.d");
+        let bin = root.join("cni/bin");
+        let log = root.join("cni/log");
+        for d in [&conf, &bin, &log] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let out = root.join("cni/flannel-out.json");
+        fs::write(
+            &out,
+            r#"{"cniVersion":"1.0.0","interfaces":[{"name":"eth0","mac":"aa:bb"}],"ips":[{"address":"10.42.0.5/24","gateway":"10.42.0.1","interface":0}],"routes":[{"dst":"0.0.0.0/0","gw":"10.42.0.1"}]}"#,
+        )
+        .unwrap();
+        write_fake_plugin(&bin, &log, "flannel", "ok", &out);
+        write_fake_plugin(&bin, &log, "portmap", "ok", &out);
+        fs::write(
+            conf.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"},{"type":"portmap","capabilities":{"portMappings":true}}]}"#,
+        )
+        .unwrap();
+        (conf, bin, log)
+    }
+
     /// The M2.3a wiring: fresh durable store over a temp root, no recovery.
+    /// M2.4: a fake CNI tree + a netns resolver returning a resolvable
+    /// path (the fake-start seam has no real pause process).
     fn test_impl(root: &Path, engine: Arc<Engine>) -> RuntimeServiceImpl {
+        test_impl_with_cni(root, engine, fake_cni_tree(root))
+    }
+
+    fn test_impl_with_cni(
+        root: &Path,
+        engine: Arc<Engine>,
+        (conf, bin, _log): (PathBuf, PathBuf, PathBuf),
+    ) -> RuntimeServiceImpl {
         let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
-        RuntimeServiceImpl::new(
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(conf),
+            Some(bin),
+            std::time::Duration::from_secs(5),
+        );
+        // Fake-started pauses have no guest to report exits: arm the
+        // engine seam so stop/remove complete (see engine.rs tests).
+        engine.arm_fake_exit_for_test();
+        RuntimeServiceImpl::with_netns_resolver(
             engine,
-            CriConfig::from_value("").unwrap(),
+            config,
             pod_store,
             Vec::new(),
+            Arc::new(|_| PathBuf::from("/proc/self/ns/net")),
         )
     }
 
@@ -1222,6 +1642,13 @@ mod tests {
                 ipc: 0,
             }),
             workload_containers: Vec::new(),
+            cni: CniAttachmentRecord {
+                state: CniAttachmentState::Attached,
+                required: true,
+                network_name: "cbr0".into(),
+                primary_ip: Some("10.42.0.5".into()),
+                ..CniAttachmentRecord::default()
+            },
         }
     }
 
@@ -1475,6 +1902,289 @@ mod tests {
         assert!(
             rec.namespace_options.is_some(),
             "namespace options recorded"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M2.4: CNI ADD integration ------------------------------------
+
+    #[tokio::test]
+    async fn creation_pod_persists_attached_cni_result_and_ip() {
+        let root = fixture_root("cni-attached");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Ready);
+        assert_eq!(rec.cni.state, CniAttachmentState::Attached);
+        assert!(rec.cni.required);
+        assert_eq!(rec.cni.network_name, "cbr0");
+        assert!(
+            rec.cni.conf_path.ends_with("10-flannel.conflist"),
+            "{}",
+            rec.cni.conf_path
+        );
+        assert_eq!(rec.cni.netns_path, "/proc/self/ns/net");
+        assert_eq!(rec.cni.primary_ip.as_deref(), Some("10.42.0.5"));
+        assert!(
+            rec.cni.snapshot.is_some(),
+            "ADD snapshot persisted for DEL replay"
+        );
+        assert!(rec.cni.result.is_some(), "ADD result persisted verbatim");
+        assert!(rec.cni_satisfied() && rec.cni_needs_del());
+
+        // The flannel plugin really ran ADD against the pause netns with
+        // the sandbox id as container id.
+        let flannel_log = fs::read_to_string(log.join("flannel-0.txt")).unwrap();
+        assert!(flannel_log.contains("CNI_COMMAND=ADD"), "{flannel_log}");
+        assert!(
+            flannel_log.contains(&format!("CNI_CONTAINERID={sandbox_id}")),
+            "{flannel_log}"
+        );
+        assert!(
+            flannel_log.contains("CNI_NETNS=/proc/self/ns/net"),
+            "{flannel_log}"
+        );
+        assert!(flannel_log.contains("CNI_IFNAME=eth0"), "{flannel_log}");
+        // The chained portmap plugin received flannel's prevResult.
+        let portmap_log = fs::read_to_string(log.join("portmap-0.txt")).unwrap();
+        assert!(portmap_log.contains("\"prevResult\""), "{portmap_log}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn creation_host_network_skips_cni_entirely() {
+        let root = fixture_root("cni-host-skip");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let mut config = valid_config();
+        config.metadata.as_mut().unwrap().name = "web-host-cni".into();
+        config.metadata.as_mut().unwrap().uid = "uid-host-cni".into();
+        config.linux = Some(LinuxPodSandboxConfig {
+            cgroup_parent: String::new(),
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Node as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    target_id: String::new(),
+                    userns_options: None,
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        config.hostname = String::new();
+
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let rec = record_of(&svc, &resp.get_ref().pod_sandbox_id);
+        assert_eq!(rec.state, RecordState::Ready);
+        assert_eq!(rec.cni.state, CniAttachmentState::NotRequired);
+        assert!(!rec.cni.required && !rec.cni_needs_del() && rec.cni_satisfied());
+        assert!(rec.cni.primary_ip.is_none(), "hostNetwork fabricates no IP");
+        // No plugin ran at all.
+        assert!(
+            fs::read_dir(&log).unwrap().next().is_none(),
+            "hostNetwork must not invoke any CNI plugin"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn failed_add_rolls_back_via_del_removes_pause_and_tombstones() {
+        let root = fixture_root("cni-add-fails");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        write_fake_plugin(&bin, &log, "flannel", "fail-add", &root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(err.message().contains("fake-add-boom"), "{}", err.message());
+
+        // Rollback removed the pause; the record is a Detached tombstone.
+        assert!(
+            engine.each(|_| Some(())).is_empty(),
+            "pause must be rolled back"
+        );
+        let store = svc.pod_store().lock().unwrap();
+        let rec = store.list().first().expect("one record");
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detached);
+        assert!(rec.cni.last_error.is_some());
+        drop(store);
+        // Lifecycle rollback DEL ran the full chain in reverse: portmap
+        // DEL first, then flannel DEL (invocation 1 for flannel).
+        let flannel_del = fs::read_to_string(log.join("flannel-1.txt")).unwrap();
+        assert!(flannel_del.contains("CNI_COMMAND=DEL"), "{flannel_del}");
+        assert!(log.join("portmap-0.txt").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn missing_cni_configuration_fails_run_honestly() {
+        let root = fixture_root("cni-no-config");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let conf = root.join("cni/net.d");
+        let bin = root.join("cni/bin");
+        let log = root.join("cni/log");
+        for d in [&conf, &bin, &log] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf.clone(), bin, log));
+
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            err.message().contains("no CNI network configuration"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            err.message().contains(&conf.display().to_string()),
+            "{}",
+            err.message()
+        );
+        assert!(
+            engine.each(|_| Some(())).is_empty(),
+            "pause must be rolled back"
+        );
+        let store = svc.pod_store().lock().unwrap();
+        let rec = store.list().first().expect("one record");
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.cni.state, CniAttachmentState::Failed);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_netns_fails_run_and_rolls_back_pause() {
+        let root = fixture_root("cni-no-netns");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        engine.arm_fake_exit_for_test();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(conf),
+            Some(bin),
+            std::time::Duration::from_secs(5),
+        );
+        let svc = RuntimeServiceImpl::with_netns_resolver(
+            engine.clone(),
+            config,
+            pod_store,
+            Vec::new(),
+            Arc::new(|_| PathBuf::from("/no-such-dir/netns")),
+        );
+
+        let err = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+        assert!(
+            err.message().contains("does not exist on this host"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            engine.each(|_| Some(())).is_empty(),
+            "pause must be rolled back"
+        );
+        assert!(
+            fs::read_dir(&log).unwrap().next().is_none(),
+            "no plugin may run without a netns"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn status_is_notready_when_pause_exited_despite_attached_ip() {
+        let root = fixture_root("status-exited-attached");
+        let engine = boot_without_vm(&root);
+        let pause_id = running_pause(&engine, "status-exited-sandbox", "none");
+        engine.set_status(&pause_id, EngineStatus::Exited);
+        let svc = test_impl(&root, engine.clone());
+        persist(
+            &svc,
+            ready_record("status-exited-sandbox", Some(pause_id), RecordState::Ready),
+        );
+
+        let resp = svc
+            .pod_sandbox_status(PodSandboxStatusRequest {
+                pod_sandbox_id: "status-exited-sandbox".into(),
+                verbose: true,
+            })
+            .await
+            .unwrap();
+        let status = resp.get_ref().status.as_ref().unwrap();
+        // The pause is dead: never READY — but the IP reported is still
+        // the actual persisted CNI result, never a fabricated one.
+        assert_eq!(status.state, PodSandboxState::SandboxNotready as i32);
+        assert_eq!(status.network.as_ref().unwrap().ip, "10.42.0.5");
+        assert_eq!(
+            resp.get_ref().info.get("cni_state").map(String::as_str),
+            Some("Attached")
+        );
+        assert_eq!(
+            resp.get_ref().info.get("cni_ip").map(String::as_str),
+            Some("10.42.0.5")
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -2501,10 +3211,12 @@ mod tests {
             true,
             "created_at must be > 0 (nanos)"
         );
-        assert!(
-            status.network.is_none(),
-            "network is never fabricated at M2.3b"
-        );
+        // M2.4: the persisted CNI result's IP is reported verbatim.
+        let network = status
+            .network
+            .as_ref()
+            .expect("attached sandbox reports its network");
+        assert_eq!(network.ip, "10.42.0.5");
         assert_eq!(status.labels.get("app").map(String::as_str), Some("web"));
         assert_eq!(status.annotations.get("a").map(String::as_str), Some("b"));
         let metadata = status.metadata.as_ref().expect("metadata present");
@@ -3042,10 +3754,10 @@ mod tests {
         // A pause created for a DIFFERENT sandbox (both its labels mismatch).
         let foreign_pause = running_pause(&engine, "someone-else-sandbox", "none");
         let svc = test_impl(&root, engine.clone());
-        persist(
-            &svc,
-            ready_record("recovery-mismatch-sandbox", None, RecordState::Creating),
-        );
+        let mut record = ready_record("recovery-mismatch-sandbox", None, RecordState::Creating);
+        // Never associated, never real: no CNI was ever attempted either.
+        record.cni = CniAttachmentRecord::default();
+        persist(&svc, record);
 
         let diagnostics = {
             let mut store = svc.pod_store().lock().unwrap();

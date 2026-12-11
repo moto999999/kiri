@@ -13,7 +13,9 @@
 //! `PodSandboxStatus`, `ListPodSandbox`) and the six workload-container
 //! RPCs (`CreateContainer`, `StartContainer`, `StopContainer`,
 //! `RemoveContainer`, `ContainerStatus`, `ListContainers`). Everything else
-//! returns `tonic::Status::unimplemented`. No CNI, no image operations.
+//! returns `tonic::Status::unimplemented`. No image operations.
+//! `cni.rs` (M2.4) is the native CNI discovery/executor; RunPodSandbox
+//! runs CNI ADD against the pause netns before READY (lifecycle.rs).
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image

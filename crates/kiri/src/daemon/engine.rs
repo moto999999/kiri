@@ -2346,6 +2346,12 @@ pub struct Engine {
     /// without a VM. Never set in production builds.
     fake_start_success_until_test: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    /// Test seam (CRI lifecycle): when armed, a stop/remove of a
+    /// fake-started container records its exit immediately instead of
+    /// waiting for a guest exit event that will never come. Never set in
+    /// production builds.
+    fake_exit_on_stop_until_test: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     create_layer_fixture: OnceLock<CreateLayerFixture>,
     #[cfg(test)]
     copy_fixture: OnceLock<CopyFixture>,
@@ -2619,6 +2625,8 @@ impl Engine {
             boot_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fake_start_success_until_test: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fake_exit_on_stop_until_test: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             create_layer_fixture: OnceLock::new(),
             #[cfg(test)]
@@ -5719,6 +5727,12 @@ impl Engine {
             // production builds; used by the CRI lifecycle tests.
             let id = self.resolve(key)?;
             self.set_status(&id, Status::Running);
+            // The fake pause gets this process's pid so pid->netns
+            // resolution (`/proc/<pid>/ns/net`) behaves as it does for a
+            // real Linux-host pause (M2.4 CNI tests).
+            if let Some(c) = self.lock().containers.get_mut(&id) {
+                c.pid = std::process::id();
+            }
             return Ok(());
         }
         drop(_starting);
@@ -8830,6 +8844,8 @@ impl Engine {
             // "already stopped" (304).
             return Ok(cancelled || ended_start);
         }
+        #[cfg(test)]
+        self.fake_exit_now(&id);
         self.note_stopping_op(&[id.as_str()]);
         self.emit_container("kill", &id, &[("signal", (libc::SIGTERM).to_string())]);
         let sig = self
@@ -9058,6 +9074,8 @@ impl Engine {
                 self.clear_stopping_op(&id);
                 return Err(e.into());
             }
+            #[cfg(test)]
+            self.fake_exit_now(&id);
             let mut st = self.lock();
             while st
                 .containers
@@ -13311,6 +13329,37 @@ impl Engine {
     pub(super) fn arm_fake_start_success_for_test(&self) {
         self.fake_start_success_until_test
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Arms the fake-exit seam (see `fake_exit_on_stop_until_test`).
+    pub(super) fn arm_fake_exit_for_test(&self) {
+        self.fake_exit_on_stop_until_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test-only: when armed, record this container's exit now (as a
+    /// guest exit event would), so stop/remove waits complete without a
+    /// VM. A no-op in production builds and when not armed.
+    #[cfg(test)]
+    fn fake_exit_now(&self, id: &str) {
+        if self
+            .fake_exit_on_stop_until_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            // Direct transition (not `on_event`): stop/remove call this
+            // while holding the container lifecycle lock.
+            let mut st = self.lock();
+            if let Some(c) = st.containers.get_mut(id) {
+                if c.status == Status::Running {
+                    c.status = Status::Exited;
+                    c.exit_code = 137;
+                    c.pid = 0;
+                    c.finished = Some(std::time::SystemTime::now());
+                }
+            }
+            drop(st);
+            self.changed.notify_all();
+        }
     }
 
     pub(super) fn exit_for_test(&self, id: &str, code: i32) {
