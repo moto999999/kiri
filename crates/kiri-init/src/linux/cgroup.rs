@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-use kiri_proto::{ContainerStats, Limits};
+use kiri_proto::{ContainerStats, Limits, avail};
 
 use super::sys;
 
@@ -89,12 +89,152 @@ fn keyed(text: &str, key: &str) -> u64 {
     keyed_opt(text, key).unwrap_or(0)
 }
 
+/// One `key value` line's value, by exact first token. `None` when the
+/// key is absent *or* its value does not parse — a malformed field is
+/// unavailable, never a genuine zero. (Unlike [`keyed_opt`], the key
+/// must be the whole first token, so `kernel` cannot match
+/// `kernel_stack`.)
+fn keyed_token(text: &str, key: &str) -> Option<u64> {
+    text.lines().find_map(|l| {
+        let mut it = l.split_whitespace();
+        (it.next() == Some(key))
+            .then(|| it.next()?.parse().ok())
+            .flatten()
+    })
+}
+
+/// What one `cpu.stat` reading actually contained, per field. A field
+/// is `Some` only when its own key was present and parsed; one field
+/// being present says nothing about the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CpuStat {
+    usage: Option<u64>,
+    user: Option<u64>,
+    system: Option<u64>,
+    periods: Option<u64>,
+    throttled_periods: Option<u64>,
+    throttled_usec: Option<u64>,
+}
+
+fn parse_cpu_stat(cpu_stat: &str) -> CpuStat {
+    // cgroup v2 reports `throttled_usec` in microseconds; cgroup v1
+    // reports `throttled_time` in nanoseconds.
+    let throttled_usec = keyed_token(cpu_stat, "throttled_usec")
+        .or_else(|| keyed_token(cpu_stat, "throttled_time").map(|ns| ns / 1000));
+    CpuStat {
+        usage: keyed_token(cpu_stat, "usage_usec"),
+        user: keyed_token(cpu_stat, "user_usec"),
+        system: keyed_token(cpu_stat, "system_usec"),
+        periods: keyed_token(cpu_stat, "nr_periods"),
+        throttled_periods: keyed_token(cpu_stat, "nr_throttled"),
+        throttled_usec,
+    }
+}
+
 /// CPU throttling counters from `cpu.stat`: `(nr_periods, nr_throttled, throttled_usec)`.
 /// cgroup v2 reports `throttled_usec` in microseconds; cgroup v1 reports
-/// `throttled_time` in nanoseconds.
+/// `throttled_time` in nanoseconds. Missing fields read as 0 here; the
+/// availability-aware path is [`parse_cpu_stat`] via [`stats`].
 fn cpu_throttling(cpu_stat: &str) -> (u64, u64, u64) {
-    let throttled_usec = keyed_opt(cpu_stat, "throttled_usec").unwrap_or_else(|| keyed(cpu_stat, "throttled_time") / 1000);
-    (keyed(cpu_stat, "nr_periods"), keyed(cpu_stat, "nr_throttled"), throttled_usec)
+    let p = parse_cpu_stat(cpu_stat);
+    (
+        p.periods.unwrap_or(0),
+        p.throttled_periods.unwrap_or(0),
+        p.throttled_usec.unwrap_or(0),
+    )
+}
+
+/// The `memory.max` limit, as read: a finite byte limit, successfully
+/// determined-unlimited (`max`), or unavailable (file unreadable — the
+/// caller handles the read error — or malformed). Unavailable is
+/// deliberately distinct from unlimited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemMax {
+    Finite(u64),
+    Unlimited,
+    Unavailable,
+}
+
+fn parse_memory_max(content: &str) -> MemMax {
+    match content.trim() {
+        "max" => MemMax::Unlimited,
+        v => v.parse::<u64>().map_or(MemMax::Unavailable, MemMax::Finite),
+    }
+}
+
+/// Aggregated `(read_bytes, write_bytes)` from `io.stat` content, each
+/// tracked independently. A family is `None` (unavailable) when:
+///
+/// - any device line carries a malformed `rbytes=`/`wbytes=` value, or
+/// - any device line lacks that family's field entirely (the kernel
+///   writes both fields on every device line, so a missing field means
+///   the aggregate would be incomplete rather than a genuine zero).
+///
+/// An empty (zero-byte) but successfully read file is a legitimate
+/// fully-available zero: the `io` controller is present and accounts
+/// no devices yet. A caller that could not read the file at all passes
+/// no content and must report both families unavailable.
+fn parse_io_stat(content: &str) -> (Option<u64>, Option<u64>) {
+    let mut read: Option<u64> = Some(0);
+    let mut write: Option<u64> = Some(0);
+    for line in content.lines().filter(|l| !l.trim().is_empty()) {
+        // `Some(Some(v))` = field present and parsed; `Some(None)` =
+        // present but malformed; `None` = absent on this line.
+        let (mut line_read, mut line_write): (Option<Option<u64>>, Option<Option<u64>>) =
+            (None, None);
+        for field in line.split_whitespace().skip(1) {
+            if let Some(v) = field.strip_prefix("rbytes=") {
+                line_read = Some(v.parse().ok());
+            } else if let Some(v) = field.strip_prefix("wbytes=") {
+                line_write = Some(v.parse().ok());
+            }
+        }
+        read = match (read, line_read) {
+            (Some(total), Some(Some(v))) => Some(total.saturating_add(v)),
+            _ => None,
+        };
+        write = match (write, line_write) {
+            (Some(total), Some(Some(v))) => Some(total.saturating_add(v)),
+            _ => None,
+        };
+    }
+    (read, write)
+}
+
+/// Aggregated `(rx_bytes, rx_packets, tx_bytes, tx_packets)` from
+/// `/proc/<pid>/net/dev` content, summed over every interface but
+/// loopback (as Docker sums them). `None` when the content is not a
+/// well-formed `net/dev` table: fewer than the two header lines, a
+/// non-loopback line with fewer than ten fields, or a needed counter
+/// that does not parse. Fields are taken positionally from the token
+/// stream, exactly as the kernel writes them. A successfully read
+/// namespace with only loopback (or no) interfaces is `Some` zeros —
+/// a genuine measurement of an idle namespace, distinct from an
+/// unreadable one, which the caller signals by not calling this.
+fn parse_net_dev(content: &str) -> Option<(u64, u64, u64, u64)> {
+    let mut lines = content.lines();
+    lines.next()?;
+    lines.next()?;
+    let (mut rx_bytes, mut rx_packets, mut tx_bytes, mut tx_packets) = (0u64, 0u64, 0u64, 0u64);
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (name, rest) = line.split_once(':')?;
+        if name.trim() == "lo" {
+            continue;
+        }
+        let v: Vec<&str> = rest.split_whitespace().collect();
+        if v.len() < 10 {
+            return None;
+        }
+        let field = |i: usize| v[i].parse::<u64>().ok();
+        rx_bytes = rx_bytes.saturating_add(field(0)?);
+        rx_packets = rx_packets.saturating_add(field(1)?);
+        tx_bytes = tx_bytes.saturating_add(field(8)?);
+        tx_packets = tx_packets.saturating_add(field(9)?);
+    }
+    Some((rx_bytes, rx_packets, tx_bytes, tx_packets))
 }
 
 /// What the cgroup holds and cannot give back, in bytes: anonymous, shared
@@ -136,54 +276,117 @@ fn full_avg10(psi: &str) -> Option<u64> {
 }
 
 /// What `docker stats` shows, from the cgroup and the process's network namespace.
+///
+/// Every field is measured independently: its [`avail`] bit in
+/// `ContainerStats::available` is set only when its own source was
+/// successfully read and parsed (a parsed zero sets the bit; a missing,
+/// unreadable or malformed source leaves the bit clear and the value
+/// at 0, which consumers must not report as a measurement). No
+/// filesystem walk: each source is one small documented file.
 pub fn stats(dir: &Path, pid: libc::pid_t) -> io::Result<ContainerStats> {
-    let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap_or_default();
-    let cpu = read("cpu.stat");
-    let mem_stat = read("memory.stat");
-    let (cpu_periods, cpu_throttled_periods, cpu_throttled_usec) = cpu_throttling(&cpu);
     let mut s = ContainerStats {
         read_ns: sys::boottime_ns(),
-        mem_current: read("memory.current").trim().parse().unwrap_or(0),
-        mem_max: read("memory.max").trim().parse().unwrap_or(0),
-        mem_inactive_file: keyed(&mem_stat, "inactive_file"),
-        cpu_usage_usec: keyed(&cpu, "usage_usec"),
-        cpu_user_usec: keyed(&cpu, "user_usec"),
-        cpu_system_usec: keyed(&cpu, "system_usec"),
-        cpu_periods,
-        cpu_throttled_periods,
-        cpu_throttled_usec,
-        pids: read("pids.current").trim().parse().unwrap_or(0),
         // SAFETY: sysconf has no preconditions.
         online_cpus: unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as u32,
         ..Default::default()
     };
+    let mut available: u64 = 0;
+
+    if let Ok(cpu) = fs::read_to_string(dir.join("cpu.stat")) {
+        let p = parse_cpu_stat(&cpu);
+        if let Some(v) = p.usage {
+            s.cpu_usage_usec = v;
+            available |= avail::CPU_USAGE;
+        }
+        if let Some(v) = p.user {
+            s.cpu_user_usec = v;
+            available |= avail::CPU_USER;
+        }
+        if let Some(v) = p.system {
+            s.cpu_system_usec = v;
+            available |= avail::CPU_SYSTEM;
+        }
+        if let Some(v) = p.periods {
+            s.cpu_periods = v;
+            available |= avail::CPU_PERIODS;
+        }
+        if let Some(v) = p.throttled_periods {
+            s.cpu_throttled_periods = v;
+            available |= avail::CPU_THROTTLED_PERIODS;
+        }
+        if let Some(v) = p.throttled_usec {
+            s.cpu_throttled_usec = v;
+            available |= avail::CPU_THROTTLED_USEC;
+        }
+    }
+    if let Ok(v) = fs::read_to_string(dir.join("memory.current")) {
+        if let Ok(v) = v.trim().parse::<u64>() {
+            s.mem_current = v;
+            available |= avail::MEM_CURRENT;
+        }
+    }
+    if let Ok(mem_stat) = fs::read_to_string(dir.join("memory.stat")) {
+        if let Some(v) = keyed_token(&mem_stat, "inactive_file") {
+            s.mem_inactive_file = v;
+            available |= avail::MEM_INACTIVE_FILE;
+        }
+    }
+    if let Ok(content) = fs::read_to_string(dir.join("memory.max")) {
+        match parse_memory_max(&content) {
+            MemMax::Finite(v) => {
+                s.mem_max = v;
+                available |= avail::MEM_LIMIT;
+            }
+            // Successfully read `max`: the limit was determined to be
+            // unlimited — available, with the conventional 0 encoding.
+            MemMax::Unlimited => {
+                s.mem_max = 0;
+                available |= avail::MEM_LIMIT;
+            }
+            MemMax::Unavailable => {}
+        }
+    }
+    if let Ok(v) = fs::read_to_string(dir.join("pids.current")) {
+        if let Ok(v) = v.trim().parse::<u32>() {
+            s.pids = v;
+            available |= avail::PIDS;
+        }
+    }
+    if let Ok(content) = fs::read_to_string(dir.join("io.stat")) {
+        let (read, write) = parse_io_stat(&content);
+        if let Some(v) = read {
+            s.io_read_bytes = v;
+            available |= avail::IO_READ;
+        }
+        if let Some(v) = write {
+            s.io_write_bytes = v;
+            available |= avail::IO_WRITE;
+        }
+    }
     // The first line of /proc/stat: total ticks the VM's CPUs spent.
     if let Some(line) = fs::read_to_string("/proc/stat")?.lines().next() {
-        s.system_ticks = line.split_whitespace().skip(1).filter_map(|v| v.parse::<u64>().ok()).sum();
+        s.system_ticks = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|v| v.parse::<u64>().ok())
+            .sum();
     }
-    // Every interface but loopback, as Docker sums them.
-    for line in fs::read_to_string(format!("/proc/{pid}/net/dev")).unwrap_or_default().lines().skip(2) {
-        let Some((name, rest)) = line.split_once(':') else { continue };
-        if name.trim() == "lo" {
-            continue;
-        }
-        let v: Vec<u64> = rest.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-        if v.len() >= 10 {
-            s.rx_bytes += v[0];
-            s.rx_packets += v[1];
-            s.tx_bytes += v[8];
-            s.tx_packets += v[9];
-        }
-    }
-    for line in read("io.stat").lines() {
-        for field in line.split_whitespace().skip(1) {
-            if let Some(v) = field.strip_prefix("rbytes=") {
-                s.io_read_bytes += v.parse::<u64>().unwrap_or(0);
-            } else if let Some(v) = field.strip_prefix("wbytes=") {
-                s.io_write_bytes += v.parse::<u64>().unwrap_or(0);
-            }
+    // Every interface but loopback, as Docker sums them. An unreadable
+    // namespace (no such process, permission) claims nothing; a parsed
+    // one claims all four counters, zeros included.
+    if let Ok(content) = fs::read_to_string(format!("/proc/{pid}/net/dev")) {
+        if let Some((rx_bytes, rx_packets, tx_bytes, tx_packets)) = parse_net_dev(&content) {
+            s.rx_bytes = rx_bytes;
+            s.rx_packets = rx_packets;
+            s.tx_bytes = tx_bytes;
+            s.tx_packets = tx_packets;
+            available |= avail::NET_RX_BYTES
+                | avail::NET_RX_PACKETS
+                | avail::NET_TX_BYTES
+                | avail::NET_TX_PACKETS;
         }
     }
+    s.available = available;
     Ok(s)
 }
 
@@ -412,6 +615,192 @@ mod tests {
         assert_eq!(cpu_throttling(v1), (12, 5, 43_210));
 
         assert_eq!(cpu_throttling(""), (0, 0, 0));
+    }
+
+    #[test]
+    fn cpu_stat_fields_are_tracked_independently() {
+        // Valid nonzeros and a valid zero all parse.
+        let full = "usage_usec 10\nuser_usec 0\nsystem_usec 4\nnr_periods 3\nnr_throttled 0\nthrottled_usec 25\n";
+        let p = parse_cpu_stat(full);
+        assert_eq!(p.usage, Some(10));
+        assert_eq!(p.user, Some(0), "a parsed zero is a measurement");
+        assert_eq!(p.system, Some(4));
+        assert_eq!(p.periods, Some(3));
+        assert_eq!(p.throttled_periods, Some(0));
+        assert_eq!(p.throttled_usec, Some(25));
+
+        // Missing keys: only the missing field is unavailable.
+        let p = parse_cpu_stat("usage_usec 10\nsystem_usec 4\n");
+        assert_eq!(p.usage, Some(10));
+        assert_eq!(p.user, None);
+        assert_eq!(p.periods, None);
+        assert_eq!(p.throttled_usec, None);
+
+        // Malformed values are unavailable, not zero.
+        let p = parse_cpu_stat("usage_usec nope\nuser_usec 5\nsystem_usec 4.5\n");
+        assert_eq!(p.usage, None);
+        assert_eq!(p.user, Some(5));
+        assert_eq!(p.system, None);
+
+        // cgroup v1 throttled_time (nanoseconds) converts to microseconds
+        // and still counts as available.
+        let p = parse_cpu_stat("throttled_time 43210000\n");
+        assert_eq!(p.throttled_usec, Some(43_210));
+
+        // Exact-token matching: `user_usec` must not be read out of a
+        // longer key, and nothing parses from empty content.
+        assert_eq!(parse_cpu_stat(""), CpuStat::default());
+        assert_eq!(parse_cpu_stat("xuser_usec 9\n").user, None);
+    }
+
+    #[test]
+    fn memory_max_distinguishes_finite_unlimited_and_unavailable() {
+        assert_eq!(parse_memory_max("4096\n"), MemMax::Finite(4096));
+        assert_eq!(parse_memory_max("max\n"), MemMax::Unlimited);
+        assert_eq!(parse_memory_max("max"), MemMax::Unlimited);
+        assert_eq!(parse_memory_max(""), MemMax::Unavailable);
+        assert_eq!(parse_memory_max("soon\n"), MemMax::Unavailable);
+        assert_eq!(parse_memory_max("-1\n"), MemMax::Unavailable);
+    }
+
+    #[test]
+    fn io_stat_aggregates_and_tracks_families_independently() {
+        let two = "8:0 rbytes=100 wbytes=40 rios=3 wios=2\n8:16 rbytes=23 wbytes=7 rios=1 wios=1\n";
+        assert_eq!(parse_io_stat(two), (Some(123), Some(47)));
+
+        // Successfully read but empty: a legitimate available zero.
+        assert_eq!(parse_io_stat(""), (Some(0), Some(0)));
+        assert_eq!(parse_io_stat("\n"), (Some(0), Some(0)));
+
+        // One malformed read value poisons only the read family.
+        let bad_read = "8:0 rbytes=many wbytes=40\n8:16 rbytes=23 wbytes=7\n";
+        assert_eq!(parse_io_stat(bad_read), (None, Some(47)));
+
+        // A device line missing wbytes makes the write aggregate
+        // incomplete rather than silently partial.
+        let missing_write = "8:0 rbytes=100 wbytes=40\n8:16 rbytes=23 rios=1\n";
+        assert_eq!(parse_io_stat(missing_write), (Some(123), None));
+
+        // Genuine zero counters on real device lines stay available.
+        let zeros = "8:0 rbytes=0 wbytes=0 rios=0 wios=0\n";
+        assert_eq!(parse_io_stat(zeros), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn net_dev_aggregates_non_loopback_and_rejects_malformed() {
+        // Header lines, then lo (skipped), eth0, eth1.
+        let content = "Inter-|   Receive                                                |  Transmit\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    lo: 999 9 0 0 0 0 0 0 999 9 0 0 0 0 0 0\n  eth0: 1000 10 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n  eth1:    5  1 0 0 0 0 0 0    6  2 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(content), Some((1005, 11, 2006, 22)));
+
+        // Only loopback: a genuine, available zero measurement.
+        let lo_only = "h1\nh2\n    lo: 999 9 0 0 0 0 0 0 999 9 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(lo_only), Some((0, 0, 0, 0)));
+
+        // Headers but no interfaces at all: also an available zero.
+        assert_eq!(parse_net_dev("h1\nh2\n"), Some((0, 0, 0, 0)));
+
+        // Unreadable-source shapes: no headers, short lines, and a
+        // malformed needed counter are all unavailable, not zero.
+        assert_eq!(parse_net_dev(""), None);
+        assert_eq!(parse_net_dev("only-one-line\n"), None);
+        assert_eq!(parse_net_dev("h1\nh2\n  eth0: 100 10 0\n"), None);
+        assert_eq!(
+            parse_net_dev("h1\nh2\n  eth0: many 10 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn stats_marks_only_successfully_parsed_measurements_available() {
+        // A full fake cgroup tree: every source present and valid.
+        let dir = temp_cgroup("full-stats");
+        fs::write(dir.join("cpu.stat"), "usage_usec 100\nuser_usec 60\nsystem_usec 40\nnr_periods 2\nnr_throttled 1\nthrottled_usec 5\n").unwrap();
+        fs::write(dir.join("memory.current"), "8000\n").unwrap();
+        fs::write(dir.join("memory.stat"), "anon 100\ninactive_file 3000\n").unwrap();
+        fs::write(dir.join("memory.max"), "16000\n").unwrap();
+        fs::write(dir.join("pids.current"), "4\n").unwrap();
+        fs::write(
+            dir.join("io.stat"),
+            "8:0 rbytes=10 wbytes=20 rios=1 wios=1\n",
+        )
+        .unwrap();
+        let s = stats(&dir, std::process::id() as libc::pid_t).unwrap();
+        assert_eq!(s.cpu_usage_usec, 100);
+        assert_eq!(s.mem_current, 8000);
+        assert_eq!(s.mem_inactive_file, 3000);
+        assert_eq!(s.mem_max, 16000);
+        assert_eq!(s.pids, 4);
+        assert_eq!(s.io_read_bytes, 10);
+        assert_eq!(s.io_write_bytes, 20);
+        for flag in [
+            avail::CPU_USAGE,
+            avail::CPU_USER,
+            avail::CPU_SYSTEM,
+            avail::CPU_PERIODS,
+            avail::CPU_THROTTLED_PERIODS,
+            avail::CPU_THROTTLED_USEC,
+            avail::MEM_CURRENT,
+            avail::MEM_INACTIVE_FILE,
+            avail::MEM_LIMIT,
+            avail::PIDS,
+            avail::IO_READ,
+            avail::IO_WRITE,
+        ] {
+            assert!(s.has(flag), "flag {flag:#x} set");
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        // An empty directory: nothing is measured (network is the test
+        // process's own real namespace, so only cgroup bits are judged).
+        let dir = temp_cgroup("empty-stats");
+        let s = stats(&dir, std::process::id() as libc::pid_t).unwrap();
+        assert_eq!(
+            s.available
+                & (avail::ALL
+                    & !avail::NET_RX_BYTES
+                    & !avail::NET_RX_PACKETS
+                    & !avail::NET_TX_BYTES
+                    & !avail::NET_TX_PACKETS),
+            0
+        );
+        assert_eq!(s.mem_current, 0);
+        assert_eq!(s.pids, 0);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Unlimited limit: MEM_LIMIT set with the 0 encoding; a malformed
+        // pids.current claims nothing; a malformed cpu.stat field claims
+        // only itself missing.
+        let dir = temp_cgroup("unlimited-stats");
+        fs::write(dir.join("cpu.stat"), "usage_usec 7\nuser_usec bogus\n").unwrap();
+        fs::write(dir.join("memory.max"), "max\n").unwrap();
+        fs::write(dir.join("pids.current"), "many\n").unwrap();
+        let s = stats(&dir, std::process::id() as libc::pid_t).unwrap();
+        assert!(s.has(avail::CPU_USAGE));
+        assert!(
+            !s.has(avail::CPU_USER),
+            "malformed user_usec is unavailable, not zero"
+        );
+        assert!(
+            s.has(avail::MEM_LIMIT),
+            "read `max` is a determined-unlimited limit"
+        );
+        assert_eq!(s.mem_max, 0);
+        assert!(!s.has(avail::PIDS), "malformed pids.current is unavailable");
+        assert!(
+            !s.has(avail::MEM_CURRENT),
+            "missing memory.current is unavailable"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Source files that cannot be read (here: a directory where a
+        // file belongs, which read_to_string rejects) claim nothing.
+        let dir = temp_cgroup("unreadable-stats");
+        fs::create_dir(dir.join("memory.current")).unwrap();
+        fs::create_dir(dir.join("pids.current")).unwrap();
+        let s = stats(&dir, std::process::id() as libc::pid_t).unwrap();
+        assert!(!s.has(avail::MEM_CURRENT));
+        assert!(!s.has(avail::PIDS));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

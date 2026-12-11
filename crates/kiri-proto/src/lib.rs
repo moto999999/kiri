@@ -87,8 +87,12 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// `run_flags::HOLD_EXEC` and `StartExec`. 14 removed `media_type` from
 /// `LayerBegin` (both host and guest sniff format from the blob's first bytes)
 /// and added verified `diff_id` to `LayerStatus` and `LayerStored` so the host
-/// verifies unpacked guest layers.
-pub const PROTOCOL: u16 = 14;
+/// verifies unpacked guest layers. 15 appended an availability mask to
+/// `ContainerStats` (see [`avail`]): an older agent's stat frames carry no
+/// mask, and decoding one must not be read as "every measurement available",
+/// so the mask defaults to 0 and an older agent is refused at the handshake
+/// anyway.
+pub const PROTOCOL: u16 = 15;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -923,6 +927,71 @@ fn read_limits(r: &mut Reader<'_>) -> Result<Limits, DecodeError> {
     })
 }
 
+/// Availability bits for [`ContainerStats::available`] (protocol 15).
+///
+/// Each bit means the guest *successfully read and parsed* that one
+/// measurement for this sample — not merely that a controller directory
+/// exists. A bit that is clear means the value in the matching field is
+/// not a measurement at all (typically 0) and must not be reported,
+/// summed, or exported as a genuine zero. A set bit with a zero value is
+/// a genuine zero measurement.
+pub mod avail {
+    /// `cpu_usage_usec` was read from `cpu.stat`.
+    pub const CPU_USAGE: u64 = 1 << 0;
+    /// `cpu_user_usec` was read from `cpu.stat`.
+    pub const CPU_USER: u64 = 1 << 1;
+    /// `cpu_system_usec` was read from `cpu.stat`.
+    pub const CPU_SYSTEM: u64 = 1 << 2;
+    /// `cpu_periods` (`nr_periods`) was read from `cpu.stat`.
+    pub const CPU_PERIODS: u64 = 1 << 3;
+    /// `cpu_throttled_periods` (`nr_throttled`) was read from `cpu.stat`.
+    pub const CPU_THROTTLED_PERIODS: u64 = 1 << 4;
+    /// `cpu_throttled_usec` was read from `cpu.stat` (`throttled_usec`,
+    /// or the cgroup v1 `throttled_time` converted from nanoseconds).
+    pub const CPU_THROTTLED_USEC: u64 = 1 << 5;
+    /// `mem_current` was read and parsed from `memory.current`.
+    pub const MEM_CURRENT: u64 = 1 << 6;
+    /// `mem_inactive_file` (`inactive_file`) was read from `memory.stat`.
+    pub const MEM_INACTIVE_FILE: u64 = 1 << 7;
+    /// The `memory.max` limit was successfully determined: a finite
+    /// value in `mem_max`, or unlimited (`mem_max == 0`) when the file
+    /// read `max`. Clear means the limit is unknown — distinct from
+    /// unlimited.
+    pub const MEM_LIMIT: u64 = 1 << 8;
+    /// `pids` was read and parsed from `pids.current`.
+    pub const PIDS: u64 = 1 << 10;
+    /// `io_read_bytes` is a complete aggregate over `io.stat`.
+    pub const IO_READ: u64 = 1 << 11;
+    /// `io_write_bytes` is a complete aggregate over `io.stat`.
+    pub const IO_WRITE: u64 = 1 << 12;
+    /// `rx_bytes` was aggregated from the network namespace's interfaces.
+    pub const NET_RX_BYTES: u64 = 1 << 13;
+    /// `rx_packets` was aggregated from the network namespace's interfaces.
+    pub const NET_RX_PACKETS: u64 = 1 << 14;
+    /// `tx_bytes` was aggregated from the network namespace's interfaces.
+    pub const NET_TX_BYTES: u64 = 1 << 15;
+    /// `tx_packets` was aggregated from the network namespace's interfaces.
+    pub const NET_TX_PACKETS: u64 = 1 << 16;
+
+    /// Every defined availability bit.
+    pub const ALL: u64 = CPU_USAGE
+        | CPU_USER
+        | CPU_SYSTEM
+        | CPU_PERIODS
+        | CPU_THROTTLED_PERIODS
+        | CPU_THROTTLED_USEC
+        | MEM_CURRENT
+        | MEM_INACTIVE_FILE
+        | MEM_LIMIT
+        | PIDS
+        | IO_READ
+        | IO_WRITE
+        | NET_RX_BYTES
+        | NET_RX_PACKETS
+        | NET_TX_BYTES
+        | NET_TX_PACKETS;
+}
+
 /// One container's resource use, read from its cgroup and network namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ContainerStats {
@@ -949,20 +1018,55 @@ pub struct ContainerStats {
     pub cpu_periods: u64,
     pub cpu_throttled_periods: u64,
     pub cpu_throttled_usec: u64,
+    /// Which of the fields above were successfully obtained and parsed
+    /// for this sample (see [`avail`]). 0 from an older agent or a sample
+    /// in which nothing could be read — never evidence that every field
+    /// was measured.
+    pub available: u64,
+}
+
+impl ContainerStats {
+    /// Whether `flag` (one [`avail`] bit) says this field was measured.
+    pub fn has(&self, flag: u64) -> bool {
+        self.available & flag != 0
+    }
+
+    /// Whether every flag in `flags` is set.
+    pub fn has_all(&self, flags: u64) -> bool {
+        self.available & flags == flags
+    }
 }
 
 fn put_container_stats(o: &mut Vec<u8>, s: &ContainerStats) {
-    for v in [s.read_ns, s.mem_current, s.mem_max, s.mem_inactive_file, s.cpu_usage_usec, s.cpu_user_usec, s.cpu_system_usec, s.system_ticks] {
+    for v in [
+        s.read_ns,
+        s.mem_current,
+        s.mem_max,
+        s.mem_inactive_file,
+        s.cpu_usage_usec,
+        s.cpu_user_usec,
+        s.cpu_system_usec,
+        s.system_ticks,
+    ] {
         put_u64(o, v);
     }
     put_u32(o, s.online_cpus);
     put_u32(o, s.pids);
-    for v in [s.rx_bytes, s.rx_packets, s.tx_bytes, s.tx_packets, s.io_read_bytes, s.io_write_bytes] {
+    for v in [
+        s.rx_bytes,
+        s.rx_packets,
+        s.tx_bytes,
+        s.tx_packets,
+        s.io_read_bytes,
+        s.io_write_bytes,
+    ] {
         put_u64(o, v);
     }
     for v in [s.cpu_periods, s.cpu_throttled_periods, s.cpu_throttled_usec] {
         put_u64(o, v);
     }
+    // Protocol 15: appended availability mask (see `avail`).
+    put_u64(o, s.available);
 }
 
 fn read_container_stats(r: &mut Reader<'_>) -> Result<ContainerStats, DecodeError> {
@@ -990,6 +1094,21 @@ fn read_container_stats(r: &mut Reader<'_>) -> Result<ContainerStats, DecodeErro
         stats.cpu_periods = r.u64()?;
         stats.cpu_throttled_periods = r.u64()?;
         stats.cpu_throttled_usec = r.u64()?;
+    }
+    // Protocol 15 appended the availability mask. A frame ending here is
+    // a legacy frame: its mask stays 0 (nothing claimed available). A
+    // partial mask is a truncated extension and is rejected; a full
+    // trailing word is the mask. Anything beyond is also rejected below
+    // via the remaining-bytes check in the caller-facing decode path is
+    // not needed: extra trailing bytes mean a newer-than-known layout,
+    // which the protocol handshake already excludes — reject them here
+    // as truncated rather than silently ignoring.
+    match r.remaining() {
+        0 => {}
+        8 => {
+            stats.available = r.u64()?;
+        }
+        _ => return Err(DecodeError::Truncated),
     }
     Ok(stats)
 }
@@ -1987,21 +2106,69 @@ mod tests {
             cpu_periods: 8,
             cpu_throttled_periods: 3,
             cpu_throttled_usec: 1200,
+            available: avail::CPU_PERIODS
+                | avail::CPU_THROTTLED_PERIODS
+                | avail::CPU_THROTTLED_USEC
+                | avail::CPU_USAGE,
             ..Default::default()
         };
         round(Msg::ContainerStats(stats));
-        // An older agent omits the three trailing throttling words.
+        assert!(stats.has(avail::CPU_PERIODS));
+        assert!(!stats.has(avail::MEM_CURRENT));
+        assert!(stats.has_all(avail::CPU_PERIODS | avail::CPU_USAGE));
         let mut frame = Vec::new();
         Msg::ContainerStats(stats).encode(&mut frame);
-        let mut old = frame[..frame.len() - 24].to_vec();
+        // An older agent omits the trailing throttling words and the
+        // availability mask: the frame ends after the block I/O
+        // counters and decodes with every field zero *and no
+        // availability claimed*.
+        let mut old = frame[..frame.len() - 32].to_vec();
         let len = (old.len() - 4) as u32;
         old[..4].copy_from_slice(&len.to_le_bytes());
-        assert_eq!(decode(&old).unwrap(), Msg::ContainerStats(ContainerStats::default()));
+        let decoded_old = decode(&old).unwrap();
+        assert_eq!(decoded_old, Msg::ContainerStats(ContainerStats::default()));
+        // A frame with the throttling words but no mask (protocol 14)
+        // keeps the throttling values and still claims no availability.
+        let mut mid = frame[..frame.len() - 8].to_vec();
+        let len = (mid.len() - 4) as u32;
+        mid[..4].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(
+            decode(&mid).unwrap(),
+            Msg::ContainerStats(ContainerStats {
+                cpu_periods: 8,
+                cpu_throttled_periods: 3,
+                cpu_throttled_usec: 1200,
+                ..Default::default()
+            })
+        );
         // A truncated trailing section is rejected rather than partially decoded.
-        let mut partial = frame[..frame.len() - 8].to_vec();
+        let mut partial = frame[..frame.len() - 4].to_vec();
         let len = (partial.len() - 4) as u32;
         partial[..4].copy_from_slice(&len.to_le_bytes());
         assert_eq!(decode(&partial), Err(DecodeError::Truncated));
+        // Trailing garbage beyond the mask is also rejected.
+        let mut extra = frame.clone();
+        extra.extend_from_slice(&[0u8; 8]);
+        let len = (extra.len() - 4) as u32;
+        extra[..4].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(decode(&extra), Err(DecodeError::Truncated));
+    }
+
+    #[test]
+    fn protocol_mismatch_is_reported() {
+        assert!(check_protocol(PROTOCOL).is_ok());
+        assert_eq!(
+            check_protocol(PROTOCOL - 1),
+            Err(ProtocolMismatch {
+                agent: PROTOCOL - 1
+            })
+        );
+        assert_eq!(
+            check_protocol(PROTOCOL + 1),
+            Err(ProtocolMismatch {
+                agent: PROTOCOL + 1
+            })
+        );
     }
 
     #[test]
@@ -2456,7 +2623,7 @@ mod tests {
         round(Msg::Update { id: "c1", limits: Limits { memory_max: 1, cpu_quota: 2, cpu_period: 3, cpu_weight: 4, pids_max: 5, shm_size: 6, swap_max: NO_LIMIT } });
         round(Msg::Freeze { id: "c1", frozen: true });
         round(Msg::StatsQuery { id: "c1" });
-        round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, ..Default::default() }));
+        round(Msg::ContainerStats(ContainerStats { read_ns: 1, mem_current: 2, online_cpus: 4, rx_bytes: 9, io_write_bytes: 11, available: avail::MEM_CURRENT | avail::NET_RX_BYTES | avail::IO_WRITE, ..Default::default() }));
         round(Msg::TopQuery { id: "c1" });
         round(Msg::UsageQuery);
         let mut buf = Vec::new();

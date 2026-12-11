@@ -8,17 +8,23 @@
 //! What maps honestly, and what is deliberately omitted rather than
 //! zero-filled:
 //!
-//! - CPU: `usage_core_nano_seconds` from `cpu_usage_usec` (µs → ns). No
-//!   windowed rate (`usage_nano_cores`) — that needs two samples and a
-//!   retained previous value per container, which Kiri does not keep;
-//!   kubelet/cAdvisor derives rates from successive cumulative samples.
-//!   No PSI (the agent does not collect it for containers).
+//! - CPU: `usage_core_nano_seconds` from `cpu_usage_usec` (µs → ns), and
+//!   the whole `cpu` field is omitted when the agent did not obtain
+//!   that measurement for this sample (availability mask, protocol
+//!   15). No windowed rate (`usage_nano_cores`) — that needs two samples
+//!   and a retained previous value per container, which Kiri does not
+//!   keep; kubelet/cAdvisor derives rates from successive cumulative
+//!   samples. No PSI (the agent does not collect it for containers).
 //! - Memory: `working_set_bytes` = `mem_current − mem_inactive_file`
 //!   (the reclaimable page cache Docker also leaves out of usage),
-//!   `usage_bytes` = `mem_current`, and `available_bytes` =
-//!   limit − working set only when the container has a finite limit
-//!   (`mem_max > 0`; the agent reads cgroup `memory.max`, where `max`
-//!   parses to 0). RSS and page faults are not collected — omitted.
+//!   reported only when *both* inputs were measured for this sample;
+//!   `usage_bytes` = `mem_current`, reported only when it was measured;
+//!   and `available_bytes` = limit − working set only when the working
+//!   set is measurable *and* the container has a finite limit
+//!   (`MEM_LIMIT` set with `mem_max > 0`; a successfully read unlimited
+//!   `max` and an unavailable limit both omit it). RSS and page faults
+//!   are not collected — omitted. The whole `memory` field is omitted
+//!   when no memory field can be filled honestly.
 //! - `writable_layer`, `swap` and `io`: omitted. The writable-layer
 //!   size exists only as a guest-wide disk walk (`system df`), far too
 //!   heavy per stats call; swap usage and blkio PSI are not collected
@@ -38,6 +44,16 @@
 //!   the pod-level cpu/memory/process aggregates are omitted rather
 //!   than silently underreported, and the failure is logged
 //!   (M2.6a). An aggregate presented as a sum must be complete.
+//!
+//!   Aggregates are per measurement family (M2.10a): a pod CPU
+//!   aggregate is presented only when every sampled workload measured
+//!   CPU usage, a memory aggregate only when every sampled workload
+//!   measured the inputs that aggregate needs (working set needs
+//!   current + inactive-file on *each*; usage needs current on each;
+//!   available needs a finite limit on each), and a process aggregate
+//!   only when every sampled workload measured `pids.current`. One
+//!   family's unavailability never suppresses another family's
+//!   complete aggregate. The pause container never contributes.
 //! - Timestamps are when the daemon received the sample (Unix ns):
 //!   the agent's `read_ns` is guest CLOCK_BOOTTIME, a different clock
 //!   that cannot be converted here.
@@ -84,46 +100,76 @@ fn attributes_of(record: &ContainerRecord) -> ContainerAttributes {
 }
 
 /// The working set of one sample: current memory minus the reclaimable
-/// inactive page cache.
+/// inactive page cache. Saturating, as before — but only meaningful
+/// when both inputs were measured; see [`working_set_checked`].
 pub(crate) fn working_set(sample: &kiri_proto::ContainerStats) -> u64 {
     sample.mem_current.saturating_sub(sample.mem_inactive_file)
 }
 
-fn cpu_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> CpuUsage {
-    CpuUsage {
+/// The working set, only when both required measurements were actually
+/// obtained for this sample (protocol 15 availability mask). A genuine
+/// measured zero (`mem_current` 0, or inactive ≥ current) still returns
+/// `Some(0)`; an unmeasured input returns `None`, never a zero.
+pub(crate) fn working_set_checked(sample: &kiri_proto::ContainerStats) -> Option<u64> {
+    sample
+        .has_all(kiri_proto::avail::MEM_CURRENT | kiri_proto::avail::MEM_INACTIVE_FILE)
+        .then(|| working_set(sample))
+}
+
+/// Whether the sample's memory limit was determined *and* is finite.
+/// A successfully read unlimited `max` (`MEM_LIMIT` set, `mem_max` 0)
+/// and an unavailable limit (`MEM_LIMIT` clear) are both not finite.
+fn finite_mem_limit(sample: &kiri_proto::ContainerStats) -> bool {
+    sample.has(kiri_proto::avail::MEM_LIMIT) && sample.mem_max > 0
+}
+
+fn cpu_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> Option<CpuUsage> {
+    sample.has(kiri_proto::avail::CPU_USAGE).then(|| CpuUsage {
         timestamp,
         usage_core_nano_seconds: Some(UInt64Value {
             value: sample.cpu_usage_usec.saturating_mul(1000),
         }),
         usage_nano_cores: None,
         psi: None,
-    }
+    })
 }
 
-fn memory_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> MemoryUsage {
-    let working = working_set(sample);
-    MemoryUsage {
+/// The memory usage of one sample, or `None` when nothing in it can be
+/// stated honestly. Each field is present only when its own inputs
+/// were measured: usage needs `mem_current`; working set needs current
+/// *and* inactive-file; available needs a measurable working set
+/// *and* a finite limit.
+fn memory_usage(sample: &kiri_proto::ContainerStats, timestamp: i64) -> Option<MemoryUsage> {
+    let current = sample.has(kiri_proto::avail::MEM_CURRENT);
+    let working = working_set_checked(sample);
+    if !current && working.is_none() {
+        return None;
+    }
+    Some(MemoryUsage {
         timestamp,
-        working_set_bytes: Some(UInt64Value { value: working }),
-        available_bytes: (sample.mem_max > 0).then(|| UInt64Value {
-            value: sample.mem_max.saturating_sub(working),
-        }),
-        usage_bytes: Some(UInt64Value {
+        working_set_bytes: working.map(|value| UInt64Value { value }),
+        available_bytes: match working {
+            Some(w) if finite_mem_limit(sample) => Some(UInt64Value {
+                value: sample.mem_max.saturating_sub(w),
+            }),
+            _ => None,
+        },
+        usage_bytes: current.then(|| UInt64Value {
             value: sample.mem_current,
         }),
         rss_bytes: None,
         page_faults: None,
         major_page_faults: None,
         psi: None,
-    }
+    })
 }
 
 fn map_sample(record: &ContainerRecord, sample: &kiri_proto::ContainerStats) -> ContainerStats {
     let timestamp = unix_ns() as i64;
     ContainerStats {
         attributes: Some(attributes_of(record)),
-        cpu: Some(cpu_usage(sample, timestamp)),
-        memory: Some(memory_usage(sample, timestamp)),
+        cpu: cpu_usage(sample, timestamp),
+        memory: memory_usage(sample, timestamp),
         writable_layer: None,
         swap: None,
         io: None,
@@ -340,6 +386,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             );
         }
         let timestamp = unix_ns() as i64;
+        // Per-family completeness (M2.10a): an aggregate is a sum over
+        // every sampled workload, presented only when each of them
+        // measured what that aggregate needs. A failed sample (`Err`,
+        // `incomplete`) measures nothing, so it suppresses every
+        // family — the M2.6a rule — but a successful sample missing
+        // one family suppresses only that family.
         let linux = if samples.is_empty() || incomplete {
             LinuxPodSandboxStats {
                 cpu: None,
@@ -350,53 +402,67 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 io: None,
             }
         } else {
-            let cpu = CpuUsage {
-                timestamp,
-                usage_core_nano_seconds: Some(UInt64Value {
+            use kiri_proto::avail;
+            let cpu = samples
+                .iter()
+                .all(|s| s.has(avail::CPU_USAGE))
+                .then(|| CpuUsage {
+                    timestamp,
+                    usage_core_nano_seconds: Some(UInt64Value {
+                        value: samples
+                            .iter()
+                            .map(|s| s.cpu_usage_usec.saturating_mul(1000))
+                            .sum(),
+                    }),
+                    usage_nano_cores: None,
+                    psi: None,
+                });
+            let usage_total = samples
+                .iter()
+                .all(|s| s.has(avail::MEM_CURRENT))
+                .then(|| samples.iter().map(|s| s.mem_current).sum::<u64>());
+            let working_total = samples
+                .iter()
+                .all(|s| s.has_all(avail::MEM_CURRENT | avail::MEM_INACTIVE_FILE))
+                .then(|| samples.iter().map(working_set).sum::<u64>());
+            // Available is the sum of limits minus the sum of working
+            // sets, only when the working set is complete and every
+            // sampled container has a finite limit — a partial sum
+            // would invent a pod limit.
+            let available = match working_total {
+                Some(w) if samples.iter().all(finite_mem_limit) => Some(UInt64Value {
                     value: samples
                         .iter()
-                        .map(|s| s.cpu_usage_usec.saturating_mul(1000))
-                        .sum(),
+                        .map(|s| s.mem_max)
+                        .sum::<u64>()
+                        .saturating_sub(w),
                 }),
-                usage_nano_cores: None,
-                psi: None,
+                _ => None,
             };
-            let working_total: u64 = samples.iter().map(working_set).sum();
-            // Available is the sum of limits minus the sum of working
-            // sets, only when every sampled container has a finite
-            // limit — a partial sum would invent a pod limit.
-            let available = samples.iter().all(|s| s.mem_max > 0).then(|| UInt64Value {
-                value: samples
-                    .iter()
-                    .map(|s| s.mem_max)
-                    .sum::<u64>()
-                    .saturating_sub(working_total),
-            });
-            let memory = MemoryUsage {
+            let memory = (usage_total.is_some() || working_total.is_some()).then(|| MemoryUsage {
                 timestamp,
-                working_set_bytes: Some(UInt64Value {
-                    value: working_total,
-                }),
+                working_set_bytes: working_total.map(|value| UInt64Value { value }),
                 available_bytes: available,
-                usage_bytes: Some(UInt64Value {
-                    value: samples.iter().map(|s| s.mem_current).sum(),
-                }),
+                usage_bytes: usage_total.map(|value| UInt64Value { value }),
                 rss_bytes: None,
                 page_faults: None,
                 major_page_faults: None,
                 psi: None,
-            };
-            let process = ProcessUsage {
-                timestamp,
-                process_count: Some(UInt64Value {
-                    value: samples.iter().map(|s| u64::from(s.pids)).sum(),
-                }),
-            };
+            });
+            let process = samples
+                .iter()
+                .all(|s| s.has(avail::PIDS))
+                .then(|| ProcessUsage {
+                    timestamp,
+                    process_count: Some(UInt64Value {
+                        value: samples.iter().map(|s| u64::from(s.pids)).sum(),
+                    }),
+                });
             LinuxPodSandboxStats {
-                cpu: Some(cpu),
-                memory: Some(memory),
+                cpu,
+                memory,
                 network: None,
-                process: Some(process),
+                process,
                 containers,
                 io: None,
             }
@@ -548,6 +614,14 @@ mod tests {
             mem_inactive_file: inactive,
             mem_max: max,
             pids,
+            // The fixture declares exactly the measurements it sets:
+            // CPU usage, all of memory (max 0 = determined unlimited),
+            // and the process count.
+            available: kiri_proto::avail::CPU_USAGE
+                | kiri_proto::avail::MEM_CURRENT
+                | kiri_proto::avail::MEM_INACTIVE_FILE
+                | kiri_proto::avail::MEM_LIMIT
+                | kiri_proto::avail::PIDS,
             ..Default::default()
         }
     }
@@ -2233,7 +2307,7 @@ mod tests {
     #[test]
     fn memory_mapping_saturates_and_omits_unlimited_available() {
         let s = sample(0, 100, 250, 0, 0);
-        let mem = memory_usage(&s, 42);
+        let mem = memory_usage(&s, 42).expect("measured memory maps");
         assert_eq!(
             mem.working_set_bytes.unwrap().value,
             0,
@@ -2244,7 +2318,119 @@ mod tests {
             "unlimited has no available figure"
         );
         let s = sample(0, 100, 250, 80, 0);
-        let mem = memory_usage(&s, 42);
+        let mem = memory_usage(&s, 42).expect("measured memory maps");
         assert_eq!(mem.available_bytes.unwrap().value, 80);
+    }
+
+    #[test]
+    fn unavailable_measurements_are_omitted_never_zero_filled() {
+        use kiri_proto::avail;
+        // No CPU measurement: the cpu field is omitted entirely.
+        let mut s = sample(5_000, 1000, 300, 4000, 3);
+        s.available &= !avail::CPU_USAGE;
+        assert!(cpu_usage(&s, 1).is_none(), "unmeasured CPU is omitted");
+
+        // A genuinely measured zero CPU still maps.
+        let s = sample(0, 1000, 300, 4000, 3);
+        let cpu = cpu_usage(&s, 1).expect("measured zero CPU maps");
+        assert_eq!(cpu.usage_core_nano_seconds.unwrap().value, 0);
+
+        // Inactive-file unmeasured: usage survives, working set and
+        // available (both derived from it) are omitted.
+        let mut s = sample(5_000, 1000, 300, 4000, 3);
+        s.available &= !avail::MEM_INACTIVE_FILE;
+        let mem = memory_usage(&s, 1).expect("current was measured");
+        assert_eq!(mem.usage_bytes.as_ref().unwrap().value, 1000);
+        assert!(mem.working_set_bytes.is_none());
+        assert!(mem.available_bytes.is_none());
+
+        // Limit unmeasured (bit clear) even with a finite-looking
+        // value: no available figure is claimed.
+        let mut s = sample(5_000, 1000, 300, 4000, 3);
+        s.available &= !avail::MEM_LIMIT;
+        let mem = memory_usage(&s, 1).expect("current was measured");
+        assert_eq!(mem.working_set_bytes.as_ref().unwrap().value, 700);
+        assert!(mem.available_bytes.is_none());
+
+        // Current unmeasured: no memory field can be stated at all.
+        let mut s = sample(5_000, 1000, 300, 4000, 3);
+        s.available &= !avail::MEM_CURRENT;
+        assert!(memory_usage(&s, 1).is_none());
+
+        // Nothing measured (a legacy/no-availability sample): both
+        // families omitted rather than reported as zeros.
+        let s = kiri_proto::ContainerStats {
+            cpu_usage_usec: 9,
+            mem_current: 9,
+            ..Default::default()
+        };
+        assert!(cpu_usage(&s, 1).is_none());
+        assert!(memory_usage(&s, 1).is_none());
+        assert!(working_set_checked(&s).is_none());
+    }
+
+    #[tokio::test]
+    async fn pod_aggregates_are_per_family() {
+        use kiri_proto::avail;
+        let (fx, ids) = many_running_fixture("podfam", 2);
+        async fn pod_linux(fx: &Fixture) -> LinuxPodSandboxStats {
+            let resp = fx
+                .svc
+                .pod_sandbox_stats(PodSandboxStatsRequest {
+                    pod_sandbox_id: "sb-many".into(),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            resp.stats.unwrap().linux.unwrap()
+        }
+
+        // Baseline: complete samples aggregate every family.
+        let linux = pod_linux(&fx).await;
+        assert!(linux.cpu.is_some() && linux.memory.is_some() && linux.process.is_some());
+
+        // One container lacks CPU but has memory: cpu aggregate
+        // omitted, memory (and process) aggregates survive.
+        let mut s = sample(1_000, 2000, 500, 0, 1);
+        s.available &= !avail::CPU_USAGE;
+        set_sample(&fx, &ids[0], Some(s));
+        let linux = pod_linux(&fx).await;
+        assert!(linux.cpu.is_none(), "incomplete CPU sum is omitted");
+        assert!(linux.memory.is_some(), "complete memory sum survives");
+        assert!(linux.process.is_some());
+
+        // Restore CPU; now one container lacks memory (both inputs)
+        // but has CPU: memory aggregate omitted, CPU survives.
+        set_sample(&fx, &ids[0], Some(sample(1_000, 2000, 500, 0, 1)));
+        let mut s = sample(2_000, 2000, 500, 0, 1);
+        s.available &= !(avail::MEM_CURRENT | avail::MEM_INACTIVE_FILE);
+        set_sample(&fx, &ids[1], Some(s));
+        let linux = pod_linux(&fx).await;
+        assert!(linux.cpu.is_some(), "complete CPU sum survives");
+        assert!(linux.memory.is_none(), "incomplete memory sum is omitted");
+        assert!(linux.process.is_some());
+
+        // One container lacks inactive-file only: usage_bytes (sum of
+        // currents) stays complete, working set + available omitted.
+        let mut s = sample(2_000, 2000, 500, 4000, 1);
+        s.available &= !avail::MEM_INACTIVE_FILE;
+        set_sample(&fx, &ids[0], Some(sample(1_000, 2000, 500, 4000, 1)));
+        set_sample(&fx, &ids[1], Some(s));
+        let linux = pod_linux(&fx).await;
+        let mem = linux.memory.expect("usage sum is still complete");
+        assert_eq!(mem.usage_bytes.unwrap().value, 4000);
+        assert!(mem.working_set_bytes.is_none());
+        assert!(mem.available_bytes.is_none());
+
+        // One container lacks pids: the process aggregate is omitted,
+        // not zero-filled for it.
+        set_sample(&fx, &ids[1], Some(sample(2_000, 2000, 500, 4000, 1)));
+        let mut s = sample(1_000, 2000, 500, 4000, 7);
+        s.available &= !avail::PIDS;
+        set_sample(&fx, &ids[0], Some(s));
+        let linux = pod_linux(&fx).await;
+        assert!(linux.process.is_none(), "incomplete pids sum is omitted");
+        assert!(linux.cpu.is_some() && linux.memory.is_some());
+        let _ = std::fs::remove_dir_all(&fx.root);
     }
 }

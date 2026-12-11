@@ -90,6 +90,11 @@ fn body(req: &Request) -> Result<Value, Error> {
 }
 
 /// One sample as Docker's stats JSON; `pre` is the previous one.
+/// Docker's response shape is preserved exactly (M2.10): fields the
+/// guest could not measure read as their sample values (typically 0),
+/// because the Docker stats schema has no omission channel for them.
+/// The CRI stats/metrics paths are the truthful consumers — they omit
+/// unmeasured fields using the sample's availability mask.
 fn stats_json(
     id: &str,
     name: &str,
@@ -1631,12 +1636,18 @@ mod stats_tests {
             cpu_periods: 4,
             cpu_throttled_periods: 2,
             cpu_throttled_usec: 1000,
+            available: kiri_proto::avail::CPU_PERIODS
+                | kiri_proto::avail::CPU_THROTTLED_PERIODS
+                | kiri_proto::avail::CPU_THROTTLED_USEC,
             ..Default::default()
         };
         let sample = ContainerStats {
             cpu_periods: 11,
             cpu_throttled_periods: 9,
             cpu_throttled_usec: 4321,
+            available: kiri_proto::avail::CPU_PERIODS
+                | kiri_proto::avail::CPU_THROTTLED_PERIODS
+                | kiri_proto::avail::CPU_THROTTLED_USEC,
             ..Default::default()
         };
         let value = stats_json("id", "work", &sample, Some(&prev), 0);

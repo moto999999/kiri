@@ -21,6 +21,15 @@
 //! | Processes | `pids` (`pids.current`: tasks in the cgroup) | Container | Gauge |
 //! | Network receive/transmit bytes & packets | `rx_*`/`tx_*` (workload netns `/proc/<pid>/net/dev`, summed over non-loopback interfaces by the agent) | Pod | Counter |
 //!
+//! Availability (M2.10a): a metric is emitted only when the sample's
+//! availability mask (protocol 15) says its source measurement was
+//! obtained — a missing/unreadable/malformed cgroup source omits that
+//! metric entirely rather than exporting a fabricated zero, while a
+//! genuinely measured zero counter is still emitted. Families are
+//! independent (the working set needs both memory inputs). The static
+//! descriptor registry is unchanged: descriptors advertise what Kiri
+//! *can* measure; a given sample may legitimately omit some.
+//!
 //! Deliberate omissions (not measured by Kiri today): per-interface
 //! network counters and network errors/drops (the agent sums
 //! interfaces without names and does not collect errors/drops, so no
@@ -252,45 +261,72 @@ fn is_host_network(sandbox: &PodSandboxRecord) -> bool {
 
 /// All supported container metrics from one raw sample, in
 /// descriptor-table order. Every value comes straight from the
-/// sample fields named in the module support matrix.
+/// sample fields named in the module support matrix, and a metric is
+/// emitted *only* when its required source measurement was actually
+/// obtained for this sample (protocol 15 availability mask): an
+/// unavailable family is omitted, never emitted as a zero, while a
+/// genuinely measured zero is emitted. Families are independent —
+/// missing CPU never suppresses a measured memory gauge, and the
+/// working set additionally needs both `mem_current` and
+/// `mem_inactive_file`.
 fn container_metrics_from_sample(
     sandbox: &PodSandboxRecord,
     record: &ContainerRecord,
     sample: &kiri_proto::ContainerStats,
 ) -> Vec<Metric> {
+    use kiri_proto::avail;
     let labels = container_labels(sandbox, record);
-    let with = |name: &str, value: u64| metric(name, labels.clone(), value);
-    vec![
-        with("container_cpu_cfs_periods_total", sample.cpu_periods),
-        with(
+    let mut out = Vec::new();
+    let mut push = |name: &str, value: u64| out.push(metric(name, labels.clone(), value));
+    if sample.has(avail::CPU_PERIODS) {
+        push("container_cpu_cfs_periods_total", sample.cpu_periods);
+    }
+    if sample.has(avail::CPU_THROTTLED_PERIODS) {
+        push(
             "container_cpu_cfs_throttled_periods_total",
             sample.cpu_throttled_periods,
-        ),
-        with(
+        );
+    }
+    if sample.has(avail::CPU_THROTTLED_USEC) {
+        push(
             "container_cpu_cfs_throttled_seconds_total",
             usec_to_seconds(sample.cpu_throttled_usec),
-        ),
-        with(
+        );
+    }
+    if sample.has(avail::CPU_SYSTEM) {
+        push(
             "container_cpu_system_seconds_total",
             usec_to_seconds(sample.cpu_system_usec),
-        ),
-        with(
+        );
+    }
+    if sample.has(avail::CPU_USAGE) {
+        push(
             "container_cpu_usage_seconds_total",
             usec_to_seconds(sample.cpu_usage_usec),
-        ),
-        with(
+        );
+    }
+    if sample.has(avail::CPU_USER) {
+        push(
             "container_cpu_user_seconds_total",
             usec_to_seconds(sample.cpu_user_usec),
-        ),
-        with("container_fs_reads_bytes_total", sample.io_read_bytes),
-        with("container_fs_writes_bytes_total", sample.io_write_bytes),
-        with("container_memory_usage_bytes", sample.mem_current),
-        with(
-            "container_memory_working_set_bytes",
-            crate::daemon::cri::stats::working_set(sample),
-        ),
-        with("container_processes", u64::from(sample.pids)),
-    ]
+        );
+    }
+    if sample.has(avail::IO_READ) {
+        push("container_fs_reads_bytes_total", sample.io_read_bytes);
+    }
+    if sample.has(avail::IO_WRITE) {
+        push("container_fs_writes_bytes_total", sample.io_write_bytes);
+    }
+    if sample.has(avail::MEM_CURRENT) {
+        push("container_memory_usage_bytes", sample.mem_current);
+    }
+    if let Some(working) = crate::daemon::cri::stats::working_set_checked(sample) {
+        push("container_memory_working_set_bytes", working);
+    }
+    if sample.has(avail::PIDS) {
+        push("container_processes", u64::from(sample.pids));
+    }
+    out
 }
 
 /// Pod-level network metrics from one representative workload sample.
@@ -301,17 +337,26 @@ fn pod_network_metrics_from_sample(
     sandbox: &PodSandboxRecord,
     sample: &kiri_proto::ContainerStats,
 ) -> Vec<Metric> {
+    use kiri_proto::avail;
     let labels = pod_labels(sandbox);
-    let with = |name: &str, value: u64| metric(name, labels.clone(), value);
-    vec![
-        with("container_network_receive_bytes_total", sample.rx_bytes),
-        with("container_network_receive_packets_total", sample.rx_packets),
-        with("container_network_transmit_bytes_total", sample.tx_bytes),
-        with(
+    let mut out = Vec::new();
+    let mut push = |name: &str, value: u64| out.push(metric(name, labels.clone(), value));
+    if sample.has(avail::NET_RX_BYTES) {
+        push("container_network_receive_bytes_total", sample.rx_bytes);
+    }
+    if sample.has(avail::NET_RX_PACKETS) {
+        push("container_network_receive_packets_total", sample.rx_packets);
+    }
+    if sample.has(avail::NET_TX_BYTES) {
+        push("container_network_transmit_bytes_total", sample.tx_bytes);
+    }
+    if sample.has(avail::NET_TX_PACKETS) {
+        push(
             "container_network_transmit_packets_total",
             sample.tx_packets,
-        ),
-    ]
+        );
+    }
+    out
 }
 
 impl crate::daemon::cri::runtime::RuntimeServiceImpl {
@@ -349,6 +394,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     ) -> Option<PodSandboxMetrics> {
         let mut container_metrics = Vec::new();
         let mut network_sample: Option<kiri_proto::ContainerStats> = None;
+        const NET_ALL: u64 = kiri_proto::avail::NET_RX_BYTES
+            | kiri_proto::avail::NET_RX_PACKETS
+            | kiri_proto::avail::NET_TX_BYTES
+            | kiri_proto::avail::NET_TX_PACKETS;
         for record in sandbox
             .workload_containers
             .iter()
@@ -356,13 +405,24 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         {
             match self.sampled_stats(record).await {
                 Ok(Some((_, sample))) => {
-                    if network_sample.is_none() {
+                    // The shared netns is sampled once: prefer the first
+                    // workload that actually measured network counters;
+                    // a workload whose sample lacks them does not block
+                    // a later one's measurement (and none is fabricated
+                    // when no workload measured them).
+                    let prefer = network_sample
+                        .as_ref()
+                        .is_none_or(|cur| !cur.has_all(NET_ALL) && sample.has_all(NET_ALL));
+                    if prefer {
                         network_sample = Some(sample);
                     }
-                    container_metrics.push(ContainerMetrics {
-                        container_id: record.container_id.clone(),
-                        metrics: container_metrics_from_sample(sandbox, record, &sample),
-                    });
+                    let metrics = container_metrics_from_sample(sandbox, record, &sample);
+                    if !metrics.is_empty() {
+                        container_metrics.push(ContainerMetrics {
+                            container_id: record.container_id.clone(),
+                            metrics,
+                        });
+                    }
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -638,6 +698,7 @@ mod tests {
             tx_packets: 20,
             io_read_bytes: 5000,
             io_write_bytes: 6000,
+            available: kiri_proto::avail::ALL,
             ..Default::default()
         }
     }
@@ -663,6 +724,7 @@ mod tests {
             tx_packets: 20,
             io_read_bytes: 1,
             io_write_bytes: 2,
+            available: kiri_proto::avail::ALL,
             ..Default::default()
         }
     }
@@ -677,6 +739,7 @@ mod tests {
             rx_packets: 888,
             tx_bytes: 777_777,
             tx_packets: 666,
+            available: kiri_proto::avail::ALL,
             ..Default::default()
         }
     }
@@ -1205,6 +1268,138 @@ mod tests {
             resp.pod_metrics.iter().all(|p| p.pod_sandbox_id != "sb1"),
             "unmeasurable sandbox is absent, never fabricated: {resp:?}"
         );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn unavailable_families_are_omitted_and_valid_zeros_emitted() {
+        use kiri_proto::avail;
+        let fx = fixture("avail");
+        // running-a: CPU, io-read and processes unmeasured; memory and
+        // io-write measured. running-b: untouched (all measured).
+        let mut a = sample_a();
+        a.available &= !(avail::CPU_USAGE
+            | avail::CPU_USER
+            | avail::CPU_SYSTEM
+            | avail::CPU_PERIODS
+            | avail::CPU_THROTTLED_PERIODS
+            | avail::CPU_THROTTLED_USEC
+            | avail::IO_READ
+            | avail::PIDS);
+        set_sample(&fx, &fx.eng_a, Some(a));
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_descriptor_consistent(&resp);
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 present");
+        let a = sb1
+            .container_metrics
+            .iter()
+            .find(|c| c.container_id == "running-a")
+            .unwrap();
+        for absent in [
+            "container_cpu_usage_seconds_total",
+            "container_cpu_user_seconds_total",
+            "container_cpu_system_seconds_total",
+            "container_cpu_cfs_periods_total",
+            "container_cpu_cfs_throttled_periods_total",
+            "container_cpu_cfs_throttled_seconds_total",
+            "container_fs_reads_bytes_total",
+            "container_processes",
+        ] {
+            assert!(
+                a.metrics.iter().all(|m| m.name != absent),
+                "{absent} must be omitted when unmeasured: {:?}",
+                a.metrics.iter().map(|m| &m.name).collect::<Vec<_>>()
+            );
+        }
+        // Measured families survive independently.
+        assert_eq!(value_of(&a.metrics, "container_memory_usage_bytes"), 1000);
+        assert_eq!(
+            value_of(&a.metrics, "container_memory_working_set_bytes"),
+            700
+        );
+        assert_eq!(
+            value_of(&a.metrics, "container_fs_writes_bytes_total"),
+            6000
+        );
+        // running-b is unaffected.
+        let b = sb1
+            .container_metrics
+            .iter()
+            .find(|c| c.container_id == "running-b")
+            .unwrap();
+        assert_eq!(value_of(&b.metrics, "container_cpu_usage_seconds_total"), 9);
+
+        // Pod network: clear the net bits on both workloads — the pod
+        // metrics vanish rather than reading as zeros; container
+        // metrics remain.
+        let mut a = sample_a();
+        a.available &= !(avail::NET_RX_BYTES
+            | avail::NET_RX_PACKETS
+            | avail::NET_TX_BYTES
+            | avail::NET_TX_PACKETS);
+        set_sample(&fx, &fx.eng_a, Some(a));
+        let mut b = sample_b();
+        b.available &= !(avail::NET_RX_BYTES
+            | avail::NET_RX_PACKETS
+            | avail::NET_TX_BYTES
+            | avail::NET_TX_PACKETS);
+        set_sample(&fx, &fx.eng_b, Some(b));
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 survives on container metrics");
+        assert!(sb1.metrics.is_empty(), "unmeasured pod network is omitted");
+        assert_eq!(sb1.container_metrics.len(), 2);
+
+        // A genuinely measured all-zero sample (every bit set, every
+        // value 0) emits its metrics at 0 — zero is a measurement.
+        let zero = kiri_proto::ContainerStats {
+            available: avail::ALL,
+            ..Default::default()
+        };
+        set_sample(&fx, &fx.eng_a, Some(zero));
+        set_sample(&fx, &fx.eng_b, Some(zero));
+        let resp = fx
+            .svc
+            .list_pod_sandbox_metrics(ListPodSandboxMetricsRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        assert_descriptor_consistent(&resp);
+        let sb1 = resp
+            .pod_metrics
+            .iter()
+            .find(|p| p.pod_sandbox_id == "sb1")
+            .expect("sb1 present");
+        assert_eq!(sb1.metrics.len(), 4, "measured zero pod network emitted");
+        assert_eq!(
+            value_of(&sb1.metrics, "container_network_receive_bytes_total"),
+            0
+        );
+        let a = sb1
+            .container_metrics
+            .iter()
+            .find(|c| c.container_id == "running-a")
+            .unwrap();
+        assert_eq!(a.metrics.len(), 11, "all measured families emitted");
+        assert_eq!(value_of(&a.metrics, "container_cpu_usage_seconds_total"), 0);
+        assert_eq!(value_of(&a.metrics, "container_processes"), 0);
         let _ = std::fs::remove_dir_all(&fx.root);
     }
 
