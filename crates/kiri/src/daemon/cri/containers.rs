@@ -2415,6 +2415,21 @@ mod tests {
                 state: CniAttachmentState::Attached,
                 required: true,
                 network_name: "cbr0".into(),
+                conf_path: "/fake/10-flannel.conflist".into(),
+                cni_version: "1.0.0".into(),
+                snapshot: Some(serde_json::json!({
+                    "cniVersion": "1.0.0",
+                    "name": "cbr0",
+                    "plugins": [
+                        {"type": "flannel"},
+                        {"type": "portmap", "capabilities": {"portMappings": true}},
+                    ],
+                })),
+                netns_path: "/proc/self/ns/net".into(),
+                result: Some(serde_json::json!({
+                    "cniVersion": "1.0.0",
+                    "ips": [{"address": "10.42.0.5/24", "gateway": "10.42.0.1", "interface": 0}],
+                })),
                 primary_ip: Some("10.42.0.5".into()),
                 ..CniAttachmentRecord::default()
             },

@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use tonic::{Request, Response, Status};
 
-use crate::daemon::cri::cni::CniExecutor;
+use crate::daemon::cri::cni::{CniError, CniExecutor, CniUsableInfo};
 use crate::daemon::cri::config::CriConfig;
 use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::pod::PodSandboxStore;
@@ -64,16 +64,61 @@ fn runtime_ready_condition(
     }
 }
 
-/// The `NetworkReady` condition, derived from whether CNI networking is
-/// configured. Not configured at M2.2 — native CNI arrives at M2.4 — so
-/// this is false, never true merely because the daemon started or because
-/// the Docker bridge works.
-fn network_ready_condition() -> RuntimeCondition {
-    RuntimeCondition {
-        r#type: "NetworkReady".into(),
-        status: false,
-        reason: "CniNotConfigured".into(),
-        message: "native CNI networking is not configured at M2.2; CNI arrives at M2.4".into(),
+/// The `NetworkReady` condition (M2.4), derived from a *live* CNI
+/// usability check (`CniExecutor::check_usable`: a network configuration
+/// is selected, every plugin binary is present and executable, and
+/// every plugin answers `CNI_COMMAND=VERSION`). True only when plugin
+/// execution is demonstrably usable right now — never merely because a
+/// configuration file exists, and never on platforms without Linux host
+/// pid/netns semantics (pause pids there are guest pids whose netns the
+/// host cannot enter).
+fn network_ready_condition(usable: &Result<CniUsableInfo, CniError>) -> RuntimeCondition {
+    if !cfg!(target_os = "linux") {
+        return RuntimeCondition {
+            r#type: "NetworkReady".into(),
+            status: false,
+            reason: "CniUnsupportedPlatform".into(),
+            message: "native CNI requires Linux host pid/netns semantics".into(),
+        };
+    }
+    match usable {
+        Ok(info) => RuntimeCondition {
+            r#type: "NetworkReady".into(),
+            status: true,
+            reason: "CniReady".into(),
+            message: format!(
+                "CNI network {:?} ({}) is usable: plugins {}",
+                info.network_name,
+                info.source_path.display(),
+                info.plugin_types.join(", ")
+            ),
+        },
+        Err(e) => {
+            let (reason, message) = match e {
+                CniError::NoConfig { .. } => (
+                    "CniNotConfigured",
+                    format!("no CNI network configuration is selected: {e}"),
+                ),
+                CniError::InvalidConfig { .. } => (
+                    "CniConfigInvalid",
+                    format!("selected CNI configuration is invalid: {e}"),
+                ),
+                CniError::PluginMissing { .. } | CniError::PluginNotExecutable { .. } => (
+                    "CniPluginUnavailable",
+                    format!("a required CNI plugin binary is unavailable: {e}"),
+                ),
+                _ => (
+                    "CniPluginCheckFailed",
+                    format!("CNI plugins did not prove usable: {e}"),
+                ),
+            };
+            RuntimeCondition {
+                r#type: "NetworkReady".into(),
+                status: false,
+                reason: reason.into(),
+                message,
+            }
+        }
     }
 }
 
@@ -234,8 +279,16 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         // blocks on a lock or an I/O-bound engine probe (approved pattern,
         // `architecture.md` §4.4.2).
         let engine = self.engine.clone();
-        let (storage, damage) = tokio::task::spawn_blocking(move || {
-            (engine.storage_readonly(), engine.records_damage())
+        let cni_executor = self.cni.clone();
+        let (storage, damage, cni_usable) = tokio::task::spawn_blocking(move || {
+            (
+                engine.storage_readonly(),
+                engine.records_damage(),
+                // Live check (M2.4): discovery + binary validation +
+                // VERSION execution per plugin, re-derived on every
+                // Status call — never stale startup state.
+                cni_executor.check_usable(),
+            )
         })
         .await
         .map_err(|e| Status::internal(format!("engine status probe failed: {e}")))?;
@@ -251,7 +304,7 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         let damage: Vec<String> = damage.into_iter().chain(pod_damage).collect();
 
         let runtime_ready = runtime_ready_condition(storage, &damage);
-        let network_ready = network_ready_condition();
+        let network_ready = network_ready_condition(&cni_usable);
 
         let info: HashMap<String, String> = if verbose {
             // Verbose is the only case where info is populated (approved
@@ -264,10 +317,61 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
                 ),
                 ("runtime_api_version".to_string(), "v1".to_string()),
                 ("cgroup_driver".to_string(), "CGROUPFS".to_string()),
-                ("cni".to_string(), "not-configured".to_string()),
             ]
             .into_iter()
             .collect::<HashMap<String, String>>();
+            // CNI diagnostics from the same live check (M2.4): actual
+            // values only — the selected network, effective search
+            // dirs, and the reason the network is not ready, if so.
+            match &cni_usable {
+                Ok(usable) => {
+                    info.insert(
+                        "cni".to_string(),
+                        format!(
+                            "ready:{}:{}",
+                            usable.network_name,
+                            usable.plugin_types.join(",")
+                        ),
+                    );
+                    info.insert("cni_network".to_string(), usable.network_name.clone());
+                    info.insert(
+                        "cni_conf".to_string(),
+                        usable.source_path.display().to_string(),
+                    );
+                    if !usable.invalid_files.is_empty() {
+                        info.insert(
+                            "cni_invalid_files".to_string(),
+                            usable
+                                .invalid_files
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join(","),
+                        );
+                    }
+                }
+                Err(e) => {
+                    info.insert("cni".to_string(), format!("not-ready:{e}"));
+                }
+            }
+            info.insert(
+                "cni_conf_dirs".to_string(),
+                self.config
+                    .cni_conf_dirs()
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            );
+            info.insert(
+                "cni_bin_dirs".to_string(),
+                self.config
+                    .cni_bin_dirs()
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":"),
+            );
             if !self.recovery_diagnostics.is_empty() {
                 info.insert(
                     "sandbox_recovery".to_string(),
@@ -406,10 +510,44 @@ mod tests {
     }
 
     /// The M2.3a wiring: an impl over a freshly-loaded (empty) durable pod
-    /// store and no recovery diagnostics.
+    /// store and no recovery diagnostics. M2.4: CNI dirs point at empty
+    /// temp dirs so NetworkReady is deterministically false regardless
+    /// of what the host has installed.
     fn test_impl(root: &std::path::Path, engine: Arc<Engine>) -> RuntimeServiceImpl {
+        test_impl_with_cni(root, engine, root.join("cni/net.d"), root.join("cni/bin"))
+    }
+
+    fn test_impl_with_cni(
+        root: &std::path::Path,
+        engine: Arc<Engine>,
+        conf: std::path::PathBuf,
+        bin: std::path::PathBuf,
+    ) -> RuntimeServiceImpl {
         let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
-        RuntimeServiceImpl::new(engine, default_config(), pod_store, Vec::new())
+        let config =
+            default_config().with_cni(Some(conf), Some(bin), std::time::Duration::from_secs(5));
+        RuntimeServiceImpl::new(engine, config, pod_store, Vec::new())
+    }
+
+    /// A one-plugin CNI tree whose plugin answers VERSION (M2.4).
+    fn fake_cni_tree(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let conf = root.join("cni/net.d");
+        let bin = root.join("cni/bin");
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = "#!/bin/sh\ncase \"$CNI_COMMAND\" in\nVERSION) printf '%s' '{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\"]}' ;;\n*) printf '{}' ;;\nesac\n";
+        let path = bin.join("flannel");
+        std::fs::write(&path, script).unwrap();
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).unwrap();
+        std::fs::write(
+            conf.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"}]}"#,
+        )
+        .unwrap();
+        (conf, bin)
     }
 
     #[tokio::test]
@@ -465,10 +603,89 @@ mod tests {
 
     #[test]
     fn network_ready_is_false_before_cni() {
-        let c = network_ready_condition();
+        let c = network_ready_condition(&Err(CniError::NoConfig {
+            searched: vec![std::path::PathBuf::from("/etc/cni/net.d")],
+        }));
         assert_eq!(c.r#type, "NetworkReady");
         assert!(!c.status);
         assert_eq!(c.reason, "CniNotConfigured");
+
+        let c = network_ready_condition(&Err(CniError::PluginMissing {
+            plugin: "flannel".into(),
+            searched: vec![std::path::PathBuf::from("/opt/cni/bin")],
+        }));
+        assert!(!c.status);
+        assert_eq!(c.reason, "CniPluginUnavailable");
+
+        if cfg!(target_os = "linux") {
+            let c = network_ready_condition(&Ok(CniUsableInfo {
+                network_name: "cbr0".into(),
+                source_path: std::path::PathBuf::from("/etc/cni/net.d/10-flannel.conflist"),
+                plugin_types: vec!["flannel".into()],
+                invalid_files: Vec::new(),
+            }));
+            assert!(c.status, "usable CNI must report NetworkReady");
+            assert_eq!(c.reason, "CniReady");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_network_ready_reflects_live_cni_check() {
+        // Usable fake CNI (VERSION answers) -> NetworkReady true.
+        let (root, engine) = engine_fixture("status-cni-ready");
+        let (conf, bin) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine, conf, bin);
+        let resp = svc
+            .status(Request::new(StatusRequest { verbose: true }))
+            .await
+            .unwrap();
+        let got = resp.get_ref();
+        let cond = &got.status.as_ref().unwrap().conditions;
+        assert_eq!(cond[1].r#type, "NetworkReady");
+        if cfg!(target_os = "linux") {
+            assert!(cond[1].status, "{:?}", cond[1]);
+            assert_eq!(cond[1].reason, "CniReady");
+            assert_eq!(
+                got.info.get("cni").map(String::as_str),
+                Some("ready:cbr0:flannel")
+            );
+            assert_eq!(
+                got.info.get("cni_network").map(String::as_str),
+                Some("cbr0")
+            );
+        }
+
+        // Same config but the plugin binary is gone -> not ready, named.
+        let (root2, engine2) = engine_fixture("status-cni-missing-bin");
+        let conf2 = root2.join("cni/net.d");
+        let bin2 = root2.join("cni/bin");
+        std::fs::create_dir_all(&conf2).unwrap();
+        std::fs::create_dir_all(&bin2).unwrap();
+        std::fs::write(
+            conf2.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"}]}"#,
+        )
+        .unwrap();
+        let svc2 = test_impl_with_cni(&root2, engine2, conf2, bin2);
+        let resp2 = svc2
+            .status(Request::new(StatusRequest { verbose: true }))
+            .await
+            .unwrap();
+        let cond2 = &resp2.get_ref().status.as_ref().unwrap().conditions;
+        assert!(!cond2[1].status);
+        assert_eq!(cond2[1].reason, "CniPluginUnavailable");
+        assert!(
+            resp2
+                .get_ref()
+                .info
+                .get("cni")
+                .map(String::as_str)
+                .unwrap_or_default()
+                .starts_with("not-ready:"),
+            "{:?}",
+            resp2.get_ref().info
+        );
+        let _ = (root, root2);
     }
 
     #[tokio::test]
@@ -546,10 +763,10 @@ mod tests {
             got.info.get("cgroup_driver").map(String::as_str),
             Some("CGROUPFS")
         );
-        assert_eq!(
-            got.info.get("cni").map(String::as_str),
-            Some("not-configured")
-        );
+        let cni = got.info.get("cni").map(String::as_str).unwrap_or_default();
+        assert!(cni.starts_with("not-ready:"), "{cni}");
+        assert!(got.info.contains_key("cni_conf_dirs"));
+        assert!(got.info.contains_key("cni_bin_dirs"));
     }
 
     #[tokio::test]

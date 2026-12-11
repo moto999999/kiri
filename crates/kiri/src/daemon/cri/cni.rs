@@ -1251,6 +1251,10 @@ mod tests {
                 out = add_output.replace('\'', "'\\''")
             ),
             "fail-add" => "if [ \"$CNI_COMMAND\" = ADD ]; then echo \"fake-add-boom\" >&2; exit 7; fi\nprintf '{}'\n".to_string(),
+            "fail-del" => format!(
+                "case \"$CNI_COMMAND\" in\nDEL) echo \"fake-del-boom\" >&2; exit 5 ;;\nADD) cat '{out}' ;;\nVERSION) printf '%s' '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\"]}}' ;;\n*) printf '{{}}' ;;\nesac\n",
+                out = add_output.replace('\'', "'\\''")
+            ),
             "sleep" => "sleep 10\n".to_string(),
             "require-prev" => format!(
                 "MARKER={marker}\n\
@@ -1579,6 +1583,33 @@ mod tests {
         // output ({}) chained — both record prevResult presence.
         let flannel_del = read_invocation(&log, "flannel", 0);
         assert!(flannel_del.contains("\"prevResult\""), "{flannel_del}");
+    }
+
+    #[test]
+    fn del_continues_past_a_failing_plugin_and_returns_its_error() {
+        let (conf, bin, log) = fixture("del-continue");
+        fake_plugin(&bin, &log, "flannel", "ok", "", "");
+        fake_plugin(&bin, &log, "portmap", "fail-del", "", "");
+        fs::write(
+            conf.join("10-flannel.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cbr0","plugins":[{"type":"flannel"},{"type":"portmap"}]}"#,
+        )
+        .unwrap();
+        let exec = executor(&conf, &bin);
+        let net = exec.discover().unwrap();
+        let prev: Value = serde_json::from_str(FLANNEL_RESULT).unwrap();
+        match exec.del(&net, &request(&conf, &bin), Some(&prev)) {
+            Err(CniError::PluginFailed {
+                plugin, message, ..
+            }) => {
+                assert_eq!(plugin, "portmap");
+                assert!(message.contains("fake-del-boom"), "{message}");
+            }
+            other => panic!("expected portmap PluginFailed, got {other:?}"),
+        }
+        // flannel (listed first, DELed second) was still attempted.
+        assert!(read_invocation(&log, "flannel", 0).contains("CNI_COMMAND=DEL"));
+        assert!(read_invocation(&log, "portmap", 0).contains("CNI_COMMAND=DEL"));
     }
 
     #[test]

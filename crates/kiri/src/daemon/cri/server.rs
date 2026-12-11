@@ -168,6 +168,27 @@ async fn serve_until_shutdown(
     }
     let pod_store = Arc::new(Mutex::new(pod_store));
 
+    // M2.4: retry CNI DELs left pending by a crash (records whose pause
+    // is no longer running). Runs before the listener accepts requests;
+    // plugin execution is bounded by the executor timeout.
+    {
+        let executor = config.cni_executor();
+        let engine_retry = engine.clone();
+        let store_retry = pod_store.clone();
+        let retry_diagnostics = tokio::task::spawn_blocking(move || {
+            crate::daemon::cri::lifecycle::retry_pending_cni_dels(
+                &engine_retry,
+                &executor,
+                &store_retry,
+            )
+        })
+        .await
+        .unwrap_or_else(|e| vec![format!("CNI DEL retry did not run: {e}")]);
+        for d in retry_diagnostics {
+            diag::warn!("CRI CNI DEL retry", diagnostic = &d);
+        }
+    }
+
     let runtime_service = runtime_service_server::RuntimeServiceServer::new(
         RuntimeServiceImpl::new(engine.clone(), config, pod_store, recovery_diagnostics),
     );
@@ -217,7 +238,13 @@ mod tests {
     /// not exercise configuration (capture + validation live in `config.rs`
     /// and in `daemon::run`).
     fn default_config() -> CriConfig {
-        CriConfig::from_value("").unwrap()
+        // Deterministic CNI state on any host: empty search dirs, so
+        // NetworkReady is false (no config) regardless of host installs.
+        CriConfig::from_value("").unwrap().with_cni(
+            Some(PathBuf::from("/nonexistent-kiri-test-cni-conf")),
+            Some(PathBuf::from("/nonexistent-kiri-test-cni-bin")),
+            std::time::Duration::from_secs(5),
+        )
     }
 
     /// A temp socket path plus a booted (VM-free) engine, never the

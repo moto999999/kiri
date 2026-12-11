@@ -681,8 +681,24 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             record.clone()
         };
 
-        if record.state.is_terminal() || matches!(record.state, RecordState::Stopped) {
-            // Idempotent: already removed, or already stopped.
+        if record.state.is_terminal() {
+            // Idempotent: already removed. (Defensively, a tombstone
+            // that somehow still owes a DEL gets its DEL attempted —
+            // the tombstone itself is never rewritten here.)
+            if record.cni_needs_del() {
+                self.persist_detaching(&record)?;
+                self.cni_del(&record).await?;
+            }
+            return Ok(Response::new(StopPodSandboxResponse {}));
+        }
+        if matches!(record.state, RecordState::Stopped) {
+            // Idempotent: already stopped — unless a DEL is still owed
+            // (legacy/crash ordering), which is retried now; the pause
+            // is already down, so plugins see the recorded netns path.
+            if record.cni_needs_del() {
+                self.persist_detaching(&record)?;
+                self.cni_del(&record).await?;
+            }
             return Ok(Response::new(StopPodSandboxResponse {}));
         }
         if matches!(record.state, RecordState::Removing) {
@@ -701,12 +717,22 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .with_sandbox(&sandbox_id, |r| r.state = RecordState::Stopping)
                 .map_err(|e| map_store_error(e, &sandbox_id))?;
         }
+        // Persist the DEL intent before any destructive step (M2.4).
+        self.persist_detaching(&record)?;
 
         // Stop the dependent workload containers first. Each one persists
         // its own STOPPING intent and actual final state; a failure leaves
         // the sandbox STOPPING (safe to retry).
         self.stop_sandbox_workloads(&sandbox_id, &record.workload_containers)
             .await?;
+
+        // CNI DEL **before** the pause is stopped: the pause process
+        // holds the pod netns, and DEL must run while it still exists.
+        // A DEL failure leaves the record STOPPING (retryable) with the
+        // pause untouched.
+        if record.cni_needs_del() {
+            self.cni_del(&record).await?;
+        }
 
         // Stop the pause — blocking work, store mutex released.
         let engine = self.engine();
@@ -769,7 +795,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         };
 
         if record.state.is_terminal() {
-            // Idempotent: already removed (the tombstone preserves metadata).
+            // Idempotent: already removed (the tombstone preserves
+            // metadata) — unless a DEL is somehow still owed, retried
+            // here against the persisted snapshot.
+            if record.cni_needs_del() {
+                self.persist_detaching(&record)?;
+                self.cni_del(&record).await?;
+            }
             return Ok(Response::new(RemovePodSandboxResponse {}));
         }
 
@@ -783,12 +815,21 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .with_sandbox(&sandbox_id, |r| r.state = RecordState::Removing)
                 .map_err(|e| map_store_error(e, &sandbox_id))?;
         }
+        // Persist the DEL intent before any destructive step (M2.4).
+        self.persist_detaching(&record)?;
 
         // Force-remove the dependent workload containers first (each keeps
         // its REMOVED tombstone). A failure leaves the sandbox REMOVING —
         // safe to retry.
         self.remove_sandbox_workloads(&sandbox_id, &record.workload_containers)
             .await?;
+
+        // CNI DEL **before** the pause is removed: removal would
+        // destroy the netns DEL needs. A DEL failure leaves the record
+        // REMOVING (retryable) with the pause untouched.
+        if record.cni_needs_del() {
+            self.cni_del(&record).await?;
+        }
 
         // Tear down the pause — blocking work, store mutex released.
         let engine = self.engine();
@@ -916,6 +957,76 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             }
         }
         status
+    }
+
+    /// Executes one CNI DEL for a record that needs it, using the
+    /// persisted snapshot + ADD result (never the current on-disk
+    /// config). Persists `Detached` on success or the error (state
+    /// stays `Detaching`/retryable) on failure. The caller must have
+    /// persisted the Detaching intent and must hold the per-sandbox
+    /// lock; the pause netns is still alive at every call site (DEL
+    /// runs before any pause stop/remove).
+    async fn cni_del(&self, record: &PodSandboxRecord) -> Result<(), Status> {
+        let snapshot = record.cni.snapshot.clone().ok_or_else(|| {
+            Status::internal(format!(
+                "sandbox {} owes a CNI DEL but has no persisted configuration snapshot",
+                record.sandbox_id
+            ))
+        })?;
+        let network = SelectedNetwork::from_snapshot(
+            &record.cni.network_name,
+            &record.cni.cni_version,
+            std::path::Path::new(&record.cni.conf_path),
+            &snapshot,
+        )
+        .map_err(cni_error_status)?;
+        let request = CniRequest {
+            container_id: record.sandbox_id.clone(),
+            netns: std::path::PathBuf::from(&record.cni.netns_path),
+            ifname: "eth0".to_string(),
+            port_mappings: record.port_mappings.clone(),
+            pod_namespace: record.namespace.clone(),
+            pod_name: record.metadata_name.clone(),
+        };
+        let executor = self.cni_executor();
+        let prev_result = record.cni.result.clone();
+        let outcome = {
+            let executor = executor.clone();
+            tokio::task::spawn_blocking(move || {
+                executor.del(&network, &request, prev_result.as_ref())
+            })
+            .await
+        };
+        match outcome {
+            Ok(Ok(())) => {
+                self.persist_cni(&record.sandbox_id, |c| {
+                    c.state = CniAttachmentState::Detached;
+                    c.last_error = None;
+                })?;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let message = format!("CNI DEL failed: {e}");
+                let _ = self.persist_cni(&record.sandbox_id, |c| {
+                    c.state = CniAttachmentState::Detaching;
+                    c.last_error = Some(message);
+                });
+                Err(cni_error_status(e))
+            }
+            Err(join) => Err(Status::internal(format!("CNI DEL did not run: {join}"))),
+        }
+    }
+
+    /// Persists the Detaching intent for a record that owes a DEL, so a
+    /// crash mid-DEL leaves a retryable record (never a silently
+    /// dropped attachment).
+    fn persist_detaching(&self, record: &PodSandboxRecord) -> Result<(), Status> {
+        if record.cni_needs_del() {
+            self.persist_cni(&record.sandbox_id, |c| {
+                c.state = CniAttachmentState::Detaching;
+            })?;
+        }
+        Ok(())
     }
 
     /// M2.4 CNI ADD for a just-started POD pause: resolve the real netns,
@@ -1423,6 +1534,115 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
     }
 }
 
+/// Boot-time CNI DEL retry (M2.4): for every record that still owes a
+/// DEL **and** whose pause is not confidently running (missing, exited,
+/// or label-mismatched), re-run DEL against the persisted snapshot +
+/// ADD result. A confidently-running pause is skipped — its DEL belongs
+/// to Stop/Remove, which run while its netns is alive. Success persists
+/// `Detached`; failure persists `Detaching` + the error (retryable by
+/// the next boot or RPC). Returns diagnostics for logging. Blocking
+/// (plugin execution) — callers run it in `spawn_blocking`.
+pub(crate) fn retry_pending_cni_dels(
+    engine: &crate::daemon::engine::Engine,
+    executor: &crate::daemon::cri::cni::CniExecutor,
+    store: &std::sync::Arc<std::sync::Mutex<crate::daemon::cri::pod::PodSandboxStore>>,
+) -> Vec<String> {
+    let records: Vec<PodSandboxRecord> = match store.lock() {
+        Ok(s) => s.list().to_vec(),
+        Err(e) => {
+            return vec![format!(
+                "CNI DEL retry skipped: sandbox records lock poisoned: {e}"
+            )];
+        }
+    };
+    let mut diagnostics = Vec::new();
+    for record in &records {
+        if !record.cni_needs_del() {
+            continue;
+        }
+        // Confidently-running pause? Then the sandbox is live and its
+        // DEL is owned by Stop/Remove — never detach it from under a
+        // running pause at boot.
+        let pause_running = record.pause_container_id.as_ref().is_some_and(|pid| {
+            matches!(
+                engine.with(pid, |c| {
+                    let labels_ok = c.spec.labels.get(SANDBOX_LABEL).and_then(|v| v.as_str())
+                        == Some(record.sandbox_id.as_str())
+                        && c.spec.labels.get(OWNER_LABEL).and_then(|v| v.as_str())
+                            == Some(OWNER_POD_SANDBOX);
+                    (c.status, labels_ok)
+                }),
+                Ok((EngineStatus::Running, true))
+            )
+        });
+        if pause_running {
+            diagnostics.push(format!(
+                "sandbox {}: CNI DEL still owed but pause is running; left for Stop/Remove",
+                record.sandbox_id
+            ));
+            continue;
+        }
+        let Some(snapshot) = record.cni.snapshot.clone() else {
+            diagnostics.push(format!(
+                "sandbox {}: CNI DEL owed but no persisted snapshot; left retryable",
+                record.sandbox_id
+            ));
+            continue;
+        };
+        let network = match SelectedNetwork::from_snapshot(
+            &record.cni.network_name,
+            &record.cni.cni_version,
+            std::path::Path::new(&record.cni.conf_path),
+            &snapshot,
+        ) {
+            Ok(n) => n,
+            Err(e) => {
+                diagnostics.push(format!(
+                    "sandbox {}: CNI DEL retry could not rebuild network: {e}",
+                    record.sandbox_id
+                ));
+                continue;
+            }
+        };
+        let request = CniRequest {
+            container_id: record.sandbox_id.clone(),
+            netns: std::path::PathBuf::from(&record.cni.netns_path),
+            ifname: "eth0".to_string(),
+            port_mappings: record.port_mappings.clone(),
+            pod_namespace: record.namespace.clone(),
+            pod_name: record.metadata_name.clone(),
+        };
+        match executor.del(&network, &request, record.cni.result.as_ref()) {
+            Ok(()) => {
+                diagnostics.push(format!(
+                    "sandbox {}: pending CNI DEL completed at boot",
+                    record.sandbox_id
+                ));
+                if let Ok(mut store) = store.lock() {
+                    let _ = store.with_sandbox(&record.sandbox_id, |r| {
+                        r.cni.state = CniAttachmentState::Detached;
+                        r.cni.last_error = None;
+                    });
+                }
+            }
+            Err(e) => {
+                diagnostics.push(format!(
+                    "sandbox {}: pending CNI DEL failed at boot (left retryable): {e}",
+                    record.sandbox_id
+                ));
+                if let Ok(mut store) = store.lock() {
+                    let message = format!("CNI DEL failed: {e}");
+                    let _ = store.with_sandbox(&record.sandbox_id, |r| {
+                        r.cni.state = CniAttachmentState::Detaching;
+                        r.cni.last_error = Some(message);
+                    });
+                }
+            }
+        }
+    }
+    diagnostics
+}
+
 /// Internal wrapper so `state_filter` never carries a raw i32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PodSandboxStateFilter {
@@ -1498,6 +1718,10 @@ mod tests {
                 out.display()
             ),
             "fail-add" => "if [ \"$CNI_COMMAND\" = ADD ]; then echo fake-add-boom >&2; exit 7; fi\nprintf '{}'\n".to_string(),
+            "fail-del" => format!(
+                "case \"$CNI_COMMAND\" in\nDEL) echo fake-del-boom >&2; exit 5 ;;\nADD) cat '{}' ;;\nVERSION) printf '%s' '{{\"cniVersion\":\"1.0.0\",\"supportedVersions\":[\"1.0.0\"]}}' ;;\n*) printf '{{}}' ;;\nesac\n",
+                out.display()
+            ),
             other => panic!("unknown fake behavior {other}"),
         };
         let script = format!(
@@ -1646,6 +1870,21 @@ mod tests {
                 state: CniAttachmentState::Attached,
                 required: true,
                 network_name: "cbr0".into(),
+                conf_path: "/fake/10-flannel.conflist".into(),
+                cni_version: "1.0.0".into(),
+                snapshot: Some(serde_json::json!({
+                    "cniVersion": "1.0.0",
+                    "name": "cbr0",
+                    "plugins": [
+                        {"type": "flannel"},
+                        {"type": "portmap", "capabilities": {"portMappings": true}},
+                    ],
+                })),
+                netns_path: "/proc/self/ns/net".into(),
+                result: Some(serde_json::json!({
+                    "cniVersion": "1.0.0",
+                    "ips": [{"address": "10.42.0.5/24", "gateway": "10.42.0.1", "interface": 0}],
+                })),
                 primary_ip: Some("10.42.0.5".into()),
                 ..CniAttachmentRecord::default()
             },
@@ -2185,6 +2424,352 @@ mod tests {
         assert_eq!(
             resp.get_ref().info.get("cni_ip").map(String::as_str),
             Some("10.42.0.5")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M2.4: CNI DEL lifecycle (Stop/Remove, retry, recovery) ----
+
+    /// Runs a POD sandbox to READY under `svc` and returns its CRI id.
+    async fn run_ready_pod(svc: &RuntimeServiceImpl, engine: &Engine) -> String {
+        engine.arm_fake_start_success_for_test();
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(valid_config()),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        resp.get_ref().pod_sandbox_id.clone()
+    }
+
+    #[tokio::test]
+    async fn stop_runs_del_and_persists_detached() {
+        let root = fixture_root("del-stop");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+        let sandbox_id = run_ready_pod(&svc, &engine).await;
+        let pause_id = record_of(&svc, &sandbox_id)
+            .pause_container_id
+            .clone()
+            .unwrap();
+
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: sandbox_id.clone(),
+        })
+        .await
+        .unwrap();
+
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Stopped);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detached);
+        assert!(rec.cni.last_error.is_none());
+        // DEL ran the whole chain with the persisted ADD result as the
+        // prevResult seed (reverse order: portmap's DEL output {} then
+        // reaches flannel; portmap itself saw the ADD result).
+        let portmap_del = fs::read_to_string(log.join("portmap-1.txt")).unwrap();
+        assert!(portmap_del.contains("CNI_COMMAND=DEL"), "{portmap_del}");
+        assert!(
+            portmap_del.contains("10.42.0.5"),
+            "DEL prevResult carries ADD ip: {portmap_del}"
+        );
+        assert!(log.join("flannel-1.txt").exists(), "flannel DEL ran");
+        // Pause stopped after DEL.
+        assert_eq!(
+            engine.with(&pause_id, |c| c.status).unwrap(),
+            EngineStatus::Exited
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stop_del_failure_leaves_pause_running_until_retry_succeeds() {
+        let root = fixture_root("del-stop-fails");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(
+            &root,
+            engine.clone(),
+            (conf.clone(), bin.clone(), log.clone()),
+        );
+        let sandbox_id = run_ready_pod(&svc, &engine).await;
+        let pause_id = record_of(&svc, &sandbox_id)
+            .pause_container_id
+            .clone()
+            .unwrap();
+
+        // Break flannel DEL; Stop must fail BEFORE touching the pause —
+        // this is the ordering proof (DEL while netns still exists).
+        write_fake_plugin(&bin, &log, "flannel", "fail-del", &root);
+        let err = svc
+            .stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("fake-del-boom"), "{}", err.message());
+        assert_eq!(
+            engine.with(&pause_id, |c| c.status).unwrap(),
+            EngineStatus::Running,
+            "pause must survive a failed DEL untouched"
+        );
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Stopping);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detaching);
+        assert!(
+            rec.cni
+                .last_error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("fake-del-boom")
+        );
+
+        // Repair the plugin; the retry completes DEL then stops.
+        let out = root.join("cni/flannel-out.json");
+        write_fake_plugin(&bin, &log, "flannel", "ok", &out);
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: sandbox_id.clone(),
+        })
+        .await
+        .unwrap();
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Stopped);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detached);
+        assert_eq!(
+            engine.with(&pause_id, |c| c.status).unwrap(),
+            EngineStatus::Exited
+        );
+        let _ = (conf, bin);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remove_del_failure_leaves_pause_until_retry_then_tombstones() {
+        let root = fixture_root("del-remove-fails");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin.clone(), log.clone()));
+        let sandbox_id = run_ready_pod(&svc, &engine).await;
+        let pause_id = record_of(&svc, &sandbox_id)
+            .pause_container_id
+            .clone()
+            .unwrap();
+
+        write_fake_plugin(&bin, &log, "flannel", "fail-del", &root);
+        let err = svc
+            .remove_pod_sandbox(RemovePodSandboxRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("fake-del-boom"), "{}", err.message());
+        assert!(
+            engine.with(&pause_id, |_| ()).is_ok(),
+            "pause must survive a failed DEL"
+        );
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Removing);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detaching);
+
+        let out = root.join("cni/flannel-out.json");
+        write_fake_plugin(&bin, &log, "flannel", "ok", &out);
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: sandbox_id.clone(),
+        })
+        .await
+        .unwrap();
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Removed);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detached);
+        assert!(
+            engine.with(&pause_id, |_| ()).is_err(),
+            "pause removed after DEL"
+        );
+
+        // Repeated removal is idempotent and runs no further DEL.
+        let del_count = |name: &str| {
+            fs::read_dir(&log)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name().to_string_lossy().starts_with(name)
+                        && fs::read_to_string(e.path())
+                            .map(|t| t.contains("CNI_COMMAND=DEL"))
+                            .unwrap_or(false)
+                })
+                .count()
+        };
+        let before = del_count("flannel");
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: sandbox_id.clone(),
+        })
+        .await
+        .unwrap();
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: sandbox_id,
+        })
+        .await
+        .unwrap();
+        assert_eq!(del_count("flannel"), before, "no DEL after Detached");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn repeated_stop_runs_del_once() {
+        let root = fixture_root("del-stop-twice");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+        let sandbox_id = run_ready_pod(&svc, &engine).await;
+
+        for _ in 0..2 {
+            svc.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: sandbox_id.clone(),
+            })
+            .await
+            .unwrap();
+        }
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Stopped);
+        assert_eq!(rec.cni.state, CniAttachmentState::Detached);
+        assert!(
+            !log.join("flannel-2.txt").exists(),
+            "second Stop must not re-run DEL (flannel: ADD=0, DEL=1 only)"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_stops_on_different_sandboxes_are_independent() {
+        let root = fixture_root("del-concurrent");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = Arc::new(test_impl_with_cni(
+            &root,
+            engine.clone(),
+            (conf, bin, log.clone()),
+        ));
+        let mut first_config = valid_config();
+        first_config.metadata.as_mut().unwrap().name = "web-one".into();
+        first_config.metadata.as_mut().unwrap().uid = "uid-one".into();
+        let mut second_config = valid_config();
+        second_config.metadata.as_mut().unwrap().name = "web-two".into();
+        second_config.metadata.as_mut().unwrap().uid = "uid-two".into();
+
+        engine.arm_fake_start_success_for_test();
+        let first = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(first_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap()
+            .get_ref()
+            .pod_sandbox_id
+            .clone();
+        engine.arm_fake_start_success_for_test();
+        let second = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(second_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap()
+            .get_ref()
+            .pod_sandbox_id
+            .clone();
+        assert_ne!(first, second);
+
+        let svc_a = svc.clone();
+        let svc_b = svc.clone();
+        let (a, b) = tokio::join!(
+            svc_a.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: first.clone(),
+            }),
+            svc_b.stop_pod_sandbox(StopPodSandboxRequest {
+                pod_sandbox_id: second.clone(),
+            }),
+        );
+        a.unwrap();
+        b.unwrap();
+        for id in [&first, &second] {
+            let rec = record_of(&svc, id);
+            assert_eq!(rec.state, RecordState::Stopped, "{id}");
+            assert_eq!(rec.cni.state, CniAttachmentState::Detached, "{id}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn boot_retry_detaches_stale_sandbox_but_skips_running_pause() {
+        let root = fixture_root("del-boot-retry");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        let (conf, bin, log) = fake_cni_tree(&root);
+        let svc = test_impl_with_cni(&root, engine.clone(), (conf, bin, log.clone()));
+
+        let stale_id = run_ready_pod(&svc, &engine).await;
+        let stale_pause = record_of(&svc, &stale_id)
+            .pause_container_id
+            .clone()
+            .unwrap();
+        let mut stale_config = valid_config();
+        stale_config.metadata.as_mut().unwrap().name = "web-live".into();
+        stale_config.metadata.as_mut().unwrap().uid = "uid-live".into();
+        engine.arm_fake_start_success_for_test();
+        let live_id = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(stale_config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap()
+            .get_ref()
+            .pod_sandbox_id
+            .clone();
+
+        // The stale sandbox's pause died (crash): boot retry DELs it.
+        // The live sandbox's pause runs: boot retry must NOT detach it.
+        engine.exit_for_test(&stale_pause, 137);
+        let executor = svc.cni_executor();
+        let diagnostics = retry_pending_cni_dels(&engine, &executor, svc.pod_store());
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.contains(&stale_id) && d.contains("completed at boot")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(
+            record_of(&svc, &stale_id).cni.state,
+            CniAttachmentState::Detached
+        );
+        assert_eq!(
+            record_of(&svc, &live_id).cni.state,
+            CniAttachmentState::Attached
         );
         let _ = fs::remove_dir_all(&root);
     }
