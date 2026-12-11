@@ -160,6 +160,11 @@ pub(crate) struct RuntimeServiceImpl {
             + Send
             + Sync,
     >,
+    // Last pod_cidr from UpdateRuntimeConfig (M2.6e): kubelet pushes
+    // it during node-status sync; recorded for honest verbose status
+    // reporting. CNI configuration stays file-driven (flannel owns
+    // the subnet allocation), so this never drives plugin config.
+    pod_cidr: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for RuntimeServiceImpl {
@@ -207,6 +212,7 @@ impl RuntimeServiceImpl {
             netns_resolver,
             sandbox_locks: Mutex::new(HashMap::new()),
             stats_fn: Arc::new(|engine, id| engine.stats(id).map(|(_, _, s)| s)),
+            pod_cidr: Mutex::new(None),
         }
     }
 
@@ -312,6 +318,98 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         }))
     }
 
+    /// `UpdateRuntimeConfig` (M2.6e): kubelet pushes the node pod CIDR
+    /// here during node-status sync (and retries forever while it
+    /// fails — observed in-VM every 10s). The CIDR is validated,
+    /// recorded and reported in verbose Status; CNI configuration
+    /// stays file-driven (flannel owns subnet allocation from its
+    /// own files), so the value never drives plugin config. An
+    /// absent/empty network config is an accepted no-op.
+    async fn update_runtime_config(
+        &self,
+        request: Request<UpdateRuntimeConfigRequest>,
+    ) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
+        let req = request.into_inner();
+        let pod_cidr = req
+            .runtime_config
+            .and_then(|c| c.network_config)
+            .map(|n| n.pod_cidr.trim().to_string())
+            .unwrap_or_default();
+        if pod_cidr.is_empty() {
+            return Ok(Response::new(UpdateRuntimeConfigResponse {}));
+        }
+        let valid = pod_cidr.split_once('/').is_some_and(|(addr, prefix)| {
+            let addr_ok = addr.parse::<std::net::IpAddr>().is_ok();
+            let prefix_ok = prefix
+                .parse::<u32>()
+                .is_ok_and(|p| p <= if addr.contains(':') { 128 } else { 32 });
+            addr_ok && prefix_ok
+        });
+        if !valid {
+            return Err(Status::invalid_argument(format!(
+                "invalid pod_cidr {pod_cidr:?}: expected <ip>/<prefix-len>"
+            )));
+        }
+        *self
+            .pod_cidr
+            .lock()
+            .map_err(|e| Status::internal(format!("pod_cidr probe failed: {e}")))? = Some(pod_cidr);
+        Ok(Response::new(UpdateRuntimeConfigResponse {}))
+    }
+
+    /// `UpdatePodSandboxResources` (M2.6e): best-effort sandbox
+    /// resource update (pod resize). Validated like creation and
+    /// persisted onto the durable record (recorded-never-applied,
+    /// same stance as creation-time sandbox resources — no pod
+    /// cgroup exists); unknown/removed sandboxes are `NotFound`.
+    async fn update_pod_sandbox_resources(
+        &self,
+        request: Request<UpdatePodSandboxResourcesRequest>,
+    ) -> Result<Response<UpdatePodSandboxResourcesResponse>, Status> {
+        let req = request.into_inner();
+        let sandbox_id = req.pod_sandbox_id.trim().to_string();
+        if sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("pod_sandbox_id is required"));
+        }
+        let overhead = match &req.overhead {
+            Some(r) => Some(crate::daemon::cri::lifecycle::validate_sandbox_resources(
+                r,
+            )?),
+            None => None,
+        };
+        let resources = match &req.resources {
+            Some(r) => Some(crate::daemon::cri::lifecycle::validate_sandbox_resources(
+                r,
+            )?),
+            None => None,
+        };
+        let lock = self.sandbox_lock(&sandbox_id);
+        let _guard = lock.lock().await;
+        let mut store = self
+            .pod_store()
+            .lock()
+            .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+        let exists = store
+            .get(&sandbox_id)
+            .is_some_and(|s| s.state != crate::daemon::cri::pod::RecordState::Removed);
+        if !exists {
+            return Err(Status::not_found(format!(
+                "no such pod sandbox {sandbox_id}"
+            )));
+        }
+        store
+            .with_sandbox(&sandbox_id, |s| {
+                if overhead.is_some() {
+                    s.overhead = overhead.clone();
+                }
+                if resources.is_some() {
+                    s.resources = resources.clone();
+                }
+            })
+            .map_err(|e| Status::internal(format!("updating sandbox resources failed: {e}")))?;
+        Ok(Response::new(UpdatePodSandboxResourcesResponse {}))
+    }
+
     async fn status(
         &self,
         request: Request<StatusRequest>,
@@ -362,6 +460,9 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
             ]
             .into_iter()
             .collect::<HashMap<String, String>>();
+            if let Ok(Some(pod_cidr)) = self.pod_cidr.lock().map(|g| g.clone()) {
+                info.insert("pod_cidr".to_string(), pod_cidr);
+            }
             // CNI diagnostics from the same live check (M2.4): actual
             // values only — the selected network, effective search
             // dirs, and the reason the network is not ready, if so.
@@ -844,6 +945,140 @@ mod tests {
         assert!(cni.starts_with("not-ready:"), "{cni}");
         assert!(got.info.contains_key("cni_conf_dirs"));
         assert!(got.info.contains_key("cni_bin_dirs"));
+    }
+
+    #[tokio::test]
+    async fn update_runtime_config_records_validated_pod_cidr() {
+        // M2.6e: kubelet pushes pod_cidr here during node-status sync
+        // and retries forever while it fails (in-VM error spam).
+        let (root, engine) = engine_fixture("update-runtime-config");
+        let svc = test_impl(&root, engine);
+
+        // Absent network config: accepted no-op.
+        svc.update_runtime_config(Request::new(UpdateRuntimeConfigRequest {
+            runtime_config: None,
+        }))
+        .await
+        .unwrap();
+        // Invalid CIDR: rejected, never recorded.
+        let err = svc
+            .update_runtime_config(Request::new(UpdateRuntimeConfigRequest {
+                runtime_config: Some(RuntimeConfig {
+                    network_config: Some(NetworkConfig {
+                        pod_cidr: "not-a-cidr".into(),
+                    }),
+                }),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        // Valid CIDR: accepted and visible in verbose Status info.
+        svc.update_runtime_config(Request::new(UpdateRuntimeConfigRequest {
+            runtime_config: Some(RuntimeConfig {
+                network_config: Some(NetworkConfig {
+                    pod_cidr: "10.42.0.0/16".into(),
+                }),
+            }),
+        }))
+        .await
+        .unwrap();
+        let resp = svc
+            .status(Request::new(StatusRequest { verbose: true }))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.get_ref().info.get("pod_cidr").map(String::as_str),
+            Some("10.42.0.0/16")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn update_pod_sandbox_resources_persists_and_validates() {
+        use crate::daemon::cri::pod::{
+            CniAttachmentRecord, NamespaceOptionsRecord, PodSandboxRecord, RecordState,
+        };
+        use std::collections::BTreeMap;
+        let (root, engine) = engine_fixture("update-sandbox-resources");
+        let svc = test_impl(&root, engine);
+        let record = PodSandboxRecord {
+            sandbox_id: "sb-update".into(),
+            pause_container_id: None,
+            metadata_name: "web".into(),
+            namespace: "default".into(),
+            uid: "uid-1".into(),
+            attempt: 0,
+            hostname: "web".into(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::new(),
+            annotations: BTreeMap::new(),
+            state: RecordState::Ready,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: Some(NamespaceOptionsRecord {
+                network: 0,
+                pid: 0,
+                ipc: 0,
+            }),
+            workload_containers: Vec::new(),
+            cni: CniAttachmentRecord::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
+        };
+        svc.pod_store().lock().unwrap().add_sandbox(record).unwrap();
+
+        // Empty id → InvalidArgument; unknown sandbox → NotFound.
+        let err = svc
+            .update_pod_sandbox_resources(Request::new(UpdatePodSandboxResourcesRequest {
+                pod_sandbox_id: " ".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let err = svc
+            .update_pod_sandbox_resources(Request::new(UpdatePodSandboxResourcesRequest {
+                pod_sandbox_id: "no-such".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound, "{err}");
+
+        svc.update_pod_sandbox_resources(Request::new(UpdatePodSandboxResourcesRequest {
+            pod_sandbox_id: "sb-update".into(),
+            overhead: None,
+            resources: Some(LinuxContainerResources {
+                cpu_shares: 512,
+                memory_limit_in_bytes: 134_217_728,
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap();
+        let stored = svc
+            .pod_store()
+            .lock()
+            .unwrap()
+            .get("sb-update")
+            .unwrap()
+            .clone();
+        let resources = stored.resources.expect("resources persisted");
+        assert_eq!(resources.cpu_shares, 512);
+        assert_eq!(resources.memory_limit_in_bytes, 134_217_728);
+        assert!(
+            stored.overhead.is_none(),
+            "absent overhead leaves the record untouched"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
