@@ -137,7 +137,10 @@ pub(crate) fn validate_userns_options(u: Option<&UserNamespace>) -> Result<(), S
 pub(crate) fn validate_sandbox_resources(
     r: &LinuxContainerResources,
 ) -> Result<SandboxResourcesRecord, Status> {
-    if !r.hugepage_limits.is_empty() {
+    // Kubelet always sends hugepage entries (one per host page size,
+    // limit 0 = none allocated); only a positive limit is a real
+    // hugepage request we cannot honor.
+    if r.hugepage_limits.iter().any(|h| h.limit > 0) {
         return Err(Status::unimplemented(
             "sandbox hugepage limits are not supported",
         ));
@@ -180,19 +183,16 @@ pub(crate) fn validate_sandbox_resources(
                 "sandbox cpu_period must be between 1ms and 1s",
             ));
         }
-    } else if r.cpu_quota < 0 {
-        // Unlimited CPU (kubelet sends quota=-1 with a period whenever
-        // CFS quota is on but the pod has no CPU limit) — valid; the
+    } else if r.cpu_quota <= 0 {
+        // Unlimited CPU: kubelet sends quota=-1 or 0 with a period
+        // whenever CFS quota is on but no CPU limit is set (verified
+        // in-VM M2.6c: quota=0/period=100000 for CoreDNS). Valid; the
         // period, when present, must still be in range.
         if r.cpu_period > 0 && !(1_000..=1_000_000).contains(&r.cpu_period) {
             return Err(Status::invalid_argument(
                 "sandbox cpu_period must be between 1ms and 1s",
             ));
         }
-    } else if r.cpu_period > 0 {
-        return Err(Status::invalid_argument(
-            "sandbox cpu_period without cpu_quota is not supported",
-        ));
     }
     if r.memory_swap_limit_in_bytes > 0 {
         if r.memory_limit_in_bytes <= 0 {
@@ -382,15 +382,20 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
                     }
                 }
                 match NamespaceMode::try_from(ns.pid).ok() {
-                    Some(NamespaceMode::Pod) | Some(NamespaceMode::Node) => {}
-                    Some(NamespaceMode::Container) | Some(NamespaceMode::Target) => {
+                    // POD/CONTAINER/NODE all mean the pause gets its own
+                    // pid namespace (kubelet's default is CONTAINER);
+                    // workload PID joins are governed per container.
+                    Some(NamespaceMode::Pod)
+                    | Some(NamespaceMode::Node)
+                    | Some(NamespaceMode::Container) => {}
+                    Some(NamespaceMode::Target) => {
                         return Err(Status::invalid_argument(
-                            "pid namespace mode CONTAINER/TARGET is not supported at M2.3b",
+                            "pid namespace mode TARGET is not supported at M2.3b",
                         ));
                     }
                     None => {
                         return Err(Status::invalid_argument(
-                            "unknown pid namespace mode (expected POD or NODE)",
+                            "unknown pid namespace mode (expected POD, CONTAINER or NODE)",
                         ));
                     }
                 }

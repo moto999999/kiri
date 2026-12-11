@@ -547,7 +547,9 @@ fn validate_container_config(
     let linux_cfg = config.linux.as_ref();
     if let Some(linux_cfg) = linux_cfg {
         if let Some(resources) = linux_cfg.resources.as_ref() {
-            if !resources.hugepage_limits.is_empty() {
+            // Kubelet always sends hugepage entries (limit 0 = none);
+            // only a positive limit is a request we cannot honor.
+            if resources.hugepage_limits.iter().any(|h| h.limit > 0) {
                 return Err(Status::unimplemented(
                     "hugepage limits are not supported at M2.3c",
                 ));
@@ -592,10 +594,10 @@ fn validate_container_config(
                 }
                 limits.cpu_quota = resources.cpu_quota;
                 limits.cpu_period = resources.cpu_period as u32;
-            } else if resources.cpu_quota < 0 {
-                // Unlimited (kubelet quota=-1 with a period when CFS
-                // quota is on but no CPU limit is set): Kiri's zero
-                // quota is unlimited; keep a sane period if sent.
+            } else if resources.cpu_quota <= 0 {
+                // Unlimited (kubelet sends quota=-1 or 0 with a period
+                // when CFS quota is on but no CPU limit is set):
+                // Kiri's zero quota is unlimited; keep a sane period.
                 if resources.cpu_period > 0 {
                     if !(1_000..=1_000_000).contains(&resources.cpu_period) {
                         return Err(Status::invalid_argument(
@@ -604,10 +606,6 @@ fn validate_container_config(
                     }
                     limits.cpu_period = resources.cpu_period as u32;
                 }
-            } else if resources.cpu_period > 0 {
-                return Err(Status::invalid_argument(
-                    "cpu_period without cpu_quota is not supported at M2.3c",
-                ));
             }
             if resources.cpu_shares > 0 {
                 limits.cpu_weight = cpu_weight(resources.cpu_shares as u64);
