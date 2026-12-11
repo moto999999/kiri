@@ -63,6 +63,22 @@ pub(crate) struct BackendExec {
     pub forget: BoxFn<()>,
 }
 
+/// Detaches the Engine subscription when dropped. Held by the
+/// session runner so that even task cancellation (the runner future
+/// dropped mid-flight, before its explicit detach) removes the
+/// registration promptly instead of leaving a sender parked until
+/// some future output. Idempotent: the explicit detach calls and
+/// the relay worker's exit detach beat it to the same removal.
+struct DetachGuard {
+    detach: BoxFn<()>,
+}
+
+impl Drop for DetachGuard {
+    fn drop(&mut self) {
+        (self.detach)();
+    }
+}
+
 /// A live attachment's host-side machinery.
 ///
 /// `output` is a *bounded* subscription (M2.10b): the Engine feeds it
@@ -76,10 +92,19 @@ pub(crate) struct BackendExec {
 /// subscription immediately; both the relay worker and the session
 /// runner call it (idempotently) on every exit path so no sender,
 /// worker or buffered chunk outlives the session.
+///
+/// `permit` is the session's global admission permit (M2.10.1): the
+/// runner and both blocking workers each hold a clone, so the
+/// Engine's 16-session slot is released only when the last owner —
+/// ultimately both workers, which the runner joins before returning
+/// — is gone. `guard` runs the same detach on drop, covering
+/// cancellation.
 pub(crate) struct BackendAttach {
     pub output: std::sync::mpsc::Receiver<(kiri_proto::Stream, Vec<u8>)>,
     pub end: Arc<std::sync::atomic::AtomicU8>,
+    pub permit: Arc<crate::daemon::engine::AttachPermit>,
     pub detach: BoxFn<()>,
+    guard: DetachGuard,
     pub input: BoxFnArg<Vec<u8>, Result<(), String>>,
     pub close_stdin: BoxFn<Result<(), String>>,
     pub resize: BoxFnArg<(u16, u16), Result<(), String>>,
@@ -182,13 +207,11 @@ impl RemoteBackend for EngineBackend {
         // queue bound instead of buffering without limit. Docker's
         // `Engine::attach` keeps its established unbounded behaviour.
         let (full_id, _tty, subscription) = engine
-            .attach_bounded(
-                &session.engine_container_id,
-                crate::daemon::engine::BOUNDED_ATTACH_CAPACITY,
-            )
+            .attach_bounded(&session.engine_container_id)
             .map_err(|e| format!("{e:?}"))?;
         let sub_id = subscription.sub_id;
         let end = subscription.end.clone();
+        let permit = subscription.permit.clone();
         let input_engine = engine.clone();
         let input_id = full_id.clone();
         let close_engine = engine.clone();
@@ -197,10 +220,18 @@ impl RemoteBackend for EngineBackend {
         let resize_id = full_id.clone();
         let detach_engine = engine.clone();
         let detach_id = full_id.clone();
+        let detach: BoxFn<()> =
+            Arc::new(move || detach_engine.detach_bounded_attach(&detach_id, sub_id));
         Ok(BackendAttach {
             output: subscription.receiver,
             end,
-            detach: Arc::new(move || detach_engine.detach_bounded_attach(&detach_id, sub_id)),
+            permit,
+            // The guard runs the idempotent detach on drop, so even
+            // cancelling the runner future unregisters promptly.
+            guard: DetachGuard {
+                detach: detach.clone(),
+            },
+            detach,
             input: Arc::new(move |data: Vec<u8>| {
                 input_engine
                     .input(&input_id, &data)
@@ -232,14 +263,16 @@ const CHANNEL_CAPACITY: usize = 64;
 
 /// Items in the Attach relay channel (Engine subscription → SPDY
 /// writer), on top of the Engine-side bounded ingress queue
-/// (`BOUNDED_ATTACH_CAPACITY` chunks). Both bounds together cap one
-/// Attach session's buffered payload at
-/// `(16 + 16) × MAX_OUTPUT_CHUNK` = 2 MiB, plus one in-flight chunk
-/// in the relay worker and the SPDY layer's own per-frame writes;
-/// with the Engine's global session cap that is a hard ceiling on
-/// CRI Attach buffering, not a typical case. 16 relay items (vs the
-/// Exec runner's 64) keeps the whole Attach path symmetric: neither
-/// queue can dominate the budget.
+/// (`BOUNDED_ATTACH_CAPACITY` chunks). Output-payload accounting per
+/// session (chunks ≤ `MAX_OUTPUT_CHUNK` = 64 KiB each): ingress 16 +
+/// relay 16 + one chunk in flight in the relay worker + one in
+/// flight in this runner's SPDY write = 34 chunks ≈ 2.125 MiB; at
+/// the Engine's 16-session admission cap that is 34 MiB of output
+/// payload system-wide (an output-payload budget, not a total-RSS
+/// bound — bookkeeping, SPDY state, inbound buffers and kernel
+/// socket buffers are excluded and separately bounded). 16 relay
+/// items (vs the Exec runner's 64) keeps the whole Attach path
+/// symmetric: neither queue dominates the budget.
 const ATTACH_RELAY_CAPACITY: usize = 16;
 /// How long one Attach output/status write to the client may stall
 /// before the session is torn down as a slow-consumer disconnect
@@ -707,6 +740,10 @@ pub(crate) async fn run_attach<W>(
         let want_stderr = session.stderr && !session.tty;
         let output = std::mem::replace(&mut attach.output, std::sync::mpsc::channel().1);
         let detach = attach.detach.clone();
+        // The permit clone keeps the admission slot held until this
+        // worker has actually exited (M2.10.1), however the runner
+        // ends — normal, overflow, disconnect or cancellation.
+        let _permit = attach.permit.clone();
         relay_handle = tokio::task::spawn_blocking(move || {
             while let Ok((stream, data)) = output.recv() {
                 let wanted = match stream {
@@ -734,6 +771,7 @@ pub(crate) async fn run_attach<W>(
         let close_stdin = attach.close_stdin.clone();
         let resize = attach.resize.clone();
         let mut cmd_rx = cmd_rx;
+        let _permit = attach.permit.clone();
         cmd_handle = tokio::task::spawn_blocking(move || {
             let mut stdin_closed = false;
             while let Some(cmd) = cmd_rx.blocking_recv() {
@@ -1142,6 +1180,10 @@ mod tests {
     struct FakeBackend {
         state: Arc<FakeState>,
         mode: FakeMode,
+        /// Admission counter for the real `AttachPermit`s this fake
+        /// hands out, so tests can prove permit lifetime (held
+        /// through teardown/cancellation, released exactly once).
+        permits: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeBackend {
@@ -1151,6 +1193,7 @@ mod tests {
                 Arc::new(Self {
                     state: state.clone(),
                     mode,
+                    permits: Arc::default(),
                 }),
                 state,
             )
@@ -1314,14 +1357,24 @@ mod tests {
             let close_state = self.state.clone();
             let resize_state = self.state.clone();
             let close_in_tx = in_tx.clone();
+            let permit = crate::daemon::engine::AttachPermit::try_acquire(
+                &self.permits,
+                crate::daemon::engine::MAX_BOUNDED_ATTACH_SESSIONS,
+            )
+            .ok_or_else(|| "too many attach sessions".to_string())?;
+            let detach: BoxFn<()> = Arc::new(move || {
+                detach_state.events.lock().unwrap().push("detach".into());
+                // Model the Engine dropping its sender on detach.
+                output_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
             Ok(BackendAttach {
                 output,
                 end,
-                detach: Arc::new(move || {
-                    detach_state.events.lock().unwrap().push("detach".into());
-                    // Model the Engine dropping its sender on detach.
-                    output_closed.store(true, std::sync::atomic::Ordering::SeqCst);
-                }),
+                permit,
+                guard: DetachGuard {
+                    detach: detach.clone(),
+                },
+                detach,
                 input: Arc::new(move |data: Vec<u8>| {
                     input_state
                         .events
@@ -1627,11 +1680,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attach_cancellation_detaches_and_releases_permit() {
+        // M2.10.1: aborting the runner task mid-session (the
+        // cancellation path no explicit cleanup branch runs on) must
+        // still detach the subscription via the guard and release
+        // the admission permit once the workers it unblocks exit.
+        let (backend, state) = FakeBackend::new(FakeMode::Hang);
+        let permits = backend.permits.clone();
+        let session = attach_session();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, rx) = SpdyConnection::new(server_read, server_write);
+        let mut client = RawClient::new(client_io);
+        let runner = tokio::spawn(async move {
+            let backend: Arc<dyn RemoteBackend> = backend;
+            run_attach(conn, rx, session, "v4.channel.k8s.io".to_string(), backend).await
+        });
+        client.open_stream(1, "error").await;
+        client.open_stream(3, "stdin").await;
+        client.open_stream(5, "stdout").await;
+        client.open_stream(7, "stderr").await;
+        for _ in 0..4 {
+            client
+                .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+                .await;
+        }
+        // Barrier: the backend session (and its permit) exists.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while permits.load(std::sync::atomic::Ordering::SeqCst) != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "attach never acquired its permit"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        runner.abort();
+        // The dropped runner future runs the detach guard and drops
+        // the channel ends; workers exit and the last permit clone
+        // releases the slot. Poll the counter itself (deadline is
+        // only the failure bound).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while permits.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "permit leaked after cancellation"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            has_event(&state, "detach"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
+        assert!(!has_event(&state, "close_stdin"));
+        assert!(!has_event(&state, "terminate"));
+        assert_eq!(*state.exit_code.lock().unwrap(), None);
+        drop(client);
+    }
+
+    #[tokio::test]
     async fn attach_overflow_is_failure_not_success() {
         // The subscription ends as a bounded-queue overflow while the
         // workload itself never exits: the client must see a Failure
         // status, never the Success a real exit would produce.
         let (backend, state) = FakeBackend::new(FakeMode::Overflow);
+        let permits = backend.permits.clone();
         let session = attach_session();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -1670,6 +1783,10 @@ mod tests {
         assert!(!has_event(&state, "close_stdin"));
         assert!(!has_event(&state, "terminate"));
         assert_eq!(*state.exit_code.lock().unwrap(), None);
+        // Overflow released the registration early, but the permit
+        // was held through teardown and released exactly once by
+        // the time the runner (workers joined) returned.
+        assert_eq!(permits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     /// M2.10.1: an idle Attach session (no output, whatever streams
@@ -1680,6 +1797,7 @@ mod tests {
     /// connection-close arm) the stdin-less/idle cases hung here.
     async fn idle_disconnect_terminates(session: AttachSession) {
         let (backend, state) = FakeBackend::new(FakeMode::Hang);
+        let permits = backend.permits.clone();
         let duplex_session = session.clone();
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
@@ -1740,6 +1858,9 @@ mod tests {
             None,
             "workload still running"
         );
+        // The runner has returned (workers joined there), so every
+        // permit clone is gone: the slot is released, exactly once.
+        assert_eq!(permits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -1377,12 +1377,82 @@ pub mod attach_end {
 /// 16 × 64 KiB = 1 MiB of payload per session.
 pub const BOUNDED_ATTACH_CAPACITY: usize = 16;
 
-/// Concurrent bounded attach sessions across all containers. At the
-/// per-session ingress bound above (`BOUNDED_ATTACH_CAPACITY` chunks
-/// × `MAX_OUTPUT_CHUNK`) that caps Engine-side attach buffering at
-/// 16 MiB of payload in total, before any relay/SPDY buffering in
-/// the CRI layer (which is bounded separately, same chunk maths).
+/// Concurrent bounded attach sessions across all containers,
+/// admitted by [`AttachPermit`] for each session's whole lifetime
+/// (M2.10.1) — subscription registration alone no longer defines
+/// the count, so an overflowed-but-still-tearing-down session keeps
+/// its slot. Payload accounting per session (output payload only,
+/// each chunk ≤ `MAX_OUTPUT_CHUNK` = 64 KiB): Engine ingress
+/// 16 chunks (1 MiB) + CRI relay queue 16 chunks (1 MiB) + one chunk
+/// in flight in the relay worker + one in flight in the Attach
+/// runner's SPDY write = 34 chunks ≈ **2.125 MiB per session**, or
+/// **34 MiB for 16 sessions**. That is an output-payload budget,
+/// not a bound on total daemon memory: Vec/channel bookkeeping,
+/// SPDY frame/header state, bounded inbound stream buffers and
+/// kernel socket buffers are excluded (and separately bounded).
 pub const MAX_BOUNDED_ATTACH_SESSIONS: usize = 16;
+
+/// One global bounded-attach admission permit (M2.10.1). Acquired
+/// atomically (compare-exchange loop, never load-then-increment) in
+/// `attach_bounded`; released exactly once when the last `Arc`
+/// clone drops — the subscription, the blocking relay worker, the
+/// blocking command worker and the Attach runner each hold one, so
+/// the slot survives Engine-side overflow removal and is freed only
+/// after every owner has finished. No reference cycle: the permit
+/// points only at the Engine's counter, never back at a session.
+#[derive(Debug)]
+pub struct AttachPermit {
+    counter: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl AttachPermit {
+    /// Tries to admit one session against `counter` under `max`.
+    /// `None` when already at the limit.
+    pub fn try_acquire(
+        counter: &Arc<std::sync::atomic::AtomicUsize>,
+        max: usize,
+    ) -> Option<Arc<AttachPermit>> {
+        use std::sync::atomic::Ordering;
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Arc::new(AttachPermit {
+                        counter: counter.clone(),
+                    }))
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// A permit against a private counter, for tests/fakes that model
+    /// a session without an Engine. Releases into its own counter.
+    pub(crate) fn inert() -> Arc<AttachPermit> {
+        Arc::new(AttachPermit {
+            counter: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+        })
+    }
+}
+
+impl Drop for AttachPermit {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        let _ = self
+            .counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
 
 /// One bounded attach subscriber registered on a container.
 #[derive(Debug)]
@@ -1452,6 +1522,11 @@ pub struct AttachSubscription {
     /// Why the subscription ended ([`attach_end`]), shared with the
     /// Engine-side sender record.
     pub end: Arc<std::sync::atomic::AtomicU8>,
+    /// The session's global admission permit: held (via clones in
+    /// the subscription, both blocking workers and the runner)
+    /// until the whole Attach session has terminated, including
+    /// after Engine-side overflow removal (M2.10.1).
+    pub permit: Arc<AttachPermit>,
 }
 
 impl Container {
@@ -2486,6 +2561,11 @@ pub struct Engine {
     stopped: std::sync::atomic::AtomicBool,
     pub store: Store,
     pub networks: Mutex<Networks>,
+    /// Bounded CRI attach sessions admitted (M2.10.1): permits held
+    /// for a session's whole lifetime — subscription, relay and
+    /// command workers, runner teardown — not merely while its
+    /// Engine registration exists. See `AttachPermit`.
+    bounded_attach_permits: Arc<std::sync::atomic::AtomicUsize>,
     state: Mutex<State>,
     changed: Condvar,
     /// Serialises sending layers, so two creates of a new image don't send
@@ -2756,6 +2836,7 @@ impl Engine {
                 stopped_marker().is_some_and(|f| f.exists()),
             ),
             networks,
+            bounded_attach_permits: Arc::default(),
             store,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -7951,26 +8032,56 @@ impl Engine {
     /// A bounded output subscription, for CRI Attach (M2.10b): the
     /// Docker-facing [`attach`](Self::attach) above keeps its unbounded
     /// channel and established behaviour; this one feeds a
-    /// `sync_channel` of `capacity` chunks by `try_send` only (see
-    /// `send_bounded`), so a slow consumer is dropped — end code
-    /// [`attach_end::OVERFLOW`] — instead of growing memory or blocking
-    /// the event producer. At most [`MAX_BOUNDED_ATTACH_SESSIONS`]
-    /// such subscriptions may exist across all containers; beyond
-    /// that this fails `Conflict` rather than queueing unboundedly.
-    /// Returns the full id, the tty flag, and the subscription.
+    /// `sync_channel` of the fixed [`BOUNDED_ATTACH_CAPACITY`] by
+    /// `try_send` only (see `send_bounded`), so a slow consumer is
+    /// dropped — end code [`attach_end::OVERFLOW`] — instead of
+    /// growing memory or blocking the event producer. Admission is
+    /// by [`AttachPermit`]: at most [`MAX_BOUNDED_ATTACH_SESSIONS`]
+    /// sessions system-wide, counted for each session's whole
+    /// lifetime (M2.10.1), and the capacity is fixed here so no
+    /// production caller can bypass the documented bound. Beyond
+    /// the limit this fails `Conflict`. Returns the full id, the
+    /// tty flag, and the subscription.
     pub fn attach_bounded(
+        &self,
+        key: &str,
+    ) -> Result<(String, bool, AttachSubscription), Error> {
+        self.attach_bounded_with_capacity(key, BOUNDED_ATTACH_CAPACITY)
+    }
+
+    /// [`attach_bounded`](Self::attach_bounded) with an explicit
+    /// ingress capacity — test seam only (engine unit tests prove
+    /// overflow with tiny queues); production builds expose only
+    /// the fixed capacity above.
+    #[cfg(test)]
+    pub(crate) fn attach_bounded_with_capacity(
+        &self,
+        key: &str,
+        capacity: usize,
+    ) -> Result<(String, bool, AttachSubscription), Error> {
+        self.attach_bounded_inner(key, capacity)
+    }
+
+    fn attach_bounded_inner(
         &self,
         key: &str,
         capacity: usize,
     ) -> Result<(String, bool, AttachSubscription), Error> {
         let mut st = self.lock();
+        // Resolve first: a failed creation must not take (or leak) a
+        // permit.
         let id = resolve(&st, key)?;
-        let total: usize = st.containers.values().map(|c| c.bounded_attached.len()).sum();
-        if total >= MAX_BOUNDED_ATTACH_SESSIONS {
-            return Err(Error::Conflict(format!(
-                "too many bounded attach sessions ({total} in progress, maximum {MAX_BOUNDED_ATTACH_SESSIONS})"
-            )));
-        }
+        let permit = AttachPermit::try_acquire(
+            &self.bounded_attach_permits,
+            MAX_BOUNDED_ATTACH_SESSIONS,
+        )
+        .ok_or_else(|| {
+            Error::Conflict(format!(
+                "too many bounded attach sessions ({} in progress, maximum {MAX_BOUNDED_ATTACH_SESSIONS})",
+                self.bounded_attach_permits
+                    .load(std::sync::atomic::Ordering::Acquire)
+            ))
+        })?;
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         let end = Arc::new(std::sync::atomic::AtomicU8::new(attach_end::UNKNOWN));
         let c = st.containers.get_mut(&id).expect("resolved");
@@ -7989,8 +8100,18 @@ impl Engine {
                 sub_id,
                 receiver: rx,
                 end,
+                permit,
             },
         ))
+    }
+
+    /// Bounded attach sessions currently admitted (permits held),
+    /// across all containers and the whole session lifetime
+    /// (tests/diagnostics: proves slots are neither freed early on
+    /// overflow nor leaked on disconnect/cancellation).
+    pub fn bounded_attach_permits_held(&self) -> usize {
+        self.bounded_attach_permits
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Removes one bounded subscription from its container right now
@@ -14802,8 +14923,8 @@ mod start_wait_tests {
         use std::sync::atomic::Ordering;
         let (engine, id, dir) = engine("bounded-overflow");
         let (_, _, docker_rx) = engine.attach(&id).unwrap();
-        let (_, _, slow) = engine.attach_bounded(&id, 2).unwrap();
-        let (_, _, fast) = engine.attach_bounded(&id, 64).unwrap();
+        let (_, _, slow) = engine.attach_bounded_with_capacity(&id, 2).unwrap();
+        let (_, _, fast) = engine.attach_bounded_with_capacity(&id, 64).unwrap();
         for n in 0..10 {
             engine.on_event(Event::Output {
                 id: &id,
@@ -14861,7 +14982,7 @@ mod start_wait_tests {
         use std::sync::atomic::Ordering;
         // Normal exit -> EXITED.
         let (engine, id, dir) = engine("bounded-exit");
-        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         engine.on_event(Event::Output {
             id: &id,
             stream: Stream::Stdout,
@@ -14881,7 +15002,7 @@ mod start_wait_tests {
 
         // VM loss -> SHUTDOWN; detach -> DETACHED, prompt, reattach ok.
         let (engine, id, dir) = self::engine("bounded-detach");
-        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         engine.detach_bounded_attach(&id, sub.sub_id);
         assert_eq!(engine.bounded_attach_count(&id), 0, "detach removes immediately");
         assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::DETACHED);
@@ -14896,7 +15017,7 @@ mod start_wait_tests {
             stream: Stream::Stdout,
             data: b"again\n",
         });
-        let (_, _, sub2) = engine.attach_bounded(&id, 4).unwrap();
+        let (_, _, sub2) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         engine.on_event(Event::Output {
             id: &id,
             stream: Stream::Stdout,
@@ -14920,10 +15041,10 @@ mod start_wait_tests {
         let (engine, id, dir) = engine("bounded-budget");
         let mut subs = Vec::new();
         for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS {
-            subs.push(engine.attach_bounded(&id, 1).unwrap().2);
+            subs.push(engine.attach_bounded_with_capacity(&id, 1).unwrap().2);
         }
         assert!(matches!(
-            engine.attach_bounded(&id, 1),
+            engine.attach_bounded_with_capacity(&id, 1),
             Err(Error::Conflict(_))
         ));
         for sub in &subs {
@@ -14932,7 +15053,7 @@ mod start_wait_tests {
         assert_eq!(engine.bounded_attach_count(&id), 0);
         drop(subs);
         // Oversize: one 3xMAX event becomes three MAX pieces.
-        let (_, _, sub) = engine.attach_bounded(&id, 4).unwrap();
+        let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         let big = vec![b'x'; kiri_proto::MAX_OUTPUT_CHUNK * 3];
         engine.on_event(Event::Output {
             id: &id,
@@ -14944,6 +15065,168 @@ mod start_wait_tests {
         assert!(pieces.iter().all(|p| p.len() == kiri_proto::MAX_OUTPUT_CHUNK));
         assert_eq!(pieces.concat(), big);
         assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::UNKNOWN);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.1: admission is by lifetime permit, not by live Engine
+    /// registrations — detaching (or overflowing) a subscription
+    /// does not free its slot until the subscription itself is gone.
+    #[test]
+    fn permits_are_global_and_released_exactly_once() {
+        let (engine, id, dir) = engine("permit-boundary");
+        let mut subs = Vec::new();
+        for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS {
+            subs.push(engine.attach_bounded(&id).unwrap().2);
+        }
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        assert_eq!(engine.bounded_attach_count(&id), 16);
+        assert!(matches!(
+            engine.attach_bounded(&id),
+            Err(Error::Conflict(_))
+        ));
+        // Detach removes the registration but the permit stays held
+        // while the subscription object (in production: also the
+        // workers and runner) lives.
+        let first = subs.remove(0);
+        engine.detach_bounded_attach(&id, first.sub_id);
+        assert_eq!(engine.bounded_attach_count(&id), 15);
+        assert_eq!(
+            engine.bounded_attach_permits_held(),
+            16,
+            "detach alone must not free the admission slot"
+        );
+        drop(first);
+        assert_eq!(engine.bounded_attach_permits_held(), 15);
+        subs.push(engine.attach_bounded(&id).unwrap().2);
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        drop(subs);
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.1: overflow removes the Engine registration immediately
+    /// but must not release the admission permit — in production the
+    /// relay/runner clones keep it until teardown completes; here
+    /// the subscription's own permit proves the separation.
+    #[test]
+    fn permit_survives_overflow_until_session_gone() {
+        let (engine, id, dir) = engine("permit-overflow");
+        let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 2).unwrap();
+        for n in 0..5 {
+            engine.on_event(Event::Output {
+                id: &id,
+                stream: Stream::Stdout,
+                data: format!("x{n}\n").as_bytes(),
+            });
+        }
+        assert_eq!(engine.bounded_attach_count(&id), 0, "overflow unregisters");
+        assert_eq!(
+            engine.bounded_attach_permits_held(),
+            1,
+            "but the admission slot is still held"
+        );
+        let mut rest = Vec::new();
+        for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS - 1 {
+            rest.push(engine.attach_bounded(&id).unwrap().2);
+        }
+        assert!(matches!(
+            engine.attach_bounded(&id),
+            Err(Error::Conflict(_))
+        ));
+        drop(sub);
+        assert_eq!(engine.bounded_attach_permits_held(), 15);
+        rest.push(engine.attach_bounded(&id).unwrap().2);
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        drop(rest);
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.1: failed creations and repeated cycles never leak.
+    #[test]
+    fn permit_cycles_and_failures_do_not_leak() {
+        let (engine, id, dir) = engine("permit-cycles");
+        assert!(engine.attach_bounded("no-such-container").is_err());
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
+        for _ in 0..40 {
+            let (_, _, sub) = engine.attach_bounded(&id).unwrap();
+            assert_eq!(engine.bounded_attach_permits_held(), 1);
+            engine.detach_bounded_attach(&id, sub.sub_id);
+            drop(sub);
+            assert_eq!(engine.bounded_attach_permits_held(), 0);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.1: concurrent admission never exceeds the limit.
+    #[test]
+    fn concurrent_admission_never_exceeds_limit() {
+        let (engine, id, dir) = engine("permit-concurrent");
+        let successes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let engine = engine.clone();
+            let id = id.clone();
+            let successes = successes.clone();
+            handles.push(std::thread::spawn(move || {
+                if let Ok((_, _, sub)) = engine.attach_bounded(&id) {
+                    successes.lock().unwrap().push(sub);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(successes.lock().unwrap().len(), 16);
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        drop(successes.lock().unwrap().drain(..).collect::<Vec<_>>());
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.1: the limit is global across containers, not per container.
+    #[test]
+    fn permit_limit_is_global_across_containers() {
+        let (engine, id_a, dir) = engine("permit-global");
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:cfg".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let id_b = engine.create(Some("permit-global-b".into()), spec, &image).unwrap();
+        let mut subs = Vec::new();
+        for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS {
+            subs.push(engine.attach_bounded(&id_a).unwrap().2);
+        }
+        assert!(
+            matches!(engine.attach_bounded(&id_b), Err(Error::Conflict(_))),
+            "container B shares container A's budget"
+        );
+        drop(subs.remove(0));
+        let _b = engine.attach_bounded(&id_b).unwrap().2;
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        drop(subs);
+        drop(_b);
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
