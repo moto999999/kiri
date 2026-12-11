@@ -1454,10 +1454,50 @@ impl Drop for AttachPermit {
     }
 }
 
+/// Monotonic allocator for bounded attach subscription IDs
+/// (M2.10.2). IDs are unique across all containers for the
+/// Engine's lifetime and are never reused: removing a
+/// registration does not return its ID to the pool. That is
+/// what makes the deliberately redundant, idempotent detach
+/// calls (relay worker, runner, cancellation guard) safe — a
+/// delayed detach from an ended session names only its own
+/// dead ID and can never match a newer session's subscription.
+/// Allocation is a checked CAS loop: at exhaustion
+/// (`u64::MAX` reached) it returns `None` rather than wrapping
+/// onto a previously issued ID. Gaps are harmless.
+#[derive(Debug)]
+struct AttachSubIds(std::sync::atomic::AtomicU64);
+
+impl AttachSubIds {
+    fn new() -> Self {
+        AttachSubIds(std::sync::atomic::AtomicU64::new(0))
+    }
+
+    /// The next never-reused ID, or `None` when the sequence is
+    /// exhausted. Lock-free; never blocks and never wraps.
+    fn allocate(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.0.load(Ordering::Acquire);
+        loop {
+            // `None` once `cur` is `u64::MAX`: exhausted; the
+            // counter stays put instead of wrapping to 0.
+            let next = cur.checked_add(1)?;
+            match self.0.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                // `cur` is ours alone now: no other allocation
+                // can ever hand it out.
+                Ok(_) => return Some(cur),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
 /// One bounded attach subscriber registered on a container.
 #[derive(Debug)]
 struct BoundedAttachSub {
-    /// Unique within the container (max existing + 1 at subscribe).
+    /// Unique across all containers for the Engine's lifetime,
+    /// never reused (see `AttachSubIds`): a stale detach for an
+    /// older session can therefore never match this subscription.
     id: u64,
     tx: SyncSender<(Stream, Vec<u8>)>,
     /// Why this subscription ended ([`attach_end`]); shared with the
@@ -1516,7 +1556,9 @@ fn finish_bounded_attached(subs: &mut Vec<BoundedAttachSub>, code: u8) {
 /// Engine-side sender; [`Engine::detach_bounded_attach`] removes it
 /// immediately instead of waiting for further output.
 pub struct AttachSubscription {
-    /// Detach handle: unique within the container.
+    /// Detach handle: unique across all containers for the Engine's
+    /// lifetime and never reused, so a delayed detach from an ended
+    /// session can never remove a newer subscription (M2.10.2).
     pub sub_id: u64,
     pub receiver: Receiver<(Stream, Vec<u8>)>,
     /// Why the subscription ended ([`attach_end`]), shared with the
@@ -2566,6 +2608,11 @@ pub struct Engine {
     /// command workers, runner teardown — not merely while its
     /// Engine registration exists. See `AttachPermit`.
     bounded_attach_permits: Arc<std::sync::atomic::AtomicUsize>,
+    /// Subscription-ID allocator for bounded attaches (M2.10.2):
+    /// Engine-owned and monotonic, so IDs are unique across
+    /// containers and never reused for the Engine's lifetime.
+    /// Removing a container never resets it.
+    bounded_attach_sub_ids: AttachSubIds,
     state: Mutex<State>,
     changed: Condvar,
     /// Serialises sending layers, so two creates of a new image don't send
@@ -2837,6 +2884,7 @@ impl Engine {
             ),
             networks,
             bounded_attach_permits: Arc::default(),
+            bounded_attach_sub_ids: AttachSubIds::new(),
             store,
             state: Mutex::default(),
             changed: Condvar::new(),
@@ -8082,10 +8130,20 @@ impl Engine {
                     .load(std::sync::atomic::Ordering::Acquire)
             ))
         })?;
+        // Allocate the subscription ID from the Engine-lifetime
+        // monotonic allocator (M2.10.2) — never from the currently
+        // registered set, whose emptiness would reissue a dead
+        // session's ID and let its late detach remove a newer
+        // session. Failing here drops `permit` (no leak) and
+        // registers nothing. The CAS loop is lock-free, so it
+        // adds no lock-ordering obligation under `st`.
+        let sub_id = self
+            .bounded_attach_sub_ids
+            .allocate()
+            .ok_or_else(|| Error::Conflict("bounded attach subscription IDs exhausted".into()))?;
         let (tx, rx) = mpsc::sync_channel(capacity.max(1));
         let end = Arc::new(std::sync::atomic::AtomicU8::new(attach_end::UNKNOWN));
         let c = st.containers.get_mut(&id).expect("resolved");
-        let sub_id = c.bounded_attached.iter().map(|s| s.id).max().map_or(0, |m| m + 1);
         if c.status != Status::Exited || !c.spec.auto_remove {
             c.bounded_attached.push(BoundedAttachSub {
                 id: sub_id,
@@ -8120,6 +8178,9 @@ impl Engine {
     /// [`attach_end::DETACHED`] unless the subscription already ended
     /// with a more truthful reason. Idempotent; an unknown container
     /// or subscription is a no-op. Never signals or stops the workload.
+    /// Subscription IDs are never reused (M2.10.2), so a delayed
+    /// detach from an ended session can only name its own dead ID
+    /// and cannot match a newer session's subscription.
     pub fn detach_bounded_attach(&self, container_id: &str, sub_id: u64) {
         let mut st = self.lock();
         if let Some(c) = st.containers.get_mut(container_id) {
@@ -15227,6 +15288,208 @@ mod start_wait_tests {
         drop(subs);
         drop(_b);
         assert_eq!(engine.bounded_attach_permits_held(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.2: a delayed cleanup detach from an already-ended session
+    /// must never remove a newer session's subscription. Subscription
+    /// IDs are allocated monotonically for the Engine's lifetime and
+    /// never reused, so session A's stale detach can only ever name
+    /// A's own (long-gone) identity.
+    #[test]
+    fn delayed_detach_after_removal_misses_newer_session() {
+        use std::sync::atomic::Ordering;
+        let (engine, id, dir) = engine("stale-detach-normal");
+        let (_, _, a) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
+        let a_id = a.sub_id;
+        engine.detach_bounded_attach(&id, a_id);
+        assert_eq!(engine.bounded_attach_count(&id), 0, "A unregistered by its own detach");
+        assert_eq!(a.end.load(Ordering::SeqCst), attach_end::DETACHED);
+        // B attaches to the same container after A is gone.
+        let (_, _, b) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
+        assert_ne!(b.sub_id, a_id, "B must not reuse A's subscription ID");
+        assert_eq!(engine.bounded_attach_count(&id), 1);
+        // A's delayed cleanup callback fires now (runner/guard/relay
+        // detach calls are intentionally redundant and idempotent).
+        engine.detach_bounded_attach(&id, a_id);
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            1,
+            "stale detach from A must not remove B"
+        );
+        assert_eq!(
+            b.end.load(Ordering::SeqCst),
+            attach_end::UNKNOWN,
+            "B's end state untouched by A's stale callback"
+        );
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"for-b\n",
+        });
+        assert_eq!(b.receiver.try_recv().unwrap().1, b"for-b\n".to_vec());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.2: same stale-detach hazard via the overflow path — the
+    /// Engine removes A's registration on overflow, B takes its place,
+    /// and A's late cleanup detach must miss B while A's own overflow
+    /// result stays truthful.
+    #[test]
+    fn delayed_detach_after_overflow_misses_newer_session() {
+        use std::sync::atomic::Ordering;
+        let (engine, id, dir) = engine("stale-detach-overflow");
+        let (_, _, a) = engine.attach_bounded_with_capacity(&id, 2).unwrap();
+        let a_id = a.sub_id;
+        for n in 0..5 {
+            engine.on_event(Event::Output {
+                id: &id,
+                stream: Stream::Stdout,
+                data: format!("x{n}\n").as_bytes(),
+            });
+        }
+        assert_eq!(engine.bounded_attach_count(&id), 0, "overflow unregistered A");
+        assert_eq!(a.end.load(Ordering::SeqCst), attach_end::OVERFLOW);
+        let (_, _, b) = engine.attach_bounded_with_capacity(&id, 64).unwrap();
+        assert_ne!(b.sub_id, a_id, "B must not reuse A's subscription ID");
+        engine.detach_bounded_attach(&id, a_id);
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            1,
+            "stale detach from overflowed A must not remove B"
+        );
+        assert_eq!(b.end.load(Ordering::SeqCst), attach_end::UNKNOWN);
+        assert_eq!(
+            a.end.load(Ordering::SeqCst),
+            attach_end::OVERFLOW,
+            "A's overflow result remains truthful"
+        );
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"later\n",
+        });
+        assert_eq!(b.receiver.try_recv().unwrap().1, b"later\n".to_vec());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.2: subscription IDs are unique across containers and
+    /// are never recycled after their registrations are removed.
+    #[test]
+    fn bounded_attach_sub_ids_never_recycled_across_containers() {
+        let (engine, id_a, dir) = engine("subid-global");
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:cfg".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let id_b = engine.create(Some("subid-global-b".into()), spec, &image).unwrap();
+        let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for round in 0..3 {
+            let (_, _, sa) = engine.attach_bounded(&id_a).unwrap();
+            let (_, _, sb) = engine.attach_bounded(&id_b).unwrap();
+            assert_ne!(sa.sub_id, sb.sub_id, "round {round}: A/B IDs collide");
+            assert!(seen.insert(sa.sub_id), "round {round}: A ID {} recycled", sa.sub_id);
+            assert!(seen.insert(sb.sub_id), "round {round}: B ID {} recycled", sb.sub_id);
+            engine.detach_bounded_attach(&id_a, sa.sub_id);
+            engine.detach_bounded_attach(&id_b, sb.sub_id);
+            drop(sa);
+            drop(sb);
+            assert_eq!(engine.bounded_attach_permits_held(), 0, "round {round}");
+        }
+        assert_eq!(seen.len(), 6);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.2: concurrent attaches receive distinct IDs, while the
+    /// global 16-session admission limit is unchanged.
+    #[test]
+    fn concurrent_attach_allocates_distinct_sub_ids() {
+        let (engine, id, dir) = engine("subid-concurrent");
+        let successes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            let engine = engine.clone();
+            let id = id.clone();
+            let successes = successes.clone();
+            handles.push(std::thread::spawn(move || {
+                if let Ok((_, _, sub)) = engine.attach_bounded(&id) {
+                    successes.lock().unwrap().push(sub);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let mut guard = successes.lock().unwrap();
+        assert_eq!(guard.len(), 16, "admission limit unchanged");
+        let ids: std::collections::HashSet<u64> = guard.iter().map(|s| s.sub_id).collect();
+        assert_eq!(ids.len(), guard.len(), "every admitted session got a distinct ID");
+        assert_eq!(engine.bounded_attach_permits_held(), 16);
+        guard.clear();
+        drop(guard);
+        assert_eq!(engine.bounded_attach_permits_held(), 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// M2.10.2: the allocator exhausts cleanly at `u64::MAX` — it
+    /// fails instead of wrapping onto a previously issued ID.
+    #[test]
+    fn attach_sub_ids_exhaustion_never_wraps() {
+        use std::sync::atomic::Ordering;
+        let ids = AttachSubIds::new();
+        assert_eq!(ids.allocate(), Some(0));
+        assert_eq!(ids.allocate(), Some(1));
+        ids.0.store(u64::MAX - 1, Ordering::SeqCst);
+        assert_eq!(ids.allocate(), Some(u64::MAX - 1));
+        assert_eq!(ids.allocate(), None, "exhausted, not wrapped");
+        assert_eq!(ids.0.load(Ordering::SeqCst), u64::MAX, "counter did not wrap to 0");
+        assert_eq!(ids.allocate(), None, "stays exhausted");
+    }
+
+    /// M2.10.2: ID exhaustion fails attach creation cleanly — no
+    /// permit leak, no registration change, existing sessions intact.
+    #[test]
+    fn bounded_attach_id_exhaustion_fails_cleanly() {
+        use std::sync::atomic::Ordering;
+        let (engine, id, dir) = engine("subid-exhausted");
+        let (_, _, live) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
+        engine.bounded_attach_sub_ids.0.store(u64::MAX, Ordering::SeqCst);
+        assert!(
+            matches!(engine.attach_bounded(&id), Err(Error::Conflict(ref m)) if m.contains("exhausted")),
+            "exhaustion must fail with an exhausted-IDs Conflict, never a wrapped ID"
+        );
+        assert_eq!(
+            engine.bounded_attach_permits_held(),
+            1,
+            "failed allocation must not leak or steal a permit"
+        );
+        assert_eq!(engine.bounded_attach_count(&id), 1, "no registration added or removed");
+        engine.on_event(Event::Output {
+            id: &id,
+            stream: Stream::Stdout,
+            data: b"still-live\n",
+        });
+        assert_eq!(live.receiver.try_recv().unwrap().1, b"still-live\n".to_vec());
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
