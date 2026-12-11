@@ -441,6 +441,63 @@ pub(crate) struct PodSandboxRecord {
     /// pre-M2.4 `sandboxes.json` records loadable as `Unknown`.
     #[serde(default)]
     pub(crate) cni: CniAttachmentRecord,
+    /// Pod overhead resources from the sandbox config (M2.6c): kubelet
+    /// always populates this (empty when the pod has no overhead).
+    /// Recorded for honest status reporting; not applied to a pod
+    /// cgroup (none exists — risks.md R10, same stance as
+    /// `cgroup_parent`). `#[serde(default)]` keeps pre-M2.6c records
+    /// loadable as `None`.
+    #[serde(default)]
+    pub(crate) overhead: Option<SandboxResourcesRecord>,
+    /// Sum-of-containers sandbox resources from the sandbox config
+    /// (M2.6c), recorded likewise. Workload containers carry (and
+    /// enforce) their individual limits at CreateContainer.
+    #[serde(default)]
+    pub(crate) resources: Option<SandboxResourcesRecord>,
+    /// Sandbox security-context mappings applied to the pause Spec
+    /// (M2.6c), recorded so `CreateContainer`'s repeated
+    /// `sandbox_config` can be validated against the durable record
+    /// exactly (privileged/readonly_rootfs as bools, `run_as` as the
+    /// rendered `user[:group]` spec user, supplemental groups as
+    /// gids, seccomp/AppArmor Unconfined as security_opt entries).
+    /// `#[serde(default)]` keeps pre-M2.6c records loadable (empty).
+    #[serde(default)]
+    pub(crate) privileged: bool,
+    #[serde(default)]
+    pub(crate) readonly_rootfs: bool,
+    #[serde(default)]
+    pub(crate) run_as: String,
+    #[serde(default)]
+    pub(crate) supplemental_groups: Vec<i64>,
+    #[serde(default)]
+    pub(crate) security_opt: Vec<String>,
+}
+
+/// The mappable subset of CRI `LinuxContainerResources` as carried by
+/// sandbox overhead/resources (M2.6c). Unsupported sub-fields
+/// (hugepages, unified, oom_score_adj, cpusets) are rejected at
+/// validation, mirroring the workload-container policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SandboxResourcesRecord {
+    pub(crate) cpu_shares: i64,
+    pub(crate) cpu_quota: i64,
+    pub(crate) cpu_period: i64,
+    pub(crate) memory_limit_in_bytes: i64,
+    pub(crate) memory_swap_limit_in_bytes: i64,
+}
+
+impl SandboxResourcesRecord {
+    /// Compact honest rendering for verbose status info.
+    pub(crate) fn describe(&self) -> String {
+        format!(
+            "cpu_shares={} cpu_quota={} cpu_period={} memory_limit_in_bytes={} memory_swap_limit_in_bytes={}",
+            self.cpu_shares,
+            self.cpu_quota,
+            self.cpu_period,
+            self.memory_limit_in_bytes,
+            self.memory_swap_limit_in_bytes
+        )
+    }
 }
 
 impl PodSandboxRecord {
@@ -1361,6 +1418,13 @@ mod tests {
             }),
             workload_containers: vec![container_record("container-1")],
             cni: CniAttachmentRecord::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
         }
     }
 

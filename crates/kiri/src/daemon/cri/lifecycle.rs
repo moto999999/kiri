@@ -29,10 +29,17 @@
 //!
 //! Unsupported settings are **rejected**, never silently ignored
 //! (`rpc-coverage.md` M2.3): Windows config, pid/ipc CONTAINER/TARGET,
-//! network CONTAINER/TARGET, `target_id`, `userns_options`, non-default
-//! security_context content, non-empty sysctls, non-empty
-//! overhead/resources. `cgroup_parent` is **recorded, never applied**
-//! (design §3.7, risks.md R10 — no per-pod cgroup exists yet).
+//! network CONTAINER/TARGET, `target_id`, `userns_options`, SELinux
+//! options, Localhost seccomp/AppArmor profiles, non-empty sysctls,
+//! and unmappable overhead/resources sub-fields (hugepages, unified,
+//! oom_score_adj, cpusets). `cgroup_parent` and sandbox
+//! overhead/resources are **recorded, never applied to a pod cgroup**
+//! (design §3.7, risks.md R10 — no per-pod cgroup exists yet; workload
+//! containers enforce their own limits). Sandbox resources are
+//! accepted since M2.6c because kubelet populates them on *every* pod;
+//! the mappable security_context subset (privileged, readonly_rootfs,
+//! run_as_user/group, supplemental_groups, seccomp/AppArmor
+//! RuntimeDefault/Unconfined) is applied to the pause Spec.
 //!
 //! The pause is created with IPC shareable (`IpcMode: "shareable"`) so a
 //! workload container in IPC POD can join its IPC namespace at M2.3c; the
@@ -52,11 +59,12 @@ use std::collections::BTreeMap;
 use tonic::{Response, Status};
 
 use crate::daemon::cri::cni::{CniError, CniRequest, SelectedNetwork};
+use crate::daemon::cri::generated::runtime_v1::security_profile::ProfileType;
 use crate::daemon::cri::generated::runtime_v1::*;
 use crate::daemon::cri::pod::{
     CniAttachmentRecord, CniAttachmentState, DnsConfigRecord, NamespaceOptionsRecord, OWNER_LABEL,
-    OWNER_POD_SANDBOX, PodSandboxRecord, PortMappingRecord, RecordState, SANDBOX_LABEL, StoreError,
-    new_cri_id, unix_ns,
+    OWNER_POD_SANDBOX, PodSandboxRecord, PortMappingRecord, RecordState, SANDBOX_LABEL,
+    SandboxResourcesRecord, StoreError, new_cri_id, unix_ns,
 };
 use crate::daemon::engine::{Error as EngineError, RestartPolicy, Spec, Status as EngineStatus};
 
@@ -77,6 +85,20 @@ struct ValidatedConfig {
     /// True when the pod network namespace is NODE (hostNetwork sandbox).
     host_network: bool,
     namespace_options: NamespaceOptionsRecord,
+    /// Sandbox overhead/resources (M2.6c): validated + recorded, never
+    /// applied to a pod cgroup (none exists).
+    overhead: Option<SandboxResourcesRecord>,
+    resources: Option<SandboxResourcesRecord>,
+    /// Pause-Spec security mappings from the sandbox security context
+    /// (M2.6c): privileged/readonly_rootfs/user apply to the pause
+    /// container directly; supplemental groups become host_opts
+    /// GroupAdd; seccomp/AppArmor Unconfined become security_opt
+    /// entries (RuntimeDefault is Kiri's default, as for workloads).
+    privileged: bool,
+    readonly_rootfs: bool,
+    user: String,
+    supplemental_groups: Vec<i64>,
+    security_opt: Vec<String>,
 }
 
 /// What the create/start closure returns — either a successful Engine ID
@@ -85,6 +107,71 @@ struct ValidatedConfig {
 enum CreationOutcome {
     Created(String),
     Failed(Status),
+}
+
+/// Validates one sandbox overhead/resources value with the same field
+/// policy as workload container resources (containers.rs): hugepages,
+/// unified, oom_score_adj and cpusets are rejected honestly; CPU
+/// quota/period and memory/swap consistency are InvalidArgument. The
+/// mappable subset is recorded (never applied to a pod cgroup).
+pub(crate) fn validate_sandbox_resources(
+    r: &LinuxContainerResources,
+) -> Result<SandboxResourcesRecord, Status> {
+    if !r.hugepage_limits.is_empty() {
+        return Err(Status::unimplemented(
+            "sandbox hugepage limits are not supported",
+        ));
+    }
+    if !r.unified.is_empty() {
+        return Err(Status::unimplemented(
+            "sandbox unified cgroup v2 resources are not supported",
+        ));
+    }
+    if r.oom_score_adj != 0 {
+        return Err(Status::unimplemented(
+            "sandbox oom_score_adj is not supported",
+        ));
+    }
+    if !r.cpuset_cpus.trim().is_empty() || !r.cpuset_mems.trim().is_empty() {
+        return Err(Status::unimplemented(
+            "sandbox cpuset_cpus/cpuset_mems are not supported",
+        ));
+    }
+    if r.cpu_quota > 0 {
+        if r.cpu_period <= 0 {
+            return Err(Status::invalid_argument(
+                "sandbox cpu_quota requires a positive cpu_period",
+            ));
+        }
+        if !(1_000..=1_000_000).contains(&r.cpu_period) {
+            return Err(Status::invalid_argument(
+                "sandbox cpu_period must be between 1ms and 1s",
+            ));
+        }
+    } else if r.cpu_period > 0 {
+        return Err(Status::invalid_argument(
+            "sandbox cpu_period without cpu_quota is not supported",
+        ));
+    }
+    if r.memory_swap_limit_in_bytes > 0 {
+        if r.memory_limit_in_bytes <= 0 {
+            return Err(Status::invalid_argument(
+                "sandbox memory_swap_limit_in_bytes requires a memory_limit_in_bytes",
+            ));
+        }
+        if r.memory_swap_limit_in_bytes < r.memory_limit_in_bytes {
+            return Err(Status::invalid_argument(
+                "sandbox memory_swap_limit_in_bytes must be >= memory_limit_in_bytes",
+            ));
+        }
+    }
+    Ok(SandboxResourcesRecord {
+        cpu_shares: r.cpu_shares,
+        cpu_quota: r.cpu_quota,
+        cpu_period: r.cpu_period,
+        memory_limit_in_bytes: r.memory_limit_in_bytes,
+        memory_swap_limit_in_bytes: r.memory_swap_limit_in_bytes,
+    })
 }
 
 /// Rejects or preserves every part of a `PodSandboxConfig` beyond what
@@ -130,12 +217,21 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         ));
     }
 
-    // overhead / resources — design-only at M2.3; rejected.
-    if linux.is_some_and(|l| l.overhead.is_some() || l.resources.is_some()) {
-        return Err(Status::unimplemented(
-            "sandbox overhead/resources are not applied at M2.3b (design question, risks.md R10)",
-        ));
-    }
+    // overhead / resources (M2.6c): kubelet populates both on EVERY pod
+    // (`applySandboxResources`: resources = pod CPU/mem limits+shares,
+    // overhead = empty struct without a RuntimeClass overhead), so
+    // rejecting them breaks all real workloads (found in-VM: CoreDNS
+    // FailedCreatePodSandBox Unimplemented). Validate the mappable
+    // subset, record durably, never apply to a pod cgroup (none
+    // exists — risks.md R10); status reports them as recorded-only.
+    let overhead = match linux.and_then(|l| l.overhead.as_ref()) {
+        Some(r) => Some(validate_sandbox_resources(r)?),
+        None => None,
+    };
+    let resources = match linux.and_then(|l| l.resources.as_ref()) {
+        Some(r) => Some(validate_sandbox_resources(r)?),
+        None => None,
+    };
 
     let mut host_network = false;
     let mut namespace_options = NamespaceOptionsRecord {
@@ -143,32 +239,83 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         pid: 0,
         ipc: 0,
     };
+    // Sandbox security-context mappings onto the pause Spec (M2.6c).
+    // Kubelet populates this context on every pod (forced RuntimeDefault
+    // seccomp, namespace options, and pod securityContext runAs/fsGroup
+    // when set), so the mappable subset is applied to the pause exactly
+    // as the workload path applies it to workloads; the rest stays
+    // rejected, never silently ignored.
+    let mut sb_privileged = false;
+    let mut sb_readonly_rootfs = false;
+    let mut sb_user = String::new();
+    let mut sb_supplemental_groups: Vec<i64> = Vec::new();
+    let mut sb_security_opt: Vec<String> = Vec::new();
 
     if let Some(linux_ctx) = linux {
         if let Some(sc) = linux_ctx.security_context.as_ref() {
-            // Everything in security_context except namespace_options is
-            // rejected — we do not apply it, and silently ignoring it
-            // would be dishonest.
-            //
-            // `seccomp_profile_path` is deprecated upstream (the modern
-            // field is `seccomp`); it is still rejected honestly — a
-            // legacy config that sets it must not sail through validation.
+            // Still rejected honestly: SELinux options (no per-container
+            // process label from CRI), the deprecated seccomp profile
+            // path, and a non-default supplemental-groups policy.
             #[allow(deprecated)]
             let seccomp_profile_path_used = !sc.seccomp_profile_path.trim().is_empty();
             if sc.selinux_options.is_some()
                 || seccomp_profile_path_used
-                || sc.run_as_user.is_some()
-                || sc.run_as_group.is_some()
-                || sc.readonly_rootfs
-                || !sc.supplemental_groups.is_empty()
                 || sc.supplemental_groups_policy != 0
-                || sc.privileged
-                || sc.seccomp.is_some()
-                || sc.apparmor.is_some()
             {
                 return Err(Status::unimplemented(
-                    "security_context content (selinux_options, run_as_user/group, readonly_rootfs, supplemental_groups, supplemental_groups_policy, privileged, seccomp/apparmor/seccomp_profile_path) is not applied at M2.3b",
+                    "security_context content (selinux_options, supplemental_groups_policy, seccomp_profile_path) is not applied at M2.3b",
                 ));
+            }
+            if sc.run_as_group.is_some() && sc.run_as_user.is_none() {
+                return Err(Status::invalid_argument(
+                    "run_as_group must be specified together with run_as_user",
+                ));
+            }
+            sb_privileged = sc.privileged;
+            sb_readonly_rootfs = sc.readonly_rootfs;
+            if let Some(u) = sc.run_as_user.as_ref() {
+                sb_user = u.value.to_string();
+            }
+            if let Some(g) = sc.run_as_group.as_ref() {
+                let group = g.value.to_string();
+                sb_user = if sb_user.is_empty() {
+                    group
+                } else {
+                    format!("{sb_user}:{group}")
+                };
+            }
+            sb_supplemental_groups = sc.supplemental_groups.clone();
+            if let Some(seccomp) = sc.seccomp.as_ref() {
+                match ProfileType::try_from(seccomp.profile_type).ok() {
+                    Some(ProfileType::RuntimeDefault) => {}
+                    Some(ProfileType::Unconfined) => {
+                        sb_security_opt.push("seccomp=unconfined".to_string());
+                    }
+                    Some(ProfileType::Localhost) => {
+                        return Err(Status::unimplemented(
+                            "seccomp Localhost profiles are not supported at M2.3b",
+                        ));
+                    }
+                    None => {
+                        return Err(Status::invalid_argument("unknown seccomp profile_type"));
+                    }
+                }
+            }
+            if let Some(apparmor) = sc.apparmor.as_ref() {
+                match ProfileType::try_from(apparmor.profile_type).ok() {
+                    Some(ProfileType::RuntimeDefault) => {}
+                    Some(ProfileType::Unconfined) => {
+                        sb_security_opt.push("apparmor=unconfined".to_string());
+                    }
+                    Some(ProfileType::Localhost) => {
+                        return Err(Status::unimplemented(
+                            "apparmor Localhost profiles are not supported at M2.3b",
+                        ));
+                    }
+                    None => {
+                        return Err(Status::invalid_argument("unknown apparmor profile_type"));
+                    }
+                }
             }
             if let Some(ns) = sc.namespace_options.as_ref() {
                 if !ns.target_id.trim().is_empty() {
@@ -337,6 +484,13 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         cgroup_parent,
         host_network,
         namespace_options,
+        overhead,
+        resources,
+        privileged: sb_privileged,
+        readonly_rootfs: sb_readonly_rootfs,
+        user: sb_user,
+        supplemental_groups: sb_supplemental_groups,
+        security_opt: sb_security_opt,
     })
 }
 
@@ -429,6 +583,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             } else {
                 CniAttachmentRecord::pending()
             },
+            overhead: validated.overhead,
+            resources: validated.resources,
+            privileged: validated.privileged,
+            readonly_rootfs: validated.readonly_rootfs,
+            run_as: validated.user.clone(),
+            supplemental_groups: validated.supplemental_groups.clone(),
+            security_opt: validated.security_opt.clone(),
         };
 
         // 5. Hold the per-sandbox lock for the whole RPC. The ID is
@@ -463,6 +624,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let sandbox_id_for_engine = sandbox_id.clone();
         let host_network = validated.host_network;
         let hostname = validated.hostname.clone();
+        // Sandbox security-context mappings for the pause Spec (M2.6c).
+        let sb_privileged = validated.privileged;
+        let sb_readonly_rootfs = validated.readonly_rootfs;
+        let sb_user = validated.user.clone();
+        let sb_supplemental_groups = validated.supplemental_groups.clone();
+        let sb_security_opt = validated.security_opt.clone();
         // DNS config — translated into the list fields the Engine turns
         // into `--dns` / `--dns-search` / `--dns-option` opts, which
         // kiri-init renders into the pause's /etc/resolv.conf. The CRI
@@ -494,7 +661,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 cmd: image.image().config.cmd.clone(),
                 env: image.image().config.env.clone(),
                 cwd: image.image().config.working_dir.clone(),
-                user: image.image().config.user.clone(),
+                // Sandbox run_as_user/group (M2.6c) wins over the image
+                // user when kubelet set one on the sandbox context.
+                user: if sb_user.is_empty() {
+                    image.image().config.user.clone()
+                } else {
+                    sb_user.clone()
+                },
                 auto_remove: false,
                 network_mode: if host_network {
                     "host".into()
@@ -529,13 +702,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 mount_request: serde_json::Value::Null,
                 volumes: Vec::new(),
                 anon_volumes: Vec::new(),
-                privileged: false,
+                privileged: sb_privileged,
                 limits: crate::daemon::engine::Limits::default(),
                 caps: 0,
                 cap_add: Vec::new(),
                 cap_drop: Vec::new(),
-                security_opt: Vec::new(),
-                readonly_rootfs: false,
+                security_opt: sb_security_opt.clone(),
+                readonly_rootfs: sb_readonly_rootfs,
                 stop_signal: None,
                 stop_timeout: None,
                 healthcheck: None,
@@ -567,7 +740,18 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 // `IpcMode: "shareable"`. The pause stays effectively bare —
                 // it shares no network, PID or mount namespace with its
                 // workloads; only IPC is shareable.
-                host_opts: serde_json::json!({ "IpcMode": "shareable" }),
+                host_opts: {
+                    let mut opts = serde_json::json!({ "IpcMode": "shareable" });
+                    if !sb_supplemental_groups.is_empty() {
+                        opts["GroupAdd"] = serde_json::json!(
+                            sb_supplemental_groups
+                                .iter()
+                                .map(|g| g.to_string())
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    opts
+                },
                 volumes_from: Vec::new(),
                 pid_mode: String::new(),
                 wsl_distro: None,
@@ -1382,6 +1566,20 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     format!("{} (recorded, never applied)", record.cgroup_parent),
                 );
             }
+            // Sandbox overhead/resources (M2.6c): recorded-only honesty,
+            // same stance as cgroup_parent (no pod cgroup exists).
+            if let Some(overhead) = &record.overhead {
+                info.insert(
+                    "overhead".to_string(),
+                    format!("{} (recorded, never applied)", overhead.describe()),
+                );
+            }
+            if let Some(resources) = &record.resources {
+                info.insert(
+                    "resources".to_string(),
+                    format!("{} (recorded, never applied)", resources.describe()),
+                );
+            }
             info
         } else {
             std::collections::HashMap::new()
@@ -1907,6 +2105,13 @@ mod tests {
                 primary_ip: Some("10.42.0.5".into()),
                 ..CniAttachmentRecord::default()
             },
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
         }
     }
 
@@ -3417,10 +3622,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented, "sysctls");
 
-        // Overhead.
+        // Sandbox resources with an unmappable sub-field (cpuset):
+        // rejected honestly (M2.6c accepts the mappable subset).
         let mut overhead_config = valid_config();
         overhead_config.linux = Some(LinuxPodSandboxConfig {
-            overhead: Some(LinuxContainerResources {
+            resources: Some(LinuxContainerResources {
+                cpuset_cpus: "0-1".into(),
                 ..LinuxContainerResources::default()
             }),
             ..LinuxPodSandboxConfig::default()
@@ -3432,7 +3639,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "overhead");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "resources cpuset");
 
         // selinux_options.
         let mut selinux_config = valid_config();
@@ -3454,11 +3661,15 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented, "selinux");
 
-        // readonly_rootfs.
+        // seccomp Localhost profile (RuntimeDefault/Unconfined are
+        // accepted since M2.6c; Localhost stays rejected).
         let mut ro_config = valid_config();
         ro_config.linux = Some(LinuxPodSandboxConfig {
             security_context: Some(LinuxSandboxSecurityContext {
-                readonly_rootfs: true,
+                seccomp: Some(SecurityProfile {
+                    profile_type: ProfileType::Localhost as i32,
+                    localhost_ref: "profiles/a.json".into(),
+                }),
                 ..LinuxSandboxSecurityContext::default()
             }),
             ..LinuxPodSandboxConfig::default()
@@ -3470,7 +3681,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "readonly_rootfs");
+        assert_eq!(err.code(), tonic::Code::Unimplemented, "seccomp localhost");
 
         // userns_options.
         let mut userns_config = valid_config();
@@ -3581,6 +3792,99 @@ mod tests {
         // Nothing was created.
         assert!(engine.each(|_| Some(())).is_empty());
         assert!(svc.pod_store().lock().unwrap().list().is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.6c: the exact sandbox config shape kubelet v1.37 sends for
+    /// every pod (applySandboxResources overhead/resources + forced
+    /// RuntimeDefault seccomp + namespace options + pod
+    /// runAs/fsGroup) must be accepted: resources recorded durably,
+    /// security mappings applied to the pause Spec. Regression for the
+    /// in-VM CoreDNS FailedCreatePodSandBox Unimplemented failure.
+    #[tokio::test]
+    async fn creation_accepts_kubelet_sandbox_resources_and_security_context() {
+        let root = fixture_root("kubelet-sandbox-resources");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.linux = Some(LinuxPodSandboxConfig {
+            overhead: Some(LinuxContainerResources::default()),
+            resources: Some(LinuxContainerResources {
+                cpu_shares: 2048,
+                cpu_quota: 400_000,
+                cpu_period: 100_000,
+                memory_limit_in_bytes: 268_435_456,
+                ..LinuxContainerResources::default()
+            }),
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Pod as i32,
+                    pid: NamespaceMode::Pod as i32,
+                    ipc: NamespaceMode::Pod as i32,
+                    ..NamespaceOption::default()
+                }),
+                run_as_user: Some(Int64Value { value: 65534 }),
+                supplemental_groups: vec![1234],
+                seccomp: Some(SecurityProfile {
+                    profile_type: ProfileType::RuntimeDefault as i32,
+                    ..SecurityProfile::default()
+                }),
+                ..LinuxSandboxSecurityContext::default()
+            }),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let sandbox_id = resp.get_ref().pod_sandbox_id.clone();
+        let rec = record_of(&svc, &sandbox_id);
+        assert_eq!(rec.state, RecordState::Ready);
+        let overhead = rec.overhead.expect("overhead recorded");
+        assert_eq!(overhead.cpu_shares, 0);
+        let resources = rec.resources.expect("resources recorded");
+        assert_eq!(resources.cpu_shares, 2048);
+        assert_eq!(resources.cpu_quota, 400_000);
+        assert_eq!(resources.cpu_period, 100_000);
+        assert_eq!(resources.memory_limit_in_bytes, 268_435_456);
+        assert!(!rec.privileged);
+        assert_eq!(rec.run_as, "65534");
+        assert_eq!(rec.supplemental_groups, vec![1234]);
+        assert!(rec.security_opt.is_empty(), "RuntimeDefault maps to no opt");
+
+        let pause_id = rec.pause_container_id.clone().unwrap();
+        let (user, security_opt, host_opts) = engine
+            .with(&pause_id, |c| {
+                (
+                    c.spec.user.clone(),
+                    c.spec.security_opt.clone(),
+                    c.spec.host_opts.clone(),
+                )
+            })
+            .unwrap();
+        assert_eq!(user, "65534", "sandbox run_as_user applies to the pause");
+        assert!(
+            !security_opt.iter().any(|o| o.contains("seccomp")),
+            "RuntimeDefault seccomp is Kiri's default (no opt): {security_opt:?}"
+        );
+        assert_eq!(
+            host_opts
+                .get("GroupAdd")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len()),
+            Some(1),
+            "supplemental groups become GroupAdd: {host_opts}"
+        );
+        assert_eq!(host_opts["GroupAdd"][0].as_str(), Some("1234"));
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -1981,6 +1981,13 @@ mod tests {
                 exit_code: 0,
             }],
             cni: Default::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
         };
         svc.pod_store.lock().unwrap().add_sandbox(record).unwrap();
 

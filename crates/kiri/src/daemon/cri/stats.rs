@@ -592,6 +592,13 @@ mod tests {
                 ),
             ],
             cni: Default::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
         };
         let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
         pod_store.lock().unwrap().add_sandbox(sandbox).unwrap();

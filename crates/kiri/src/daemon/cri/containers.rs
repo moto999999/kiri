@@ -858,10 +858,13 @@ fn validate_namespace_options(
 ///     userns) == the record's persisted modes;
 ///   - DNS configuration (servers/searches/options) == the record's
 ///     persisted DNS record;
-///   - nothing RunPodSandbox rejected at M2.3b (windows, sysctls,
-///     overhead/resources, security_context beyond namespace_options,
-///     namespace TARGET/userns) — such a repeated config is not the config
-///     that created this sandbox and is a material contradiction.
+///   - sandbox overhead/resources and the applied security_context
+///     subset (privileged, readonly_rootfs, run_as, supplemental
+///     groups, seccomp/AppArmor opts) == the recorded values (M2.6c);
+///   - nothing RunPodSandbox rejected (windows, sysctls, SELinux,
+///     Localhost profiles, namespace TARGET/userns) — such a repeated
+///     config is not the config that created this sandbox and is a
+///     material contradiction.
 ///
 /// The durable record stays the source of truth: the create proceeds with
 /// the record's values, `sandbox_config` is never merged into, persisted
@@ -921,31 +924,104 @@ fn validate_sandbox_config(
             "sandbox_config carries sysctls that RunPodSandbox rejected at M2.3b",
         ));
     }
-    if linux.is_some_and(|l| l.overhead.is_some() || l.resources.is_some()) {
-        return Err(Status::unimplemented(
-            "sandbox_config carries overhead/resources that RunPodSandbox rejected at M2.3b",
-        ));
+    // Sandbox overhead/resources (M2.6c): normalized with the same
+    // validation as RunPodSandbox, then compared exactly to the record.
+    let repeated_overhead = match linux.and_then(|l| l.overhead.as_ref()) {
+        Some(r) => Some(crate::daemon::cri::lifecycle::validate_sandbox_resources(
+            r,
+        )?),
+        None => None,
+    };
+    if repeated_overhead != record.overhead {
+        return Err(err("carries different overhead"));
+    }
+    let repeated_resources = match linux.and_then(|l| l.resources.as_ref()) {
+        Some(r) => Some(crate::daemon::cri::lifecycle::validate_sandbox_resources(
+            r,
+        )?),
+        None => None,
+    };
+    if repeated_resources != record.resources {
+        return Err(err("carries different resources"));
     }
 
-    // security_context content other than namespace_options — rejected at
-    // M2.3b, and not persistable into the durable record.
-    if let Some(sc_content) = linux.and_then(|l| l.security_context.as_ref()) {
+    // security_context: still-rejected content stays rejected; the
+    // applied subset (M2.6c) must match the recorded pause mappings.
+    if let Some(sc) = linux.and_then(|l| l.security_context.as_ref()) {
         #[allow(deprecated)]
-        let seccomp_profile_path_used = !sc_content.seccomp_profile_path.trim().is_empty();
-        if sc_content.selinux_options.is_some()
+        let seccomp_profile_path_used = !sc.seccomp_profile_path.trim().is_empty();
+        if sc.selinux_options.is_some()
             || seccomp_profile_path_used
-            || sc_content.run_as_user.is_some()
-            || sc_content.run_as_group.is_some()
-            || sc_content.readonly_rootfs
-            || !sc_content.supplemental_groups.is_empty()
-            || sc_content.supplemental_groups_policy != 0
-            || sc_content.privileged
-            || sc_content.seccomp.is_some()
-            || sc_content.apparmor.is_some()
+            || sc.supplemental_groups_policy != 0
         {
             return Err(Status::unimplemented(
-                "sandbox_config carries security_context content that RunPodSandbox rejected at M2.3b",
+                "sandbox_config carries security_context content that RunPodSandbox rejected",
             ));
+        }
+        if sc.run_as_group.is_some() && sc.run_as_user.is_none() {
+            return Err(Status::invalid_argument(
+                "sandbox_config run_as_group must be specified together with run_as_user",
+            ));
+        }
+        let mut repeated_user = String::new();
+        if let Some(u) = sc.run_as_user.as_ref() {
+            repeated_user = u.value.to_string();
+        }
+        if let Some(g) = sc.run_as_group.as_ref() {
+            let group = g.value.to_string();
+            repeated_user = if repeated_user.is_empty() {
+                group
+            } else {
+                format!("{repeated_user}:{group}")
+            };
+        }
+        let mut repeated_opt: Vec<String> = Vec::new();
+        if let Some(seccomp) = sc.seccomp.as_ref() {
+            match ProfileType::try_from(seccomp.profile_type).ok() {
+                Some(ProfileType::RuntimeDefault) => {}
+                Some(ProfileType::Unconfined) => {
+                    repeated_opt.push("seccomp=unconfined".to_string());
+                }
+                Some(ProfileType::Localhost) => {
+                    return Err(Status::unimplemented(
+                        "sandbox_config carries a seccomp Localhost profile, which RunPodSandbox rejected",
+                    ));
+                }
+                None => {
+                    return Err(Status::invalid_argument("unknown seccomp profile_type"));
+                }
+            }
+        }
+        if let Some(apparmor) = sc.apparmor.as_ref() {
+            match ProfileType::try_from(apparmor.profile_type).ok() {
+                Some(ProfileType::RuntimeDefault) => {}
+                Some(ProfileType::Unconfined) => {
+                    repeated_opt.push("apparmor=unconfined".to_string());
+                }
+                Some(ProfileType::Localhost) => {
+                    return Err(Status::unimplemented(
+                        "sandbox_config carries an apparmor Localhost profile, which RunPodSandbox rejected",
+                    ));
+                }
+                None => {
+                    return Err(Status::invalid_argument("unknown apparmor profile_type"));
+                }
+            }
+        }
+        if sc.privileged != record.privileged {
+            return Err(err("carries different privileged"));
+        }
+        if sc.readonly_rootfs != record.readonly_rootfs {
+            return Err(err("carries different readonly_rootfs"));
+        }
+        if repeated_user != record.run_as {
+            return Err(err("carries different run_as user/group"));
+        }
+        if sc.supplemental_groups != record.supplemental_groups {
+            return Err(err("carries different supplemental groups"));
+        }
+        if repeated_opt != record.security_opt {
+            return Err(err("carries different seccomp/apparmor opts"));
         }
     }
 
@@ -2537,6 +2613,13 @@ mod tests {
                 primary_ip: Some("10.42.0.5".into()),
                 ..CniAttachmentRecord::default()
             },
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
         }
     }
 
@@ -4059,7 +4142,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
 
-        // overhead riding along (RunPodSandbox rejected it)
+        // overhead riding along (record carries none — mismatch, M2.6c)
         let mut cfg = repeated_config_for(&record_before);
         if let Some(l) = cfg.linux.as_mut() {
             l.overhead = Some(LinuxContainerResources::default());
@@ -4072,10 +4155,9 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
-        // security_context content other than namespace_options riding
-        // along (rejected by RunPodSandbox at M2.3b)
+        // privileged riding along (record carries false — mismatch, M2.6c)
         let mut cfg = repeated_config_for(&record_before);
         if let Some(l) = cfg.linux.as_mut() {
             if let Some(sc) = l.security_context.as_mut() {
@@ -4090,7 +4172,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
         let _ = fs::remove_dir_all(&root);
     }
