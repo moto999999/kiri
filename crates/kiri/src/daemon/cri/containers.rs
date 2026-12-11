@@ -1486,16 +1486,19 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         match outcome {
             Ok(Ok(())) => {
                 // Verify the state — never report RUNNING for an Engine that
-                // did not start the container.
-                let engine = self.engine();
-                let engine_id_for_probe = engine_id.clone();
-                let started = tokio::task::spawn_blocking(move || {
-                    engine.with(&engine_id_for_probe, |c| c.status).ok()
-                })
-                .await
-                .ok()
-                .flatten();
-                let verified = matches!(started, Some(EngineStatus::Running));
+                // did not start the container. A container that already
+                // EXITED by probe time is a legitimate fast exit (one-shot
+                // commands finish in milliseconds; kubelet handles that
+                // via ContainerStatus): persist Exited and report success.
+                // Reverting to Created instead (the pre-M2.6c behavior)
+                // made every fast-exiting container fail StartContainer,
+                // and kubelet's create-retry then hit the duplicate-name
+                // guard forever (found in-VM with a hostNetwork pod).
+                let probe = self.probe_workload(Some(engine_id.clone())).await;
+                let verified = matches!(
+                    probe,
+                    Some((EngineStatus::Running, _)) | Some((EngineStatus::Exited, _))
+                );
                 if !verified {
                     // Engine start reported success but the probe failed —
                     // never fabricate RUNNING.
@@ -1507,6 +1510,20 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     return Err(Status::internal(format!(
                         "container {container_id} reported started but is not running in the Engine"
                     )));
+                }
+                if let Some((EngineStatus::Exited, exit_code)) = probe {
+                    let mut store = self.pod_store().lock().map_err(|e| {
+                        Status::internal(format!("sandbox records probe failed: {e}"))
+                    })?;
+                    if let Err(e) = store.with_container(&sandbox_id, &container_id, |r| {
+                        r.state = WorkloadState::Exited;
+                        r.started_ns = Some(unix_ns());
+                        r.finished_ns = Some(unix_ns());
+                        r.exit_code = exit_code;
+                    }) {
+                        return Err(map_container_store_error(e, &sandbox_id, &container_id));
+                    }
+                    return Ok(Response::new(StartContainerResponse {}));
                 }
                 let mut store = self
                     .pod_store()
