@@ -8046,7 +8046,7 @@ impl Engine {
         &self,
         key: &str,
     ) -> Result<(String, bool, AttachSubscription), Error> {
-        self.attach_bounded_with_capacity(key, BOUNDED_ATTACH_CAPACITY)
+        self.attach_bounded_inner(key, BOUNDED_ATTACH_CAPACITY)
     }
 
     /// [`attach_bounded`](Self::attach_bounded) with an explicit
