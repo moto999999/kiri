@@ -469,6 +469,18 @@ struct ConnInner<W: AsyncWrite + Unpin + Send + 'static> {
 }
 
 impl<W: AsyncWrite + Unpin + Send + 'static> ConnInner<W> {
+    /// Publishes connection closure to every waiter, once, through
+    /// the one shared state: the atomic flag behind `is_closed()`
+    /// and the watch value behind `wait_closed()`. `send_modify`
+    /// always stores (unlike `send`, which errors without touching
+    /// the value when nobody is subscribed yet), so a waiter that
+    /// subscribes afterwards still observes `true` — no lost wakeup
+    /// in either order. Idempotent.
+    fn publish_closed(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.close_tx.send_modify(|v| *v = true);
+    }
+
     async fn write_frame(&self, header: [u8; 8], payload: &[u8]) -> io::Result<()> {
         let mut state = self.write.lock().await;
         state.writer.write_all(&header).await?;
@@ -550,6 +562,28 @@ impl<W: AsyncWrite + Unpin + Send + 'static> SpdyConnection<W> {
         self.inner.closed.load(Ordering::SeqCst)
     }
 
+    /// Waits until the connection is closed — locally
+    /// ([`close`](Self::close)) or by the peer (EOF, GOAWAY, a fatal
+    /// frame/read error, all published by the reader task when it
+    /// exits). Race-safe: subscribing snapshots the shared value and
+    /// version atomically, so a waiter created after closure returns
+    /// immediately, one created before cannot miss the notification,
+    /// and any number of waiters observe the same close. An
+    /// individual stream's FIN/RST never completes this.
+    pub(crate) async fn wait_closed(&self) {
+        let mut rx = self.inner.close_tx.subscribe();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                // Every sender is gone (the connection state itself
+                // dropped): closed by any measure that matters.
+                return;
+            }
+        }
+    }
+
     /// Sends GOAWAY and stops the reader. Idempotent. Stream handles
     /// keep a writer half alive until dropped by their owners; the
     /// socket itself closes when the last handle drops.
@@ -557,7 +591,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> SpdyConnection<W> {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             return;
         }
-        let _ = self.inner.close_tx.send(true);
+        self.inner.publish_closed();
         // lastGoodStreamId = 0, status = OK.
         let _ = self.inner.send_control(FRAME_GOAWAY, 0, &[0u8; 8]).await;
         let mut state = self.inner.write.lock().await;
@@ -883,7 +917,11 @@ async fn run_reader<R, W>(
             }
         }
     }
-    inner.closed.store(true, Ordering::SeqCst);
+    // Every reader exit path reaches here: EOF, GOAWAY, a fatal
+    // frame/read error, or local shutdown via the watch above (which
+    // `close()` already published). Publish closure to waiters
+    // (M2.10.1) before dropping the inbound senders.
+    inner.publish_closed();
     // Dropping every inbound sender gives each application reader its
     // EOF; handles keep the writer alive until their owners drop them.
     inner.inbound.lock().await.clear();
@@ -994,6 +1032,46 @@ pub(crate) mod test_client {
             }
         }
 
+        /// Sends a bare GOAWAY control frame (`lastGoodStreamId` 0).
+        pub(crate) async fn send_goaway(&mut self) {
+            self.write
+                .write_all(&control_header(FRAME_GOAWAY, 0, 8))
+                .await
+                .unwrap();
+            self.write.write_all(&[0u8; 8]).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        /// Sends a bare RST_STREAM for `id` (CANCEL).
+        pub(crate) async fn send_rst(&mut self, id: u32) {
+            let mut payload = [0u8; 8];
+            payload[0..4].copy_from_slice(&id.to_be_bytes());
+            payload[4..8].copy_from_slice(&RST_CANCEL.to_be_bytes());
+            self.write
+                .write_all(&control_header(FRAME_RST_STREAM, 0, payload.len()))
+                .await
+                .unwrap();
+            self.write.write_all(&payload).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        /// Sends a PING with client-owned (odd) `id`; the server's
+        /// reply proves its reader processed everything sent before.
+        pub(crate) async fn send_ping(&mut self, id: u32) {
+            self.write
+                .write_all(&control_header(FRAME_PING, 0, 4))
+                .await
+                .unwrap();
+            self.write.write_all(&id.to_be_bytes()).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        /// Writes raw bytes (a fatal-frame probe).
+        pub(crate) async fn write_raw(&mut self, bytes: &[u8]) {
+            self.write.write_all(bytes).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
         pub(crate) async fn read_data_on(&mut self, id: u32) -> Vec<u8> {
             let (_, fid, _, payload) = self
                 .read_until("data", |kind, fid, _, _| kind == "data" && fid == id)
@@ -1007,6 +1085,7 @@ pub(crate) mod test_client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::AsyncWriteExt as _;
 
     /// Writes one pinned SYN_STREAM frame exactly as a Go client would
@@ -1269,5 +1348,146 @@ mod tests {
         let decoded = decompress_block(&mut decompressor, &compressed).unwrap();
         assert_eq!(decoded, plain);
         assert_eq!(parse_header_block(&decoded).unwrap(), headers);
+    }
+
+    // ---- M2.10.1: connection-close notification -------------------------
+
+    fn conn_pair() -> (
+        std::sync::Arc<SpdyConnection<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
+        test_client::RawClient,
+        mpsc::Receiver<InboundStream<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
+    ) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, new_streams) = SpdyConnection::new(server_read, server_write);
+        (
+            std::sync::Arc::new(conn),
+            test_client::RawClient::new(client_io),
+            new_streams,
+        )
+    }
+
+    async fn assert_waiter_wakes(
+        conn: &std::sync::Arc<SpdyConnection<tokio::io::WriteHalf<tokio::io::DuplexStream>>>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), conn.wait_closed())
+            .await
+            .expect("close waiter must wake promptly");
+        assert!(conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn peer_eof_wakes_all_waiters() {
+        let (conn, client, _new_streams) = conn_pair();
+        let w1 = {
+            let c = conn.clone();
+            tokio::spawn(async move { c.wait_closed().await })
+        };
+        let w2 = {
+            let c = conn.clone();
+            tokio::spawn(async move { c.wait_closed().await })
+        };
+        drop(client); // EOF on the reader
+        tokio::time::timeout(Duration::from_secs(5), w1)
+            .await
+            .expect("waiter 1 wakes on EOF")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), w2)
+            .await
+            .expect("waiter 2 wakes on EOF")
+            .unwrap();
+        assert!(conn.is_closed());
+        // A waiter created after closure returns immediately.
+        assert_waiter_wakes(&conn).await;
+    }
+
+    #[tokio::test]
+    async fn peer_goaway_wakes_waiter() {
+        let (conn, mut client, _new_streams) = conn_pair();
+        let waiter = {
+            let c = conn.clone();
+            tokio::spawn(async move { c.wait_closed().await })
+        };
+        client.send_goaway().await;
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter wakes on GOAWAY")
+            .unwrap();
+        assert!(conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn fatal_frame_wakes_waiter() {
+        let (conn, mut client, _new_streams) = conn_pair();
+        let waiter = {
+            let c = conn.clone();
+            tokio::spawn(async move { c.wait_closed().await })
+        };
+        // Control frame with an unsupported SPDY version (2): the
+        // reader treats it as fatal and exits.
+        client
+            .write_raw(&[0x82, 0x00, 0x00, 0x06, 0, 0, 0, 0])
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter wakes on fatal frame")
+            .unwrap();
+        assert!(conn.is_closed());
+    }
+
+    #[tokio::test]
+    async fn local_close_wakes_waiter_and_late_waiter_returns_immediately() {
+        let (conn, _client, _new_streams) = conn_pair();
+        let waiter = {
+            let c = conn.clone();
+            tokio::spawn(async move { c.wait_closed().await })
+        };
+        conn.close().await;
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter wakes on local close")
+            .unwrap();
+        assert_waiter_wakes(&conn).await;
+    }
+
+    #[tokio::test]
+    async fn stream_fin_and_rst_do_not_close_the_connection() {
+        use test_client::RawClient;
+        let (conn, mut client, _new_streams) = conn_pair();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        {
+            let c = conn.clone();
+            tokio::spawn(async move {
+                c.wait_closed().await;
+                let _ = tx.send(());
+            });
+        }
+        client.open_stream(1, "stdin").await;
+        client
+            .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+            .await;
+        // Stream FIN, then RST, then a PING round-trip: the reply
+        // proves the reader processed everything before it, in order.
+        client.send_data(1, b"bye", true).await;
+        client.send_rst(1).await;
+        client.send_ping(1).await;
+        let (_, id, _, _) = client
+            .read_until("ping reply", |kind, _, _, _| kind == "control 6")
+            .await;
+        assert_eq!(id, 2, "ping reply to client ping 1");
+        assert!(
+            !conn.is_closed(),
+            "stream FIN/RST is not a connection close"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "close waiter must not have woken on stream FIN/RST"
+        );
+        // And the connection really does close on EOF afterwards.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("waiter wakes on later EOF")
+            .unwrap();
     }
 }

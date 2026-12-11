@@ -669,6 +669,15 @@ pub(crate) async fn run_attach<W>(
         return;
     };
 
+    // The peer may already be gone (disconnect raced stream
+    // collection): never take an Engine subscription (or admission
+    // slot) for a dead connection.
+    if conn.is_closed() {
+        diag::warn!("CRI attach client disconnected before attach started; closing");
+        conn.close().await;
+        return;
+    }
+
     let mut attach = match backend.attach(&session) {
         Ok(attach) => attach,
         Err(e) => {
@@ -689,12 +698,16 @@ pub(crate) async fn run_attach<W>(
     let attach_end = attach.end.clone();
     let detach = attach.detach.clone();
 
+    // Worker handles are kept so the runner can observe both blocking
+    // workers' termination on its exit path (M2.10.1): dropping
+    // `cmd_tx`/`out_rx` and detaching unblock them deterministically.
+    let relay_handle;
     {
         let want_stdout = session.stdout;
         let want_stderr = session.stderr && !session.tty;
         let output = std::mem::replace(&mut attach.output, std::sync::mpsc::channel().1);
         let detach = attach.detach.clone();
-        tokio::task::spawn_blocking(move || {
+        relay_handle = tokio::task::spawn_blocking(move || {
             while let Ok((stream, data)) = output.recv() {
                 let wanted = match stream {
                     kiri_proto::Stream::Stdout => want_stdout,
@@ -715,12 +728,13 @@ pub(crate) async fn run_attach<W>(
         });
     }
 
+    let cmd_handle;
     {
         let input = attach.input.clone();
         let close_stdin = attach.close_stdin.clone();
         let resize = attach.resize.clone();
         let mut cmd_rx = cmd_rx;
-        tokio::task::spawn_blocking(move || {
+        cmd_handle = tokio::task::spawn_blocking(move || {
             let mut stdin_closed = false;
             while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
@@ -755,10 +769,24 @@ pub(crate) async fn run_attach<W>(
     // consumer; the session is failed, the workload untouched).
     let mut output_ended = false;
     let mut slow_write = false;
+    let mut peer_disconnected = false;
 
     'main: loop {
         tokio::select! {
             biased;
+            // Connection-level peer closure (M2.10.1): wakes even when
+            // the workload is idle, no stdin was requested, and no
+            // stream has traffic — the cases output/stdin/resize arms
+            // can never observe. A stream FIN/RST does not complete
+            // this; only the connection closing does.
+            _ = conn.wait_closed() => {
+                peer_disconnected = true;
+                diag::warn!(
+                    "CRI attach client disconnected; ending the attach session (workload untouched)",
+                    container = session.cri_container_id
+                );
+                break 'main;
+            }
             item = out_rx.recv() => {
                 match item {
                     Some((stream, data)) => {
@@ -864,6 +892,14 @@ pub(crate) async fn run_attach<W>(
     detach();
     drop(out_rx);
     drop(cmd_tx);
+    // Observe both blocking workers terminating before this runner
+    // returns (M2.10.1): detach dropped the relay's sender (its recv
+    // errors) and dropping `out_rx` fails its blocking_send; dropping
+    // `cmd_tx` ends the command worker's recv. The waits are bounded
+    // so a wedged worker (e.g. parked in a guest input write) cannot
+    // park the runner forever — normally both finish immediately.
+    let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, relay_handle).await;
+    let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, cmd_handle).await;
 
     // Report the truth about how the subscription ended. Only a real
     // container exit is a success; overflow and shutdown/loss are
@@ -890,6 +926,10 @@ pub(crate) async fn run_attach<W>(
             // success, and no status a dead peer could read anyway.
             _ => None,
         }
+    } else if peer_disconnected {
+        // The peer is gone: no status is attempted (there is nobody
+        // to read it, and a dead peer must not park teardown).
+        None
     } else {
         None
     };
@@ -1122,6 +1162,7 @@ mod tests {
             std::sync::mpsc::Receiver<(kiri_proto::Stream, Vec<u8>)>,
             std::sync::mpsc::Sender<FakeIn>,
             Arc<std::sync::atomic::AtomicU8>,
+            Arc<std::sync::atomic::AtomicBool>,
         ) {
             use kiri_proto::Stream;
             let (out_tx, out_rx) = std::sync::mpsc::channel();
@@ -1129,6 +1170,11 @@ mod tests {
             let end = Arc::new(std::sync::atomic::AtomicU8::new(
                 crate::daemon::engine::attach_end::UNKNOWN,
             ));
+            // Set by the fake detach: models the real Engine dropping
+            // its sender on detach (the relay's recv then errors and
+            // the relay worker exits), without touching the workload.
+            let output_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_closed = output_closed.clone();
             let thread_end = end.clone();
             let state = self.state.clone();
             let mode = self.mode;
@@ -1142,17 +1188,22 @@ mod tests {
                 match mode {
                     FakeMode::Echo => {
                         let _ = out_tx.send((Stream::Stderr, b"err-line\n".to_vec()));
-                        while let Ok(input) = in_rx.recv() {
-                            match input {
-                                FakeIn::Input(data) => {
+                        loop {
+                            if thread_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            match in_rx.recv_timeout(Duration::from_millis(5)) {
+                                Ok(FakeIn::Input(data)) => {
                                     if out_tx.send((Stream::Stdout, data)).is_err() {
                                         break;
                                     }
                                 }
-                                FakeIn::Close => {
+                                Ok(FakeIn::Close) => {
                                     set_code(0);
                                     break;
                                 }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                             }
                         }
                     }
@@ -1178,7 +1229,9 @@ mod tests {
                             }
                             Ok(FakeIn::Input(_)) => {}
                             Err(_) => {
-                                if state.exit_code.lock().unwrap().is_some() {
+                                if thread_closed.load(std::sync::atomic::Ordering::SeqCst)
+                                    || state.exit_code.lock().unwrap().is_some()
+                                {
                                     break;
                                 }
                             }
@@ -1187,21 +1240,24 @@ mod tests {
                 }
                 // The fake process's output ended on its own (exit,
                 // stdin close): record a normal end unless the mode
-                // already recorded overflow.
-                let _ = thread_end.compare_exchange(
-                    crate::daemon::engine::attach_end::UNKNOWN,
-                    crate::daemon::engine::attach_end::EXITED,
-                    std::sync::atomic::Ordering::SeqCst,
-                    std::sync::atomic::Ordering::SeqCst,
-                );
+                // already recorded overflow — or the output was merely
+                // detached (the workload itself keeps running).
+                if !thread_closed.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = thread_end.compare_exchange(
+                        crate::daemon::engine::attach_end::UNKNOWN,
+                        crate::daemon::engine::attach_end::EXITED,
+                        std::sync::atomic::Ordering::SeqCst,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
+                }
             });
-            (out_rx, in_tx, end)
+            (out_rx, in_tx, end, output_closed)
         }
     }
 
     impl RemoteBackend for FakeBackend {
         fn start_exec(&self, _session: &ExecSession) -> Result<BackendExec, String> {
-            let (output, in_tx, _end) = self.spawn_process();
+            let (output, in_tx, _end, _closed) = self.spawn_process();
             let state = self.state.clone();
             let input_state = self.state.clone();
             let close_state = self.state.clone();
@@ -1252,7 +1308,7 @@ mod tests {
         }
 
         fn attach(&self, _session: &AttachSession) -> Result<BackendAttach, String> {
-            let (output, in_tx, end) = self.spawn_process();
+            let (output, in_tx, end, output_closed) = self.spawn_process();
             let detach_state = self.state.clone();
             let input_state = self.state.clone();
             let close_state = self.state.clone();
@@ -1263,6 +1319,8 @@ mod tests {
                 end,
                 detach: Arc::new(move || {
                     detach_state.events.lock().unwrap().push("detach".into());
+                    // Model the Engine dropping its sender on detach.
+                    output_closed.store(true, std::sync::atomic::Ordering::SeqCst);
                 }),
                 input: Arc::new(move |data: Vec<u8>| {
                     input_state
@@ -1612,6 +1670,141 @@ mod tests {
         assert!(!has_event(&state, "close_stdin"));
         assert!(!has_event(&state, "terminate"));
         assert_eq!(*state.exit_code.lock().unwrap(), None);
+    }
+
+    /// M2.10.1: an idle Attach session (no output, whatever streams
+    /// were requested) must notice the peer connection closing and
+    /// terminate promptly — detaching, without touching the workload
+    /// or its stdin, and without any success status. The runner is
+    /// awaited with a timeout: with the pre-1.1 code (no
+    /// connection-close arm) the stdin-less/idle cases hung here.
+    async fn idle_disconnect_terminates(session: AttachSession) {
+        let (backend, state) = FakeBackend::new(FakeMode::Hang);
+        let duplex_session = session.clone();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, rx) = SpdyConnection::new(server_read, server_write);
+        let mut client = RawClient::new(client_io);
+        let runner = tokio::spawn(async move {
+            let backend: Arc<dyn RemoteBackend> = backend;
+            run_attach(
+                conn,
+                rx,
+                duplex_session,
+                "v4.channel.k8s.io".to_string(),
+                backend,
+            )
+            .await
+        });
+
+        client.open_stream(1, "error").await;
+        let mut opened = 1;
+        if session.stdin {
+            client.open_stream(3, "stdin").await;
+            opened += 1;
+        }
+        client.open_stream(5, "stdout").await;
+        opened += 1;
+        if session.stderr && !session.tty {
+            client.open_stream(7, "stderr").await;
+            opened += 1;
+        }
+        if session.tty {
+            client.open_stream(9, "resize").await;
+            opened += 1;
+        }
+        for _ in 0..opened {
+            client
+                .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+                .await;
+        }
+        // Idle from here: no output (Hang), no stdin traffic, no
+        // resize. Killing the client end is the only event.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .expect("idle attach must terminate promptly on peer disconnect")
+            .unwrap();
+        assert!(
+            has_event(&state, "detach"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
+        assert!(
+            !has_event(&state, "close_stdin"),
+            "workload stdin untouched"
+        );
+        assert!(!has_event(&state, "terminate"));
+        assert_eq!(
+            *state.exit_code.lock().unwrap(),
+            None,
+            "workload still running"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_idle_disconnect_without_stdin_terminates() {
+        idle_disconnect_terminates(AttachSession {
+            stdin: false,
+            ..attach_session()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn attach_idle_disconnect_with_stdin_terminates() {
+        idle_disconnect_terminates(attach_session()).await;
+    }
+
+    #[tokio::test]
+    async fn attach_idle_disconnect_with_resize_terminates() {
+        idle_disconnect_terminates(AttachSession {
+            tty: true,
+            ..attach_session()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn attach_after_idle_disconnect_works() {
+        // First an idle session dies on disconnect...
+        idle_disconnect_terminates(AttachSession {
+            stdin: false,
+            ..attach_session()
+        })
+        .await;
+        // ...then a fresh Attach to a live workload streams and
+        // completes normally (Success only on real exit).
+        let (backend, state) = FakeBackend::new(FakeMode::Echo);
+        let session = attach_session();
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, rx) = SpdyConnection::new(server_read, server_write);
+        let mut client = RawClient::new(client_io);
+        let runner = tokio::spawn(async move {
+            let backend: Arc<dyn RemoteBackend> = backend;
+            run_attach(conn, rx, session, "v4.channel.k8s.io".to_string(), backend).await
+        });
+        client.open_stream(1, "error").await;
+        client.open_stream(3, "stdin").await;
+        client.open_stream(5, "stdout").await;
+        client.open_stream(7, "stderr").await;
+        for _ in 0..4 {
+            client
+                .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+                .await;
+        }
+        client.send_data(3, b"again\n", false).await;
+        assert_eq!(client.read_data_on(5).await, b"again\n");
+        client.send_data(3, b"", true).await;
+        let status = client.read_data_on(1).await;
+        let value: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        assert_eq!(value["status"], "Success");
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(has_event(&state, "detach"));
     }
 
     // ---- RPC validation ----
