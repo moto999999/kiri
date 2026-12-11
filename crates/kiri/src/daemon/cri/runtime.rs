@@ -639,6 +639,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         self.reopen_container_log(request.into_inner()).await
     }
 
+    async fn exec_sync(
+        &self,
+        request: Request<ExecSyncRequest>,
+    ) -> Result<Response<ExecSyncResponse>, Status> {
+        self.exec_sync(request.into_inner()).await
+    }
+
     async fn container_stats(
         &self,
         request: Request<ContainerStatsRequest>,
@@ -1086,13 +1093,16 @@ mod tests {
         let (root, engine) = engine_fixture("unimplemented");
         let svc = test_impl(&root, engine);
         // Directly drive a generated default method: every RPC except the
-        // implemented ones (twelve at M2.3c) must be UNIMPLEMENTED via the
-        // default stub. EXEC_SYNC is still out of scope (M2.4).
+        // implemented ones must be UNIMPLEMENTED via the default stub.
+        // ExecSync landed at M2.6e; interactive streaming (Attach) has
+        // not — it takes a streaming endpoint Kiri does not serve yet.
         let err = svc
-            .exec_sync(Request::new(ExecSyncRequest {
-                container_id: String::new(),
-                cmd: Vec::new(),
-                timeout: 0,
+            .attach(Request::new(AttachRequest {
+                container_id: "anything".into(),
+                stdin: true,
+                stdout: true,
+                stderr: true,
+                tty: false,
             }))
             .await
             .unwrap_err();

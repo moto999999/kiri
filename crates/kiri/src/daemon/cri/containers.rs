@@ -2149,6 +2149,135 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         Ok(Response::new(ReopenContainerLogResponse {}))
     }
 
+    /// `ExecSync` (M2.6e) — synchronous exec for kubelet probes and
+    /// lifecycle hooks. Runs through the Engine's exec machinery
+    /// (`exec_create` + `exec_start`, the same path Docker exec and
+    /// healthchecks use): stdout/stderr are collected separately,
+    /// each capped at 16 MiB per the CRI spec (CVE-2022-1708), excess
+    /// drained and discarded so the command proceeds. `timeout`
+    /// (seconds, 0 = run forever) bounds our wait; on expiry the exec
+    /// record is forgotten and `DeadlineExceeded` returned (the guest
+    /// process itself is not signalled — Kiri has no exec-kill API;
+    /// documented limitation, bounded by the container lifecycle).
+    pub(crate) async fn exec_sync(
+        &self,
+        request: ExecSyncRequest,
+    ) -> Result<Response<ExecSyncResponse>, Status> {
+        const CAP: usize = 16 * 1024 * 1024;
+        let container_id = request.container_id.trim().to_string();
+        if container_id.is_empty() {
+            return Err(Status::invalid_argument("container_id is required"));
+        }
+        if request.cmd.is_empty() {
+            return Err(Status::invalid_argument("cmd is required"));
+        }
+        if request.timeout < 0 {
+            return Err(Status::invalid_argument("timeout must be >= 0"));
+        }
+        let lock = self.sandbox_lock_for_container(&container_id).await?;
+        let _guard = lock.lock().await;
+        let record = {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            find_container(&store, &container_id)?.1
+        };
+        if record.state == WorkloadState::Removed {
+            return Err(Status::not_found(format!(
+                "no such container {container_id}"
+            )));
+        }
+        let engine_id = record.engine_container_id.clone().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "container {container_id} is still being created; cannot exec yet"
+            ))
+        })?;
+        let cmd = request.cmd.clone();
+        let timeout = request.timeout;
+        let engine = self.engine();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let config = crate::daemon::engine::ExecConfig {
+                console_size: None,
+                argv: cmd,
+                env: Vec::new(),
+                cwd: "/".into(),
+                user: String::new(),
+                tty: false,
+                stdin: false,
+                privileged: false,
+                internal: false,
+            };
+            let map_err = |e: EngineError| -> Status {
+                match e {
+                    EngineError::NotFound(m) => Status::not_found(m),
+                    EngineError::Conflict(m) => Status::failed_precondition(m),
+                    EngineError::BadRequest(m) => Status::invalid_argument(m),
+                    other => Status::internal(format!("exec failed: {other:?}")),
+                }
+            };
+            let exec_id = engine.exec_create(&engine_id, config).map_err(map_err)?;
+            let (_tty, rx) = match engine.exec_start(&exec_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    engine.forget_exec(&exec_id);
+                    return Err(map_err(e));
+                }
+            };
+            let deadline = (timeout > 0).then(|| {
+                std::time::Instant::now() + std::time::Duration::from_secs(timeout as u64)
+            });
+            let mut stdout: Vec<u8> = Vec::new();
+            let mut stderr: Vec<u8> = Vec::new();
+            loop {
+                let item = match deadline {
+                    Some(d) => {
+                        let now = std::time::Instant::now();
+                        if now >= d {
+                            engine.forget_exec(&exec_id);
+                            return Err(Status::deadline_exceeded(format!(
+                                "exec timed out after {timeout}s"
+                            )));
+                        }
+                        match rx.recv_timeout(d - now) {
+                            Ok(v) => Some(v),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                engine.forget_exec(&exec_id);
+                                return Err(Status::deadline_exceeded(format!(
+                                    "exec timed out after {timeout}s"
+                                )));
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                        }
+                    }
+                    None => rx.recv().ok(),
+                };
+                let Some((stream, data)) = item else { break };
+                let buf = match stream {
+                    kiri_proto::Stream::Stdout => &mut stdout,
+                    kiri_proto::Stream::Stderr => &mut stderr,
+                };
+                if buf.len() < CAP {
+                    let take = (CAP - buf.len()).min(data.len());
+                    buf.extend_from_slice(&data[..take]);
+                }
+            }
+            let exit_code = engine
+                .with_exec(&exec_id, |e| e.exit_code.unwrap_or(-1))
+                .unwrap_or(-1);
+            engine.forget_exec(&exec_id);
+            Ok::<_, Status>((exit_code, stdout, stderr))
+        })
+        .await
+        .map_err(|e| Status::internal(format!("exec failed to run: {e}")))??;
+        let (exit_code, stdout, stderr) = outcome;
+        Ok(Response::new(ExecSyncResponse {
+            stdout,
+            stderr,
+            exit_code,
+        }))
+    }
+
     /// `ListContainers` — ID / pod-sandbox / state / label filters, all
     /// ANDed and exact (no substring). Terminal tombstones and pause
     /// containers are excluded. State comes from the actual Engine probe,
@@ -5781,6 +5910,84 @@ mod tests {
         .unwrap();
         let err = svc
             .reopen_container_log(ReopenContainerLogRequest { container_id: id })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- ExecSync validation (M2.6e) ------------------------------------
+    // The success path needs a guest VM (exec_start), exercised in-VM
+    // via an exec-probe pod; here the validation/error shapes.
+
+    #[tokio::test]
+    async fn exec_sync_validates_and_reports_missing_or_unready() {
+        let root = fixture_root("exec-sync-validate");
+        let (svc, _engine) = ready_fixture(&root, "exec-validate-sandbox");
+        let id = create_workload(&svc, "exec-validate-sandbox", "app", &[]).await;
+
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: " ".into(),
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id.clone(),
+                cmd: Vec::new(),
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id.clone(),
+                cmd: vec!["true".into()],
+                timeout: -1,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: "no-such-container".into(),
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+
+        // Created but never started: exec_create refuses honestly.
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id.clone(),
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+
+        svc.remove_container(RemoveContainerRequest {
+            container_id: id.clone(),
+        })
+        .await
+        .unwrap();
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id,
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::NotFound);
