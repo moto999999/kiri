@@ -490,6 +490,37 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }
         Ok(Response::new(ListPodSandboxStatsResponse { stats }))
     }
+
+    /// `StreamPodSandboxStats` (M2.8b): the unary
+    /// `ListPodSandboxStats` result delivered in bounded chunks from
+    /// one collection (the unary call's own), each sandbox in exactly
+    /// one response, then EOF. Same filters/selection and the same
+    /// omitted-not-fabricated aggregate semantics as the unary RPC
+    /// by construction (this delegates to it); a collection failure
+    /// propagates as the handler's `Err` before any stream exists,
+    /// never as a truncated successful stream. No lock is held while
+    /// sending.
+    pub(crate) async fn stream_pod_sandbox_stats(
+        &self,
+        request: StreamPodSandboxStatsRequest,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamPodSandboxStatsResponse>>, Status> {
+        let stats = self
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest {
+                filter: request.filter,
+            })
+            .await?
+            .into_inner()
+            .stats;
+        let chunks: Vec<StreamPodSandboxStatsResponse> = stats
+            .chunks(STATS_STREAM_BATCH)
+            .map(|s| StreamPodSandboxStatsResponse {
+                pod_sandbox_stats: s.to_vec(),
+            })
+            .collect();
+        Ok(Response::new(Box::pin(tokio_stream::iter(
+            chunks.into_iter().map(Ok),
+        ))))
+    }
 }
 
 #[cfg(test)]
@@ -699,6 +730,231 @@ mod tests {
                     .map(|s| s.attributes.as_ref().unwrap().id.clone())
             })
             .collect()
+    }
+
+    /// Drains a `StreamPodSandboxStats` response to EOF.
+    async fn drain_pod_streams(
+        resp: Response<tonic::codegen::BoxStream<StreamPodSandboxStatsResponse>>,
+    ) -> Vec<StreamPodSandboxStatsResponse> {
+        use tokio_stream::StreamExt as _;
+        let mut stream = resp.into_inner();
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.push(chunk.unwrap());
+        }
+        out
+    }
+
+    fn pod_stream_ids(chunks: &[StreamPodSandboxStatsResponse]) -> Vec<String> {
+        chunks
+            .iter()
+            .flat_map(|c| {
+                c.pod_sandbox_stats
+                    .iter()
+                    .map(|s| s.attributes.as_ref().unwrap().id.clone())
+            })
+            .collect()
+    }
+
+    /// `count` sandboxes (`sb-000`…), each with one running workload
+    /// (the last sandbox is Stopped with a never-started workload, so
+    /// its pod stats carry no measurements — the unary semantics for
+    /// a non-ready sandbox). Extra removed sandbox `sb-gone` proves
+    /// tombstones are excluded. Sandbox labels: `app=manypod` on all;
+    /// `fullbatch=yes` on the first 64; `plusbatch=yes` on the first
+    /// 65 (label filters select exactly 64 / 65 sandboxes).
+    fn many_sandboxes_fixture(name: &str, count: usize) -> Fixture {
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-stats-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = boot_without_vm(&root);
+        let mut sandboxes = Vec::new();
+        let mut engine_ids = Vec::new();
+        for i in 0..count {
+            let spec: crate::daemon::engine::Spec = serde_json::from_value(serde_json::json!({
+                "image": "example/app:v1", "image_id": "sha256:cfg", "entrypoint": [], "cmd": ["sleep", "60"],
+                "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+                "restart": {"name": "no", "max_retries": 0}
+            }))
+            .unwrap();
+            let image = kiri_image::Image {
+                mirror: None,
+                name: "example/app:v1".into(),
+                digest: "sha256:cfg".into(),
+                index_digest: None,
+                config_digest: "sha256:cfg".into(),
+                layers: Vec::new(),
+                size: 0,
+                platform: "linux/amd64".into(),
+                created: String::new(),
+                pulled_at: 0,
+                config: Default::default(),
+            };
+            let id = engine
+                .create(Some(format!("pod-{i}")), spec, &image)
+                .unwrap();
+            let last = i + 1 == count;
+            if !last {
+                engine.set_status(&id, EngineStatus::Running);
+            }
+            engine_ids.push(id.clone());
+            let mut labels = BTreeMap::from([("app".into(), "manypod".into())]);
+            if i < 64 {
+                labels.insert("fullbatch".into(), "yes".into());
+            }
+            if i < 65 {
+                labels.insert("plusbatch".into(), "yes".into());
+            }
+            sandboxes.push(PodSandboxRecord {
+                sandbox_id: format!("sb-{i:03}"),
+                pause_container_id: None,
+                metadata_name: format!("pod-{i:03}"),
+                namespace: "default".into(),
+                uid: format!("uid-{i:03}"),
+                attempt: 0,
+                hostname: format!("pod-{i:03}"),
+                log_directory: "/var/log/pods/x".into(),
+                dns_config: None,
+                port_mappings: Vec::new(),
+                labels,
+                annotations: BTreeMap::new(),
+                state: if last {
+                    RecordState::Stopped
+                } else {
+                    RecordState::Ready
+                },
+                created_ns: 1,
+                runtime_handler: String::new(),
+                cgroup_parent: String::new(),
+                namespace_options: None,
+                workload_containers: vec![ContainerRecord {
+                    container_id: format!("w-{i:03}"),
+                    engine_container_id: Some(id),
+                    metadata_name: format!("w-{i:03}"),
+                    metadata_attempt: 0,
+                    image: ImageRecord {
+                        image: "example/app:v1".into(),
+                        image_ref: String::new(),
+                        image_id: "sha256:cfg".into(),
+                        annotations: BTreeMap::new(),
+                    },
+                    labels: BTreeMap::from([("app".into(), "web".into())]),
+                    annotations: BTreeMap::new(),
+                    log_path: "app/0.log".into(),
+                    mounts: Vec::new(),
+                    state: if last {
+                        WorkloadState::Created
+                    } else {
+                        WorkloadState::Running
+                    },
+                    created_ns: 1,
+                    started_ns: None,
+                    finished_ns: None,
+                    exit_code: 0,
+                }],
+                cni: Default::default(),
+                overhead: None,
+                resources: None,
+                privileged: false,
+                readonly_rootfs: false,
+                run_as: String::new(),
+                supplemental_groups: Vec::new(),
+                security_opt: Vec::new(),
+            });
+        }
+        // A removed tombstone sandbox: never sampled, never listed.
+        sandboxes.push(PodSandboxRecord {
+            sandbox_id: "sb-gone".into(),
+            pause_container_id: None,
+            metadata_name: "gone".into(),
+            namespace: "default".into(),
+            uid: "uid-gone".into(),
+            attempt: 0,
+            hostname: "gone".into(),
+            log_directory: "/var/log/pods/x".into(),
+            dns_config: None,
+            port_mappings: Vec::new(),
+            labels: BTreeMap::from([("app".into(), "manypod".into())]),
+            annotations: BTreeMap::new(),
+            state: RecordState::Removed,
+            created_ns: 1,
+            runtime_handler: String::new(),
+            cgroup_parent: String::new(),
+            namespace_options: None,
+            workload_containers: vec![ContainerRecord {
+                container_id: "w-gone".into(),
+                engine_container_id: Some("eng-gone".into()),
+                metadata_name: "w-gone".into(),
+                metadata_attempt: 0,
+                image: ImageRecord {
+                    image: "example/app:v1".into(),
+                    image_ref: String::new(),
+                    image_id: "sha256:cfg".into(),
+                    annotations: BTreeMap::new(),
+                },
+                labels: BTreeMap::new(),
+                annotations: BTreeMap::new(),
+                log_path: "app/0.log".into(),
+                mounts: Vec::new(),
+                state: WorkloadState::Running,
+                created_ns: 1,
+                started_ns: None,
+                finished_ns: None,
+                exit_code: 0,
+            }],
+            cni: Default::default(),
+            overhead: None,
+            resources: None,
+            privileged: false,
+            readonly_rootfs: false,
+            run_as: String::new(),
+            supplemental_groups: Vec::new(),
+            security_opt: Vec::new(),
+        });
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(&root).0));
+        for sandbox in sandboxes {
+            pod_store.lock().unwrap().add_sandbox(sandbox).unwrap();
+        }
+
+        let samples: Arc<Mutex<BTreeMap<String, Option<kiri_proto::ContainerStats>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (samples2, calls2) = (samples.clone(), calls.clone());
+        let sampler: Arc<
+            dyn Fn(&Engine, &str) -> Result<kiri_proto::ContainerStats, EngineError> + Send + Sync,
+        > = Arc::new(move |_engine, id| {
+            calls2.lock().unwrap().push(id.to_string());
+            match samples2.lock().unwrap().get(id) {
+                Some(Some(s)) => Ok(*s),
+                Some(None) => Err(EngineError::Io(std::io::Error::other("sampler boom"))),
+                None => Err(EngineError::Conflict("not sampled".into())),
+            }
+        });
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("no-conf")),
+            Some(root.join("no-bin")),
+            std::time::Duration::from_secs(5),
+        );
+        let svc =
+            RuntimeServiceImpl::new(engine, config, pod_store, Vec::new()).with_stats_fn(sampler);
+        let fx = Fixture {
+            root,
+            svc,
+            samples,
+            calls,
+        };
+        for (i, id) in engine_ids.iter().enumerate() {
+            // The last (Stopped) sandbox's workload is never sampled;
+            // registering a sample proves nothing: the Engine probe
+            // (not Running) is what excludes it, as in the unary RPC.
+            set_sample(
+                &fx,
+                id,
+                Some(sample(1_000 * (i as u64 + 1), 2000, 500, 4000, 2)),
+            );
+        }
+        fx
     }
 
     /// `count` running workloads (`c-000`…), all in one sandbox
@@ -1584,6 +1840,394 @@ mod tests {
             7
         );
         let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_pod_sandbox_stats_matches_unary_filters() {
+        let (fx, running_id, _) = fixture("stream-pod-filters");
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+
+        // No filter: identical sandbox ids and aggregates as unary.
+        let unary = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].pod_sandbox_stats.len(), 1);
+        let streamed = &chunks[0].pod_sandbox_stats[0];
+        assert_eq!(
+            streamed.attributes.as_ref().unwrap().id,
+            unary.stats[0].attributes.as_ref().unwrap().id
+        );
+        let linux = streamed.linux.as_ref().unwrap();
+        let unary_linux = unary.stats[0].linux.as_ref().unwrap();
+        assert_eq!(linux.containers.len(), unary_linux.containers.len());
+        assert_eq!(
+            linux.cpu.as_ref().unwrap().usage_core_nano_seconds,
+            unary_linux.cpu.as_ref().unwrap().usage_core_nano_seconds
+        );
+        assert_eq!(
+            streamed.attributes.as_ref().unwrap().id,
+            "sb1",
+            "the pause container is not a sandbox and never appears"
+        );
+
+        let filter = |id: &str, labels: &[(&str, &str)]| {
+            Some(PodSandboxStatsFilter {
+                id: id.into(),
+                label_selector: labels
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            })
+        };
+        let cases: Vec<(Option<PodSandboxStatsFilter>, Vec<&str>)> = vec![
+            (filter("sb1", &[]), vec!["sb1"]),
+            // Unary trims the id filter; the stream keeps that exactly.
+            (filter(" sb1 ", &[]), vec!["sb1"]),
+            (filter("", &[("app", "web")]), vec!["sb1"]),
+            (filter("sb1", &[("app", "web")]), vec!["sb1"]),
+            (filter("sb1", &[("app", "db")]), vec![]),
+            (filter("no-such", &[]), vec![]),
+            (filter("", &[("app", "nope")]), vec![]),
+        ];
+        for (f, expect) in cases {
+            let chunks = drain_pod_streams(
+                fx.svc
+                    .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: f })
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if expect.is_empty() {
+                assert!(
+                    chunks.is_empty(),
+                    "an empty result is immediate EOF, never an empty batch"
+                );
+            } else {
+                assert!(
+                    chunks.iter().all(|c| !c.pod_sandbox_stats.is_empty()),
+                    "no empty response batches"
+                );
+                assert_eq!(pod_stream_ids(&chunks), expect);
+            }
+        }
+
+        // Explicit EOF: an empty-match stream ends at once.
+        let resp = fx
+            .svc
+            .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest {
+                filter: filter("no-such", &[]),
+            })
+            .await
+            .unwrap();
+        use tokio_stream::StreamExt as _;
+        let mut stream = resp.into_inner();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("empty stream must end promptly");
+        assert!(first.is_none(), "EOF with no batches");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_pod_sandbox_stats_omits_aggregates_when_incomplete() {
+        let (fx, running_id, stopped_id) = fixture("stream-pod-incomplete");
+        // The fixture's second workload is Engine-Created; promote it
+        // to Engine-Running so its (failing) sample makes the pod
+        // sample set incomplete, exactly as in the unary test.
+        fx.svc
+            .engine()
+            .set_status(&stopped_id, EngineStatus::Running);
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+        set_sample(&fx, &stopped_id, None);
+
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pod_stream_ids(&chunks), ["sb1"]);
+        let linux = chunks[0].pod_sandbox_stats[0].linux.as_ref().unwrap();
+        assert_eq!(
+            linux.containers.len(),
+            1,
+            "the successfully sampled workload is still reported"
+        );
+        assert_eq!(
+            linux.containers[0].attributes.as_ref().unwrap().id,
+            "running"
+        );
+        assert!(
+            linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none(),
+            "aggregates omitted, not silently underreported, when a \
+             running workload's sample fails: {:?}",
+            linux
+        );
+        // Unary agrees, item for item.
+        let unary = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner();
+        let ulinux = unary.stats[0].linux.as_ref().unwrap();
+        assert_eq!(ulinux.containers.len(), 1);
+        assert!(ulinux.cpu.is_none() && ulinux.memory.is_none() && ulinux.process.is_none());
+
+        // Once the failing workload samples, complete aggregates
+        // return over both running workloads.
+        set_sample(&fx, &stopped_id, Some(sample(1_000_000, 2000, 500, 0, 4)));
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        let linux = chunks[0].pod_sandbox_stats[0].linux.as_ref().unwrap();
+        assert_eq!(linux.containers.len(), 2);
+        assert_eq!(
+            linux
+                .cpu
+                .as_ref()
+                .unwrap()
+                .usage_core_nano_seconds
+                .as_ref()
+                .unwrap()
+                .value,
+            3_000_000_000
+        );
+        assert_eq!(
+            linux
+                .process
+                .as_ref()
+                .unwrap()
+                .process_count
+                .as_ref()
+                .unwrap()
+                .value,
+            7
+        );
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_pod_sandbox_stats_batch_boundaries() {
+        use tokio_stream::StreamExt as _;
+        let fx = many_sandboxes_fixture("stream-pod-batches", 129);
+        let label = |k: &str, v: &str| {
+            Some(PodSandboxStatsFilter {
+                id: String::new(),
+                label_selector: std::collections::HashMap::from([(k.into(), v.into())]),
+            })
+        };
+
+        // Multiple full batches plus a remainder: 129 = 64 + 64 + 1.
+        // The removed tombstone sandbox is excluded; the Stopped last
+        // sandbox is included exactly as unary includes it.
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+                .await
+                .unwrap(),
+        )
+        .await;
+        let sizes: Vec<usize> = chunks.iter().map(|c| c.pod_sandbox_stats.len()).collect();
+        assert_eq!(sizes, [64, 64, 1], "bounded batches, remainder last");
+        let ids = pod_stream_ids(&chunks);
+        assert_eq!(ids.len(), 129);
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), 129, "no duplicates across batches");
+        let expected: Vec<String> = (0..129).map(|i| format!("sb-{i:03}")).collect();
+        assert_eq!(ids, expected, "no missing ids; tombstone excluded");
+        assert!(!ids.iter().any(|id| id == "sb-gone"));
+        // First sandbox: complete aggregates from its one workload.
+        let first_linux = chunks[0].pod_sandbox_stats[0].linux.as_ref().unwrap();
+        assert_eq!(first_linux.containers.len(), 1);
+        assert_eq!(
+            first_linux
+                .cpu
+                .as_ref()
+                .unwrap()
+                .usage_core_nano_seconds
+                .as_ref()
+                .unwrap()
+                .value,
+            1_000_000,
+            "1000 µs becomes 1_000_000 ns"
+        );
+        // Last (Stopped) sandbox: attributes with no measurements —
+        // never fabricated zeros, exactly the unary semantics.
+        let last = chunks[2].pod_sandbox_stats[0].linux.as_ref().unwrap();
+        assert!(last.containers.is_empty());
+        assert!(last.cpu.is_none() && last.memory.is_none() && last.process.is_none());
+        // Stream ids are the unary ids, in order.
+        let unary_ids: Vec<String> = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap()
+            .into_inner()
+            .stats
+            .iter()
+            .map(|s| s.attributes.as_ref().unwrap().id.clone())
+            .collect();
+        assert_eq!(ids, unary_ids);
+
+        // Exactly one full batch (64 selected by label).
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest {
+                    filter: label("fullbatch", "yes"),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.pod_sandbox_stats.len())
+                .collect::<Vec<_>>(),
+            [64]
+        );
+        assert_eq!(pod_stream_ids(&chunks)[63], "sb-063");
+
+        // One item beyond the batch boundary (65 selected by label).
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest {
+                    filter: label("plusbatch", "yes"),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| c.pod_sandbox_stats.len())
+                .collect::<Vec<_>>(),
+            [64, 1]
+        );
+        assert_eq!(pod_stream_ids(&chunks)[64], "sb-064");
+
+        // One result.
+        let chunks = drain_pod_streams(
+            fx.svc
+                .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest {
+                    filter: Some(PodSandboxStatsFilter {
+                        id: "sb-042".into(),
+                        label_selector: std::collections::HashMap::from([(
+                            "app".into(),
+                            "manypod".into(),
+                        )]),
+                    }),
+                })
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(pod_stream_ids(&chunks), ["sb-042"]);
+        assert_eq!(chunks.len(), 1);
+
+        // Client disconnect mid-stream: dropping after the first
+        // batch stops delivery cleanly (what tonic does on a
+        // cancelled/reset connection).
+        let resp = fx
+            .svc
+            .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap();
+        let mut stream = resp.into_inner();
+        let first = stream.next().await.unwrap().unwrap();
+        assert_eq!(first.pod_sandbox_stats.len(), 64);
+        drop(stream);
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_pod_sandbox_stats_collection_error_propagates() {
+        let (fx, running_id, _) = fixture("stream-pod-collerr");
+        set_sample(
+            &fx,
+            &running_id,
+            Some(sample(2_000_000, 1000, 300, 4000, 3)),
+        );
+        let store = fx.svc.pod_store().clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = store.lock().unwrap();
+            panic!("poison the pod-store mutex");
+        });
+        assert!(poisoned.join().is_err());
+
+        let err = fx
+            .svc
+            .stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None })
+            .await
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let err = fx
+            .svc
+            .list_pod_sandbox_stats(ListPodSandboxStatsRequest { filter: None })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal, "{err}");
+        let _ = std::fs::remove_dir_all(&fx.root);
+    }
+
+    #[tokio::test]
+    async fn stream_pod_sandbox_stats_cancellation_while_collecting() {
+        let (fx, _running_id, _) = fixture("stream-pod-cancel");
+        let root = fx.root.clone();
+        let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let rel = release.clone();
+        let svc = fx.svc.with_stats_fn(Arc::new(move |_engine, _id| {
+            let (lock, cv) = &*rel;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(50))
+                    .unwrap()
+                    .0;
+            }
+            Err(EngineError::Conflict("released".into()))
+        }));
+
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            svc.stream_pod_sandbox_stats(StreamPodSandboxStatsRequest { filter: None }),
+        )
+        .await;
+        assert!(
+            timed.is_err(),
+            "a cancelled collection must not complete a stream"
+        );
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

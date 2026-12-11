@@ -776,6 +776,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
     ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
         self.list_pod_sandbox_stats(request.into_inner()).await
     }
+
+    async fn stream_pod_sandbox_stats(
+        &self,
+        request: Request<StreamPodSandboxStatsRequest>,
+    ) -> Result<Response<tonic::codegen::BoxStream<StreamPodSandboxStatsResponse>>, Status> {
+        self.stream_pod_sandbox_stats(request.into_inner()).await
+    }
 }
 
 #[cfg(test)]
