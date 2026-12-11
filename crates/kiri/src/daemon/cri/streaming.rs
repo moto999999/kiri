@@ -114,6 +114,10 @@ pub(crate) struct PortForwardSession {
     /// hostNetwork. Re-resolved by the handler at subrequest time from
     /// the pause pid when needed, so a stale path cannot be pinned.
     pub netns_path: PathBuf,
+    /// The validated port list from the PortForward RPC. A subrequest
+    /// for any other port is refused on its error stream — the HTTP
+    /// request cannot widen what the RPC authorized.
+    pub ports: Vec<u16>,
 }
 
 /// What a streaming session authorizes. The HTTP request can add
@@ -727,6 +731,7 @@ mod tests {
             pause_engine_id: "eng-pause".into(),
             host_network: false,
             netns_path: PathBuf::from("/proc/123/ns/net"),
+            ports: vec![8080],
         })
     }
 

@@ -87,6 +87,7 @@ pub(crate) mod image;
 pub(crate) mod lifecycle;
 pub(crate) mod mounts;
 pub(crate) mod pod;
+pub(crate) mod portforward;
 pub(crate) mod remotecommand;
 pub(crate) mod runtime;
 pub(crate) mod server;

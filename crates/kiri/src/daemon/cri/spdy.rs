@@ -890,6 +890,121 @@ async fn run_reader<R, W>(
 }
 
 #[cfg(test)]
+pub(crate) mod test_client {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt as _;
+
+    // ---- raw SPDY client over the duplex other end ----
+
+    pub(crate) struct RawClient {
+        read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        compressor: crate::daemon::cri::spdy::HeaderCompressor,
+        pending: Vec<(String, u32, u8, Vec<u8>)>,
+    }
+
+    impl RawClient {
+        pub(crate) fn new(io: tokio::io::DuplexStream) -> Self {
+            let (read, write) = tokio::io::split(io);
+            Self {
+                read,
+                write,
+                compressor: crate::daemon::cri::spdy::header_compressor(),
+                pending: Vec::new(),
+            }
+        }
+
+        pub(crate) async fn open_stream(&mut self, id: u32, stream_type: &str) {
+            self.open_stream_headers(id, &[("streamtype".to_string(), stream_type.to_string())])
+                .await;
+        }
+
+        pub(crate) async fn open_stream_headers(&mut self, id: u32, headers: &[(String, String)]) {
+            let plain = build_header_block(headers);
+            let compressed = compress_block(&mut self.compressor, &plain).unwrap();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&id.to_be_bytes());
+            payload.extend_from_slice(&0u32.to_be_bytes());
+            payload.push(0); // priority
+            payload.push(0); // slot
+            payload.extend_from_slice(&compressed);
+            self.write
+                .write_all(&control_header(FRAME_SYN_STREAM, 0, payload.len()))
+                .await
+                .unwrap();
+            self.write.write_all(&payload).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        pub(crate) async fn send_data(&mut self, id: u32, data: &[u8], fin: bool) {
+            let flags = if fin { FLAG_FIN } else { 0 };
+            self.write
+                .write_all(&data_header(id, flags, data.len()))
+                .await
+                .unwrap();
+            self.write.write_all(data).await.unwrap();
+            self.write.flush().await.unwrap();
+        }
+
+        /// Reads frames until `pred` matches; returns (kind, id, flags, payload).
+        /// Non-matching frames are stashed (streams interleave), never dropped.
+        pub(crate) async fn read_until<F: Fn(&str, u32, u8, &[u8]) -> bool>(
+            &mut self,
+            what: &str,
+            pred: F,
+        ) -> (String, u32, u8, Vec<u8>) {
+            loop {
+                if let Some(pos) = self
+                    .pending
+                    .iter()
+                    .position(|(k, id, flags, payload)| pred(k, *id, *flags, payload))
+                {
+                    return self.pending.remove(pos);
+                }
+                let frame = tokio::time::timeout(Duration::from_secs(10), self.read_frame())
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout waiting for {what}"))
+                    .unwrap();
+                self.pending.push(frame);
+            }
+        }
+
+        pub(crate) async fn read_frame(
+            &mut self,
+        ) -> Result<(String, u32, u8, Vec<u8>), std::io::Error> {
+            use tokio::io::AsyncReadExt as _;
+            let mut header = [0u8; 8];
+            self.read.read_exact(&mut header).await?;
+            let len =
+                ((header[5] as usize) << 16) | ((header[6] as usize) << 8) | header[7] as usize;
+            let mut payload = vec![0u8; len];
+            self.read.read_exact(&mut payload).await?;
+            if header[0] & 0x80 != 0 {
+                let frame_type = ((header[2] as u16) << 8) | header[3] as u16;
+                let id = if payload.len() >= 4 {
+                    u32::from_be_bytes(payload[0..4].try_into().unwrap()) & 0x7fff_ffff
+                } else {
+                    0
+                };
+                Ok((format!("control {frame_type}"), id, header[4], payload))
+            } else {
+                let id = u32::from_be_bytes(header[0..4].try_into().unwrap()) & 0x7fff_ffff;
+                Ok(("data".to_string(), id, header[4], payload))
+            }
+        }
+
+        pub(crate) async fn read_data_on(&mut self, id: u32) -> Vec<u8> {
+            let (_, fid, _, payload) = self
+                .read_until("data", |kind, fid, _, _| kind == "data" && fid == id)
+                .await;
+            assert_eq!(fid, id);
+            payload
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt as _;

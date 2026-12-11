@@ -762,10 +762,15 @@ pub(crate) fn session_handler(
     engine: Arc<Engine>,
     manager: Arc<crate::daemon::cri::streaming::SessionManager>,
 ) -> crate::daemon::cri::streaming::SessionHandler {
-    let backend: Arc<dyn RemoteBackend> = Arc::new(EngineBackend { engine });
+    let backend: Arc<dyn RemoteBackend> = Arc::new(EngineBackend {
+        engine: engine.clone(),
+    });
+    let pf_backend: Arc<dyn crate::daemon::cri::portforward::PortForwardBackend> =
+        Arc::new(crate::daemon::cri::portforward::EnginePortForwardBackend { engine });
     Arc::new(
         move |upgraded: crate::daemon::cri::streaming::UpgradedStream, session: Session| {
             let backend = backend.clone();
+            let pf_backend = pf_backend.clone();
             let manager = manager.clone();
             Box::pin(async move {
                 let token = session.token().to_string();
@@ -779,10 +784,12 @@ pub(crate) fn session_handler(
                         let (conn, rx) = SpdyConnection::new(upgraded.reader, upgraded.writer);
                         run_attach(conn, rx, attach_session, upgraded.protocol, backend).await;
                     }
-                    SessionKind::PortForward(_) => {
-                        // Implemented in M2.7d; the session is finished by
-                        // the shared cleanup below and the socket drops.
-                        diag::warn!("CRI PortForward session claimed before M2.7d; closing");
+                    SessionKind::PortForward(pf_session) => {
+                        let (conn, rx) = SpdyConnection::new(upgraded.reader, upgraded.writer);
+                        crate::daemon::cri::portforward::run_portforward(
+                            conn, rx, pf_session, pf_backend,
+                        )
+                        .await;
                     }
                 }
                 if is_port_forward {
@@ -1123,106 +1130,7 @@ mod tests {
         }
     }
 
-    // ---- raw SPDY client over the duplex other end ----
-
-    struct RawClient {
-        read: tokio::io::ReadHalf<tokio::io::DuplexStream>,
-        write: tokio::io::WriteHalf<tokio::io::DuplexStream>,
-        compressor: crate::daemon::cri::spdy::HeaderCompressor,
-        pending: Vec<(String, u32, u8, Vec<u8>)>,
-    }
-
-    impl RawClient {
-        fn new(io: tokio::io::DuplexStream) -> Self {
-            let (read, write) = tokio::io::split(io);
-            Self {
-                read,
-                write,
-                compressor: crate::daemon::cri::spdy::header_compressor(),
-                pending: Vec::new(),
-            }
-        }
-
-        async fn open_stream(&mut self, id: u32, stream_type: &str) {
-            let plain = build_header_block(&[("streamtype".to_string(), stream_type.to_string())]);
-            let compressed = compress_block(&mut self.compressor, &plain).unwrap();
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&id.to_be_bytes());
-            payload.extend_from_slice(&0u32.to_be_bytes());
-            payload.push(0); // priority
-            payload.push(0); // slot
-            payload.extend_from_slice(&compressed);
-            self.write
-                .write_all(&control_header(FRAME_SYN_STREAM, 0, payload.len()))
-                .await
-                .unwrap();
-            self.write.write_all(&payload).await.unwrap();
-            self.write.flush().await.unwrap();
-        }
-
-        async fn send_data(&mut self, id: u32, data: &[u8], fin: bool) {
-            let flags = if fin { FLAG_FIN } else { 0 };
-            self.write
-                .write_all(&data_header(id, flags, data.len()))
-                .await
-                .unwrap();
-            self.write.write_all(data).await.unwrap();
-            self.write.flush().await.unwrap();
-        }
-
-        /// Reads frames until `pred` matches; returns (kind, id, flags, payload).
-        /// Non-matching frames are stashed (streams interleave), never dropped.
-        async fn read_until<F: Fn(&str, u32, u8, &[u8]) -> bool>(
-            &mut self,
-            what: &str,
-            pred: F,
-        ) -> (String, u32, u8, Vec<u8>) {
-            loop {
-                if let Some(pos) = self
-                    .pending
-                    .iter()
-                    .position(|(k, id, flags, payload)| pred(k, *id, *flags, payload))
-                {
-                    return self.pending.remove(pos);
-                }
-                let frame = tokio::time::timeout(Duration::from_secs(10), self.read_frame())
-                    .await
-                    .unwrap_or_else(|_| panic!("timeout waiting for {what}"))
-                    .unwrap();
-                self.pending.push(frame);
-            }
-        }
-
-        async fn read_frame(&mut self) -> Result<(String, u32, u8, Vec<u8>), std::io::Error> {
-            use tokio::io::AsyncReadExt as _;
-            let mut header = [0u8; 8];
-            self.read.read_exact(&mut header).await?;
-            let len =
-                ((header[5] as usize) << 16) | ((header[6] as usize) << 8) | header[7] as usize;
-            let mut payload = vec![0u8; len];
-            self.read.read_exact(&mut payload).await?;
-            if header[0] & 0x80 != 0 {
-                let frame_type = ((header[2] as u16) << 8) | header[3] as u16;
-                let id = if payload.len() >= 4 {
-                    u32::from_be_bytes(payload[0..4].try_into().unwrap()) & 0x7fff_ffff
-                } else {
-                    0
-                };
-                Ok((format!("control {frame_type}"), id, header[4], payload))
-            } else {
-                let id = u32::from_be_bytes(header[0..4].try_into().unwrap()) & 0x7fff_ffff;
-                Ok(("data".to_string(), id, header[4], payload))
-            }
-        }
-
-        async fn read_data_on(&mut self, id: u32) -> Vec<u8> {
-            let (_, fid, _, payload) = self
-                .read_until("data", |kind, fid, _, _| kind == "data" && fid == id)
-                .await;
-            assert_eq!(fid, id);
-            payload
-        }
-    }
+    use crate::daemon::cri::spdy::test_client::RawClient;
 
     fn exec_session(stdin: bool, tty: bool) -> ExecSession {
         ExecSession {

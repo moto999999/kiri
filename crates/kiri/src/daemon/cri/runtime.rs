@@ -698,6 +698,13 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         self.attach(request.into_inner()).await
     }
 
+    async fn port_forward(
+        &self,
+        request: Request<PortForwardRequest>,
+    ) -> Result<Response<PortForwardResponse>, Status> {
+        self.port_forward(request.into_inner()).await
+    }
+
     async fn update_container_resources(
         &self,
         request: Request<UpdateContainerResourcesRequest>,
