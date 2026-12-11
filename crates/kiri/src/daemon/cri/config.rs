@@ -17,13 +17,39 @@
 //! `docs/native-cri/risks.md` §1.9.
 
 use std::io;
+use std::path::PathBuf;
+use std::time::Duration;
 
 use tonic::Status;
 
+use crate::daemon::cri::cni::{CniExecutor, DEFAULT_CNI_TIMEOUT};
 use crate::daemon::engine::Engine;
 
 /// Environment variable that overrides the configured pause image.
 pub(crate) const SANDBOX_IMAGE_ENV: &str = "KIRI_CRI_SANDBOX_IMAGE";
+
+/// Environment variable that overrides the CNI configuration directory
+/// (M2.4). Unset selects the Linux defaults, in order: `/etc/cni/net.d`,
+/// then the K3s data-directory layout
+/// `/var/lib/rancher/k3s/agent/etc/cni/net.d`.
+pub(crate) const CNI_CONF_DIR_ENV: &str = "KIRI_CNI_CONF_DIR";
+
+/// Environment variable that overrides the CNI plugin binary directory
+/// (M2.4). Unset selects `/opt/cni/bin`, then the K3s agent bin layout.
+pub(crate) const CNI_BIN_DIR_ENV: &str = "KIRI_CNI_BIN_DIR";
+
+/// Environment variable overriding the per-plugin execution timeout, in
+/// seconds (M2.4). Unset/invalid-empty selects the default; a non-empty
+/// invalid value is rejected at startup capture time.
+pub(crate) const CNI_TIMEOUT_SECS_ENV: &str = "KIRI_CNI_TIMEOUT_SECS";
+
+/// Default CNI configuration directories, in search order.
+pub(crate) const DEFAULT_CNI_CONF_DIRS: &[&str] =
+    &["/etc/cni/net.d", "/var/lib/rancher/k3s/agent/etc/cni/net.d"];
+
+/// Default CNI plugin binary directories, in search order.
+pub(crate) const DEFAULT_CNI_BIN_DIRS: &[&str] =
+    &["/opt/cni/bin", "/var/lib/rancher/k3s/agent/bin"];
 
 /// Image used when `SANDBOX_IMAGE_ENV` is unset or empty — the same default
 /// cri-o (`pause_image` in crio.conf) and containerd (`sandbox_image`) use.
@@ -33,15 +59,94 @@ pub(crate) const DEFAULT_SANDBOX_IMAGE: &str = "registry.k8s.io/pause:3.10.2";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CriConfig {
     sandbox_image: String,
+    /// Explicit CNI configuration directory (`KIRI_CNI_CONF_DIR`); `None`
+    /// selects `DEFAULT_CNI_CONF_DIRS` in order (M2.4).
+    cni_conf_dir: Option<PathBuf>,
+    /// Explicit CNI plugin binary directory (`KIRI_CNI_BIN_DIR`); `None`
+    /// selects `DEFAULT_CNI_BIN_DIRS` in order (M2.4).
+    cni_bin_dir: Option<PathBuf>,
+    /// Per-plugin CNI execution timeout (M2.4).
+    cni_timeout: Duration,
 }
 
 impl CriConfig {
     /// Builds the configuration from the environment. Reads
-    /// `KIRI_CRI_SANDBOX_IMAGE` exactly once here; nothing reads the
-    /// variable again per RPC.
+    /// `KIRI_CRI_SANDBOX_IMAGE`, `KIRI_CNI_CONF_DIR`, `KIRI_CNI_BIN_DIR`
+    /// and `KIRI_CNI_TIMEOUT_SECS` exactly once here; nothing reads them
+    /// again per RPC (M2.4).
     pub(crate) fn from_env() -> io::Result<Self> {
         let raw = std::env::var(SANDBOX_IMAGE_ENV).unwrap_or_default();
-        Self::from_value(&raw)
+        let mut config = Self::from_value(&raw)?;
+        if let Some(dir) = env_dir(CNI_CONF_DIR_ENV) {
+            config.cni_conf_dir = Some(dir);
+        }
+        if let Some(dir) = env_dir(CNI_BIN_DIR_ENV) {
+            config.cni_bin_dir = Some(dir);
+        }
+        if let Some(raw) = std::env::var_os(CNI_TIMEOUT_SECS_ENV) {
+            let text = raw.to_string_lossy();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let secs: u64 = trimmed.parse().map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "invalid {CNI_TIMEOUT_SECS_ENV} value {text:?}: expected positive integer seconds"
+                        ),
+                    )
+                })?;
+                if secs == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("invalid {CNI_TIMEOUT_SECS_ENV} value {text:?}: must be > 0"),
+                    ));
+                }
+                config.cni_timeout = Duration::from_secs(secs);
+            }
+        }
+        Ok(config)
+    }
+
+    /// Overrides the CNI directories and timeout (used by tests and any
+    /// future explicit configuration path; production uses `from_env`).
+    pub(crate) fn with_cni(
+        mut self,
+        conf_dir: Option<PathBuf>,
+        bin_dir: Option<PathBuf>,
+        timeout: Duration,
+    ) -> Self {
+        self.cni_conf_dir = conf_dir;
+        self.cni_bin_dir = bin_dir;
+        self.cni_timeout = timeout;
+        self
+    }
+
+    /// The effective CNI configuration directories, in search order: the
+    /// explicit override alone, else the Linux defaults (system dir,
+    /// then the K3s data-directory layout).
+    pub(crate) fn cni_conf_dirs(&self) -> Vec<PathBuf> {
+        match &self.cni_conf_dir {
+            Some(dir) => vec![dir.clone()],
+            None => DEFAULT_CNI_CONF_DIRS.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// The effective CNI plugin binary directories, in search order.
+    pub(crate) fn cni_bin_dirs(&self) -> Vec<PathBuf> {
+        match &self.cni_bin_dir {
+            Some(dir) => vec![dir.clone()],
+            None => DEFAULT_CNI_BIN_DIRS.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// The per-plugin CNI execution timeout.
+    pub(crate) fn cni_timeout(&self) -> Duration {
+        self.cni_timeout
+    }
+
+    /// Builds the native CNI executor from this captured configuration.
+    pub(crate) fn cni_executor(&self) -> CniExecutor {
+        CniExecutor::new(self.cni_conf_dirs(), self.cni_bin_dirs(), self.cni_timeout)
     }
 
     /// Builds the configuration from an explicit value (split out so the
@@ -62,7 +167,12 @@ impl CriConfig {
             })?;
             trimmed.to_string()
         };
-        Ok(Self { sandbox_image })
+        Ok(Self {
+            sandbox_image,
+            cni_conf_dir: None,
+            cni_bin_dir: None,
+            cni_timeout: DEFAULT_CNI_TIMEOUT,
+        })
     }
 
     /// The configured pause image reference (never empty).
@@ -96,6 +206,18 @@ impl CriConfig {
         Status::not_found(format!(
             "sandbox image {name:?} is not available locally; pull it with `kiri pull {name}` or set {SANDBOX_IMAGE_ENV} to a locally available image (default is {DEFAULT_SANDBOX_IMAGE:?})"
         ))
+    }
+}
+
+/// Reads a directory env override: unset/empty/whitespace → `None`.
+fn env_dir(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os(name)?;
+    let text = raw.to_string_lossy();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
     }
 }
 

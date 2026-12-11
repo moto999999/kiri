@@ -71,6 +71,7 @@
 //! daemon — including the degraded-storage path and every other consumer of
 //! `daemon/mod.rs::run` — from needing `protoc` on PATH.
 
+pub(crate) mod cni;
 pub(crate) mod config;
 pub(crate) mod containers;
 pub(crate) mod generated;
