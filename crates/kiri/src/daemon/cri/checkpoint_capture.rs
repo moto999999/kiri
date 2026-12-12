@@ -183,8 +183,6 @@ pub struct CaptureRequest {
 pub struct CaptureOutcome {
     pub checkpoint_id: String,
     pub engine_container_id: String,
-    /// The published artifact directory under the registry root.
-    pub artifact_root: PathBuf,
     pub criu_file_count: u32,
     pub criu_total_bytes: u64,
 }
@@ -888,7 +886,6 @@ pub fn capture_checkpoint(
     // original container was verified resumed by the agent.
     drop(guard);
     Ok(CaptureOutcome {
-        artifact_root: registry.root().join(&checkpoint_id),
         checkpoint_id,
         engine_container_id: engine_id,
         criu_file_count: criu_count,
@@ -1082,7 +1079,36 @@ pub(crate) fn validate_export_location(location: &str) -> Result<PathBuf, Captur
 /// hard-linked into place — link failure (`AlreadyExists`) proves the
 /// no-replace property against a racing creator. Export is a copy of
 /// the validated internal artifact; the registry layout is unchanged.
+///
+/// The export holds a registry read lease for its whole duration:
+/// concurrent deletion/quarantine of the artifact is refused while
+/// files are being read, so an export can never tar a half-removed
+/// tree. Acquiring the lease also fully validates the artifact.
 pub(crate) fn export_artifact(
+    registry: &CheckpointRegistry,
+    checkpoint_id: &str,
+    location: &Path,
+    deadline: Instant,
+) -> Result<(), CaptureError> {
+    ensure_time(deadline).map_err(|_| {
+        CaptureError::DeadlineExceeded(
+            "checkpoint was published but the export exceeded the timeout".to_string(),
+        )
+    })?;
+    let _lease = registry
+        .acquire_lease(checkpoint_id)
+        .map_err(registry_error)?;
+    let artifact_root = registry.root().join(checkpoint_id);
+    export_artifact_leased(&artifact_root, location, deadline)
+}
+
+/// The export core: caller must hold the artifact (registry lease or
+/// an equivalent guarantee the tree cannot be deleted mid-read).
+/// Descriptor-relative and no-follow on Unix (below): enumeration,
+/// stat, and open failures all propagate — an archive is never
+/// reported complete after silently omitting a file, and symlinks or
+/// special files in the artifact refuse the export outright.
+pub(crate) fn export_artifact_leased(
     artifact_root: &Path,
     location: &Path,
     deadline: Instant,
@@ -1095,35 +1121,6 @@ pub(crate) fn export_artifact(
     let parent = location
         .parent()
         .ok_or_else(|| CaptureError::Internal("export location has no parent".to_string()))?;
-    // Deterministic sorted entry list from the published tree.
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let mut stack = vec![artifact_root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let read = std::fs::read_dir(&dir)
-            .map_err(|e| CaptureError::Internal(format!("export scan {}: {e}", dir.display())))?;
-        for entry in read.flatten() {
-            let path = entry.path();
-            let md = path.symlink_metadata().map_err(|e| {
-                CaptureError::Internal(format!("export scan {}: {e}", path.display()))
-            })?;
-            if md.file_type().is_symlink() {
-                return Err(CaptureError::Internal(format!(
-                    "published artifact entry {} is a symlink; refusing to export",
-                    path.display()
-                )));
-            } else if md.is_dir() {
-                stack.push(path);
-            } else if md.is_file() {
-                entries.push(path);
-            } else {
-                return Err(CaptureError::Internal(format!(
-                    "published artifact entry {} is not a regular file",
-                    path.display()
-                )));
-            }
-        }
-    }
-    entries.sort();
     let temp = parent.join(format!(
         ".kiri-checkpoint-export-{}-{}.tmp",
         std::process::id(),
@@ -1143,22 +1140,7 @@ pub(crate) fn export_artifact(
         {
             let mut builder = tar::Builder::new(&mut file);
             builder.follow_symlinks(false);
-            for path in &entries {
-                ensure_time(deadline).map_err(|_| {
-                    CaptureError::DeadlineExceeded(
-                        "checkpoint export exceeded the timeout".to_string(),
-                    )
-                })?;
-                let rel = path.strip_prefix(artifact_root).map_err(|_| {
-                    CaptureError::Internal("export entry escapes artifact".to_string())
-                })?;
-                let mut input = std::fs::File::open(path).map_err(|e| {
-                    CaptureError::Internal(format!("export read {}: {e}", path.display()))
-                })?;
-                builder
-                    .append_file(rel, &mut input)
-                    .map_err(|e| CaptureError::Internal(format!("export tar: {e}")))?;
-            }
+            append_artifact_tree(artifact_root, &mut builder, deadline)?;
             builder
                 .finish()
                 .map_err(|e| CaptureError::Internal(format!("export tar finish: {e}")))?;
@@ -1195,6 +1177,224 @@ pub(crate) fn export_artifact(
             )))
         }
     }
+}
+
+/// Appends every regular file of the artifact tree, in deterministic
+/// per-directory sorted order.
+#[cfg(unix)]
+fn append_artifact_tree<W: io::Write>(
+    artifact_root: &Path,
+    builder: &mut tar::Builder<W>,
+    deadline: Instant,
+) -> Result<(), CaptureError> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(artifact_root)
+        .map_err(|e| {
+            CaptureError::Internal(format!(
+                "export open artifact {}: {e}",
+                artifact_root.display()
+            ))
+        })?;
+    append_dir(&root, Path::new(""), builder, deadline)
+}
+
+#[cfg(unix)]
+fn append_dir<W: io::Write>(
+    dir: &std::fs::File,
+    rel_dir: &Path,
+    builder: &mut tar::Builder<W>,
+    deadline: Instant,
+) -> Result<(), CaptureError> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStringExt as _;
+    let mut names = export_read_dir_names(dir)?;
+    names.sort();
+    for name in names {
+        if name == b"." || name == b".." {
+            continue;
+        }
+        ensure_time(deadline).map_err(|_| {
+            CaptureError::DeadlineExceeded("checkpoint export exceeded the timeout".to_string())
+        })?;
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let child_rel = rel_dir.join(std::ffi::OsString::from_vec(name.clone()));
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| CaptureError::Internal(format!("export entry {shown:?} contains NUL")))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatat relative to the pinned descriptor, no-follow.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(CaptureError::Internal(format!(
+                "export stat {}: {}",
+                child_rel.display(),
+                io::Error::last_os_error()
+            )));
+        }
+        let open_child = |flags: libc::c_int| -> Result<std::fs::File, CaptureError> {
+            // SAFETY: NUL-terminated name relative to our descriptor.
+            let fd = unsafe { libc::openat(dir.as_raw_fd(), cname.as_ptr(), flags) };
+            if fd < 0 {
+                return Err(CaptureError::Internal(format!(
+                    "export open {}: {}",
+                    child_rel.display(),
+                    io::Error::last_os_error()
+                )));
+            }
+            // SAFETY: fresh owned descriptor from openat.
+            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+        };
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                let sub = open_child(
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )?;
+                append_dir(&sub, &child_rel, builder, deadline)?;
+            }
+            libc::S_IFREG => {
+                // O_NONBLOCK guards the stat/open race (a swap to a
+                // FIFO must never block the export); the opened
+                // descriptor is re-verified regular before reading.
+                let mut input = open_child(
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )?;
+                let opened = input.metadata().map_err(|e| {
+                    CaptureError::Internal(format!("export stat {}: {e}", child_rel.display()))
+                })?;
+                if !opened.is_file() {
+                    return Err(CaptureError::Internal(format!(
+                        "published artifact entry {} is not a regular file",
+                        child_rel.display()
+                    )));
+                }
+                builder.append_file(&child_rel, &mut input).map_err(|e| {
+                    CaptureError::Internal(format!("export tar {}: {e}", child_rel.display()))
+                })?;
+            }
+            libc::S_IFLNK => {
+                return Err(CaptureError::Internal(format!(
+                    "published artifact entry {} is a symlink; refusing to export",
+                    child_rel.display()
+                )));
+            }
+            _ => {
+                return Err(CaptureError::Internal(format!(
+                    "published artifact entry {} is not a regular file",
+                    child_rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Entry names of a pinned directory descriptor via `fdopendir` on a
+/// duplicate (the original descriptor stays usable for openat).
+/// Any readdir failure (errno set at end-of-stream) propagates.
+#[cfg(unix)]
+fn export_read_dir_names(dir: &std::fs::File) -> Result<Vec<Vec<u8>>, CaptureError> {
+    use std::os::fd::IntoRawFd as _;
+    let dup = dir
+        .try_clone()
+        .map_err(|e| CaptureError::Internal(format!("export scan duplicate descriptor: {e}")))?;
+    let fd = dup.into_raw_fd();
+    // SAFETY: fdopendir takes ownership of the duplicate descriptor.
+    let dirp = unsafe { libc::fdopendir(fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: still ours on failure; close it.
+        unsafe { libc::close(fd) };
+        return Err(CaptureError::Internal(format!(
+            "export scan fdopendir: {err}"
+        )));
+    }
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: dirp is a live DIR stream; errno is cleared before
+        // each call so a NULL return with errno==0 is end-of-stream.
+        unsafe { *libc::__errno_location() = 0 };
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            // SAFETY: DIR stream still owned by us.
+            unsafe { libc::closedir(dirp) };
+            if errno != 0 {
+                return Err(CaptureError::Internal(format!(
+                    "export scan readdir: errno {errno}"
+                )));
+            }
+            break;
+        }
+        // SAFETY: d_name is a NUL-terminated name in the dirent.
+        let name = unsafe {
+            std::ffi::CStr::from_ptr((*ent).d_name.as_ptr())
+                .to_bytes()
+                .to_vec()
+        };
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// Non-Unix fallback (the CRI tree is Linux-only in production):
+/// strict path walk with propagated iterator errors and symlinks
+/// refused by metadata. Kept semantically identical to the Unix
+/// walk minus descriptor-relative pinning.
+#[cfg(not(unix))]
+fn append_artifact_tree<W: io::Write>(
+    artifact_root: &Path,
+    builder: &mut tar::Builder<W>,
+    deadline: Instant,
+) -> Result<(), CaptureError> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![artifact_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = std::fs::read_dir(&dir)
+            .map_err(|e| CaptureError::Internal(format!("export scan {}: {e}", dir.display())))?;
+        for entry in read {
+            let entry = entry.map_err(|e| {
+                CaptureError::Internal(format!("export scan {}: {e}", dir.display()))
+            })?;
+            let path = entry.path();
+            let md = path.symlink_metadata().map_err(|e| {
+                CaptureError::Internal(format!("export scan {}: {e}", path.display()))
+            })?;
+            if md.file_type().is_symlink() || (!md.is_dir() && !md.is_file()) {
+                return Err(CaptureError::Internal(format!(
+                    "published artifact entry {} is not a plain file or directory; refusing to export",
+                    path.display()
+                )));
+            } else if md.is_dir() {
+                stack.push(path);
+            } else {
+                entries.push(path);
+            }
+        }
+    }
+    entries.sort();
+    for path in &entries {
+        ensure_time(deadline).map_err(|_| {
+            CaptureError::DeadlineExceeded("checkpoint export exceeded the timeout".to_string())
+        })?;
+        let rel = path
+            .strip_prefix(artifact_root)
+            .map_err(|_| CaptureError::Internal("export entry escapes artifact".to_string()))?;
+        let mut input = std::fs::File::open(path)
+            .map_err(|e| CaptureError::Internal(format!("export read {}: {e}", path.display())))?;
+        builder
+            .append_file(rel, &mut input)
+            .map_err(|e| CaptureError::Internal(format!("export tar: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Maps the orchestration error taxonomy to gRPC status codes.
@@ -1283,7 +1483,9 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             let outcome = capture_checkpoint(&engine, &registry, agent.as_ref(), &request)?;
             // The artifact is published and the original verified
             // resumed; the export must still land for RPC success.
-            export_artifact(&outcome.artifact_root, &location, deadline)
+            // It runs under a registry lease (inside export_artifact),
+            // so the artifact cannot be deleted mid-export.
+            export_artifact(&registry, &outcome.checkpoint_id, &location, deadline)
                 .map_err(|e| match e {
                     CaptureError::DeadlineExceeded(m) => CaptureError::DeadlineExceeded(format!(
                         "checkpoint {} was published but not exported: {m}",
@@ -1758,7 +1960,7 @@ mod tests {
         }
         let location = dir.join("checkpoint.tar");
         let deadline = Instant::now() + Duration::from_secs(60);
-        export_artifact(&artifact, &location, deadline).unwrap();
+        export_artifact_leased(&artifact, &location, deadline).unwrap();
         let before = std::fs::read(&location).unwrap();
         let mut names: Vec<String> = Vec::new();
         let mut archive = tar::Archive::new(std::io::Cursor::new(&before));
@@ -1783,9 +1985,82 @@ mod tests {
             ]
         );
         // Second export to the same location: AlreadyExists, bytes intact.
-        let err = export_artifact(&artifact, &location, deadline).unwrap_err();
+        let err = export_artifact_leased(&artifact, &location, deadline).unwrap_err();
         assert_eq!(err.kind(), "AlreadyExists", "{err}");
         assert_eq!(std::fs::read(&location).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_refuses_symlink_and_special_and_cleans_temp() {
+        let dir = tempdir("unsafe");
+        let artifact = dir.join("artifact");
+        std::fs::create_dir_all(artifact.join("criu")).unwrap();
+        std::fs::write(artifact.join("criu/core-1.img"), b"img").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // Symlink in the artifact: refused, no location, no temp debris.
+        std::os::unix::fs::symlink("/etc/passwd", artifact.join("criu/evil.img")).unwrap();
+        let location = dir.join("out.tar");
+        let err = export_artifact_leased(&artifact, &location, deadline).unwrap_err();
+        assert_eq!(err.kind(), "Internal", "{err}");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!location.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp archive must be cleaned: {leftovers:?}"
+        );
+        std::fs::remove_file(artifact.join("criu/evil.img")).unwrap();
+
+        // FIFO (special file): refused the same way.
+        let cpath =
+            std::ffi::CString::new(artifact.join("criu/pipe").as_os_str().as_encoded_bytes())
+                .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o644) }, 0);
+        let err = export_artifact_leased(&artifact, &location, deadline).unwrap_err();
+        assert_eq!(err.kind(), "Internal", "{err}");
+        assert!(!location.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_under_registry_lease_blocks_deletion() {
+        let (engine, id, dir, registry) = setup("exportlease");
+        let files = files();
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts: ok_facts(),
+            report: ok_report(&files),
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let outcome = capture_checkpoint(&engine, &registry, &agent, &request(&id)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+
+        // While a lease is held, deletion is refused — and an export
+        // (which takes its own lease) still completes.
+        let lease = registry.acquire_lease(&outcome.checkpoint_id).unwrap();
+        assert!(matches!(
+            registry.delete(&outcome.checkpoint_id),
+            Err(RegistryError::Leased(_))
+        ));
+        let loc = dir.join("leased-export.tar");
+        export_artifact(&registry, &outcome.checkpoint_id, &loc, deadline).unwrap();
+        assert!(loc.exists());
+        drop(lease);
+
+        // After release, deletion works; exporting the gone artifact
+        // then fails cleanly with nothing written.
+        registry.delete(&outcome.checkpoint_id).unwrap();
+        let loc2 = dir.join("gone-export.tar");
+        assert!(export_artifact(&registry, &outcome.checkpoint_id, &loc2, deadline).is_err());
+        assert!(!loc2.exists());
+        drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

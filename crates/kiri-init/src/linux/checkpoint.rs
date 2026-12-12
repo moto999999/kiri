@@ -244,52 +244,114 @@ struct UpperScan {
     size: u64,
     files: u32,
     socket: bool,
-    detail: String,
 }
 
-/// No-follow pre-scan of the writable upperdir: counts entries and
-/// apparent regular-file bytes, and refuses sockets (tar cannot
-/// represent them; silently skipping one could lose workload state).
-fn scan_upper(upper: &Path) -> UpperScan {
-    let mut scan = UpperScan::default();
-    match upper.symlink_metadata() {
-        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => scan.exists = true,
-        Ok(_) => {
-            scan.detail = "upperdir is not a plain directory".to_string();
-            return scan;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return scan,
-        Err(e) => {
-            scan.detail = format!("upperdir stat: {e}");
-            return scan;
-        }
+/// Names in an already-pinned directory descriptor, via
+/// `/proc/self/fd/<fd>` (listing follows the descriptor, never a
+/// path that could have been swapped). Iterator errors propagate.
+fn read_dir_names(dir: &fs::File, what: &str) -> Result<Vec<Vec<u8>>, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let entries = fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))
+        .map_err(|e| format!("{what} enumerate: {e}"))?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{what} enumerate: {e}"))?;
+        names.push(entry.file_name().as_bytes().to_vec());
     }
-    let mut stack = vec![upper.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(v) => v,
-            Err(e) => {
-                scan.detail = format!("upperdir read {}: {e}", dir.display());
-                return scan;
-            }
+    Ok(names)
+}
+
+fn open_at_dir(dir: &fs::File, name: &std::ffi::CString) -> Result<fs::File, String> {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    // SAFETY: `name` is NUL-terminated; O_NOFOLLOW + O_DIRECTORY pin
+    // a plain subdirectory of the descriptor's directory.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "openat {}: {}",
+            String::from_utf8_lossy(name.as_bytes()),
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: fresh owned descriptor from openat.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn scan_dir_into(dir: &fs::File, scan: &mut UpperScan) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    for name in read_dir_names(dir, "upperdir")? {
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let cname = std::ffi::CString::new(name)
+            .map_err(|_| format!("upperdir entry {shown:?} contains a NUL byte"))?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatat relative to the pinned descriptor, no-follow.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            // Symlink metadata: the type decision never follows a link.
-            let Ok(md) = path.symlink_metadata() else {
-                continue;
-            };
-            scan.files += 1;
-            if md.file_type().is_socket() {
-                scan.socket = true;
-            } else if md.is_dir() {
-                stack.push(path);
-            } else if md.is_file() {
-                scan.size = scan.size.saturating_add(md.len());
+        if rc != 0 {
+            return Err(format!(
+                "upperdir stat {shown}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        scan.files += 1;
+        match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                let sub = open_at_dir(dir, &cname)?;
+                scan_dir_into(&sub, scan)?;
+            }
+            libc::S_IFREG => {
+                scan.size = scan.size.saturating_add(st.st_size.max(0) as u64);
+            }
+            libc::S_IFSOCK => scan.socket = true,
+            libc::S_IFLNK | libc::S_IFIFO | libc::S_IFBLK | libc::S_IFCHR => {}
+            other => {
+                return Err(format!(
+                    "upperdir entry {shown} has unrepresentable type {other:o}"
+                ));
             }
         }
     }
-    scan
+    Ok(())
+}
+
+/// Descriptor-relative, no-follow pre-scan of the writable upperdir:
+/// counts entries and apparent regular-file bytes, and flags sockets
+/// (tar cannot represent them; silently skipping one could lose
+/// workload state). Every enumeration, stat, and open failure is an
+/// `Err` — an incomplete scan is never returned as a valid one.
+/// Symlinks are counted but never followed or traversed (GNU tar
+/// archives them as links). A missing upperdir is `exists=false`
+/// (the read-only-rootfs case preflight already rejects).
+fn scan_upper(upper: &Path) -> Result<UpperScan, String> {
+    let mut scan = UpperScan::default();
+    let root = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(upper)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(scan),
+        Err(e) => return Err(format!("upperdir open {}: {e}", upper.display())),
+    };
+    scan.exists = true;
+    scan_dir_into(&root, &mut scan)?;
+    Ok(scan)
 }
 
 fn etc_path(run_etc_root: &Path, engine_id: &str, name: &str) -> PathBuf {
@@ -404,7 +466,17 @@ pub fn preflight(
     report.ns_codes = ns_codes(root_pid, &view.all_roots);
     let mut mount_flags = classify_mounts(root_pid, engine_id);
     let upper = paths.containers.join(engine_id).join("upper");
-    let scan = scan_upper(&upper);
+    // An incomplete upper scan is a failed preflight, never an OK
+    // with a partial count (a socket is still reported via flags:
+    // it is a complete scan that found one).
+    let scan = match scan_upper(&upper) {
+        Ok(scan) => scan,
+        Err(e) => {
+            report.state = checkpoint_state::INTERNAL;
+            report.detail = sanitize(&format!("upperdir scan incomplete: {e}"), 512);
+            return report;
+        }
+    };
     if !scan.exists {
         mount_flags |= checkpoint_mounts::UPPER_MISSING;
     }
@@ -426,11 +498,7 @@ pub fn preflight(
         64,
     );
     report.state = checkpoint_state::OK;
-    report.detail = if scan.detail.is_empty() {
-        "ok".to_string()
-    } else {
-        sanitize(&scan.detail, 512)
-    };
+    report.detail = "ok".to_string();
     report
 }
 
@@ -738,14 +806,20 @@ pub fn capture<R: ProbeRunner>(
     if dump_state.is_none() {
         // Consistency window: tree stopped, snapshot now.
         let upper = paths.containers.join(engine_id).join("upper");
-        let scan = scan_upper(&upper);
+        let scan = match scan_upper(&upper) {
+            Ok(scan) => scan,
+            Err(e) => {
+                snapshot_state = Some(checkpoint_state::SNAPSHOT_FAILED);
+                snapshot_detail = e;
+                UpperScan::default()
+            }
+        };
         report.upper_files = scan.files;
-        if scan.socket {
+        if snapshot_state.is_some() {
+            // Scan failed above; snapshot_state already set.
+        } else if scan.socket {
             snapshot_state = Some(checkpoint_state::SNAPSHOT_FAILED);
             snapshot_detail = "upperdir contains a socket tar cannot represent".to_string();
-        } else if !scan.detail.is_empty() {
-            snapshot_state = Some(checkpoint_state::SNAPSHOT_FAILED);
-            snapshot_detail = scan.detail.clone();
         } else {
             match snapshot_upper(
                 &upper,
@@ -888,53 +962,136 @@ fn snapshot_tar_outcome(outcome: CommandOutcome) -> Result<(), String> {
     ))
 }
 
-fn inventory(stage: &Path) -> Result<(Vec<String>, u32, u64), String> {
-    let mut lines = Vec::new();
-    let mut criu_count = 0u32;
-    let mut criu_total = 0u64;
-    let mut stack = vec![stage.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("inventory {}: {e}", dir.display()))?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let md = path
-                .symlink_metadata()
-                .map_err(|e| format!("inventory {}: {e}", path.display()))?;
-            let rel = path
-                .strip_prefix(stage)
-                .map_err(|_| "inventory path escapes staging".to_string())?
-                .to_string_lossy()
-                .replace('\\', "/");
-            if md.is_dir() {
-                if !rel.contains('/') && !matches!(rel.as_str(), "criu" | "rootfs" | "external") {
+fn valid_staged_component(part: &[u8]) -> bool {
+    !part.is_empty()
+        && part != b"."
+        && part != b".."
+        && part
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Default)]
+struct InventoryState {
+    lines: Vec<String>,
+    criu_count: u32,
+    criu_total: u64,
+    top_dirs: std::collections::HashSet<String>,
+    saw_upper_tar: bool,
+}
+
+fn inventory_walk(dir: &fs::File, prefix: &str, st: &mut InventoryState) -> Result<(), String> {
+    use std::os::fd::AsRawFd as _;
+    for name_bytes in read_dir_names(dir, "inventory")? {
+        let shown = String::from_utf8_lossy(&name_bytes).into_owned();
+        let name = std::str::from_utf8(&name_bytes)
+            .map_err(|_| format!("inventory: non-UTF-8 entry name {shown:?}"))?;
+        if !valid_staged_component(name.as_bytes()) {
+            return Err(format!(
+                "inventory: entry name {name:?} is not a plain staged component"
+            ));
+        }
+        let rel = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if rel.split('/').count() > 8 {
+            return Err(format!("inventory: staged path {rel:?} is too deep"));
+        }
+        let cname = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| format!("inventory: entry {rel:?} contains a NUL byte"))?;
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fstatat relative to the pinned descriptor, no-follow.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                cname.as_ptr(),
+                &mut stat,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "inventory {rel}: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        match stat.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => {
+                if prefix.is_empty() {
+                    if !matches!(name, "criu" | "rootfs" | "external") {
+                        return Err(format!(
+                            "inventory: unexpected top-level directory {name:?}"
+                        ));
+                    }
+                    st.top_dirs.insert(name.to_string());
+                }
+                let sub = open_at_dir(dir, &cname).map_err(|e| format!("inventory {rel}: {e}"))?;
+                inventory_walk(&sub, &rel, st)?;
+            }
+            libc::S_IFREG => {
+                if prefix.is_empty() {
+                    // The only tolerated staging-root files are CRIU
+                    // diagnostics (never artifact payloads). Anything
+                    // else at the top level is unknown: fail closed
+                    // rather than silently omitting it.
+                    if !matches!(name, "dump.log" | "stats-dump") {
+                        return Err(format!("inventory: unexpected top-level file {name:?}"));
+                    }
                     continue;
                 }
-                stack.push(path);
-            } else if md.is_file() {
-                if !rel.contains('/') {
-                    // CRIU work files at the staging root (dump.log,
-                    // stats-dump) are diagnostics, not artifact payloads.
-                    continue;
+                let size = stat.st_size.max(0) as u64;
+                if rel == "rootfs/upper.tar" {
+                    st.saw_upper_tar = true;
                 }
                 if rel.starts_with("criu/") {
-                    criu_count += 1;
-                    criu_total = criu_total.saturating_add(md.len());
+                    st.criu_count += 1;
+                    st.criu_total = st.criu_total.saturating_add(size);
                 }
-                lines.push(format!("{rel}\t{}", md.len()));
-            } else {
+                st.lines.push(format!("{rel}\t{size}"));
+            }
+            other => {
                 return Err(format!(
-                    "staged entry {} is not a regular file",
-                    path.display()
+                    "inventory: staged entry {rel} is not a plain directory or regular file (type {other:o})"
                 ));
             }
         }
     }
-    lines.sort();
-    if criu_count == 0 {
+    Ok(())
+}
+
+/// The CRIU staging inventory: an authoritative, complete, sorted
+/// description of the payloads about to be pulled. Descriptor-
+/// relative and no-follow; every enumeration/stat/open failure,
+/// symlink, special file, non-UTF-8 name, unrepresentable path, and
+/// unknown top-level entry is an `Err` — an incomplete inventory is
+/// never returned as OK. Only the documented CRIU diagnostic files
+/// (`dump.log`, `stats-dump`) at the staging root are tolerated
+/// outside the payload directories.
+fn inventory(stage: &Path) -> Result<(Vec<String>, u32, u64), String> {
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(stage)
+        .map_err(|e| format!("inventory open {}: {e}", stage.display()))?;
+    let mut st = InventoryState::default();
+    inventory_walk(&root, "", &mut st)?;
+    for required in ["criu", "rootfs", "external"] {
+        if !st.top_dirs.contains(required) {
+            return Err(format!(
+                "inventory: staging is missing the {required}/ directory"
+            ));
+        }
+    }
+    if !st.saw_upper_tar {
+        return Err("inventory: staging is missing rootfs/upper.tar".to_string());
+    }
+    st.lines.sort();
+    if st.criu_count == 0 {
         return Err("CRIU produced no images".to_string());
     }
-    Ok((lines, criu_count, criu_total))
+    Ok((st.lines, st.criu_count, st.criu_total))
 }
 
 /// Host-side pull of one staged file. Confined to the staging tree:
@@ -983,9 +1140,17 @@ pub fn read_file_chunk(
     }
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&cur)
         .map_err(|e| format!("staged {}: {e}", cur.display()))?;
+    // Re-verify the opened descriptor itself (the metadata check
+    // above raced the open): only a regular file is pulled.
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("staged {}: {e}", cur.display()))?;
+    if !opened.is_file() {
+        return Err("staged path is not a regular file".to_string());
+    }
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("staged seek: {e}"))?;
@@ -1374,5 +1539,185 @@ mod tests {
         assert_eq!(report.ns_codes[1], checkpoint_ns::HOST);
         assert_eq!(report.etc_sizes, [6, 20, 22]);
         assert!(report.upper_files >= 4);
+    }
+
+    // ---- fail-closed filesystem enumeration (M2.15.1) ---------------------
+
+    fn temp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "kiri-ckpt-fs-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn scan_upper_missing_symlink_root_and_symlink_escape() {
+        let root = temp_root("scan");
+        // Missing upper: exists=false, no error (read-only case).
+        let missing = scan_upper(&root.join("nope")).unwrap();
+        assert!(!missing.exists);
+
+        let upper = root.join("upper");
+        fs::create_dir_all(upper.join("sub")).unwrap();
+        fs::write(upper.join("sub/f.txt"), b"12345").unwrap();
+        fs::write(upper.join("top"), b"ab").unwrap();
+        // Symlink *to a directory* outside the tree: counted as a
+        // link, never traversed (outside file must not be counted).
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"must-not-count").unwrap();
+        std::os::unix::fs::symlink(&outside, upper.join("linkdir")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", upper.join("esc")).unwrap();
+        nix_mkfifo(&upper.join("pipe")).unwrap();
+        let scan = scan_upper(&upper).unwrap();
+        assert!(scan.exists);
+        // sub, sub/f.txt, top, linkdir, esc, pipe = 6; outside/secret excluded.
+        assert_eq!(scan.files, 6, "{scan:?}");
+        assert_eq!(scan.size, 7);
+        assert!(!scan.socket);
+
+        // A symlink as the upper root itself is refused (O_NOFOLLOW).
+        let link_root = root.join("upper-link");
+        std::os::unix::fs::symlink(&upper, &link_root).unwrap();
+        assert!(scan_upper(&link_root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_upper_socket_is_flagged_and_errors_propagate() {
+        let root = temp_root("scan-sock");
+        let upper = root.join("upper");
+        fs::create_dir_all(&upper).unwrap();
+        let listener = UnixListener::bind(upper.join("sock")).unwrap();
+        drop(listener);
+        let scan = scan_upper(&upper).unwrap();
+        assert!(scan.socket, "{scan:?}");
+
+        // Permission-denied subdirectory: an error, never a partial scan.
+        if unsafe { libc::geteuid() } != 0 {
+            let locked = root.join("upper2/sub");
+            fs::create_dir_all(&locked).unwrap();
+            fs::write(locked.join("f"), b"x").unwrap();
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            let denied = root.join("upper2");
+            let result = scan_upper(&denied);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                result.is_err(),
+                "permission failure must propagate: {result:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn valid_stage(name: &str) -> PathBuf {
+        let stage = temp_root(name).join("stage");
+        for d in ["criu", "rootfs", "external"] {
+            fs::create_dir_all(stage.join(d)).unwrap();
+        }
+        fs::write(stage.join("criu/core-1.img"), b"img-one").unwrap();
+        fs::write(stage.join("criu/pstree.img"), b"img-two").unwrap();
+        fs::write(stage.join("rootfs/upper.tar"), b"tar-bytes").unwrap();
+        fs::write(stage.join("external/etc-hosts"), b"hosts").unwrap();
+        fs::write(stage.join("dump.log"), b"log").unwrap();
+        fs::write(stage.join("stats-dump"), b"stats").unwrap();
+        stage
+    }
+
+    #[test]
+    fn inventory_accepts_valid_stage_and_sorts() {
+        let stage = valid_stage("inv-ok");
+        let (lines, count, total) = inventory(&stage).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(total, 14);
+        assert_eq!(
+            lines,
+            [
+                "criu/core-1.img\t7",
+                "criu/pstree.img\t7",
+                "external/etc-hosts\t5",
+                "rootfs/upper.tar\t9",
+            ]
+        );
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+    }
+
+    #[test]
+    fn inventory_rejects_unknown_and_unsafe_entries() {
+        // Unknown top-level file.
+        let stage = valid_stage("inv-top-file");
+        fs::write(stage.join("mystery"), b"x").unwrap();
+        assert!(
+            inventory(&stage)
+                .unwrap_err()
+                .contains("unexpected top-level")
+        );
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        // Unknown top-level directory.
+        let stage = valid_stage("inv-top-dir");
+        fs::create_dir_all(stage.join("extra")).unwrap();
+        fs::write(stage.join("extra/f"), b"x").unwrap();
+        assert!(
+            inventory(&stage)
+                .unwrap_err()
+                .contains("unexpected top-level")
+        );
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        // Symlink inside a payload directory.
+        let stage = valid_stage("inv-symlink");
+        std::os::unix::fs::symlink("/etc/passwd", stage.join("criu/link.img")).unwrap();
+        assert!(inventory(&stage).is_err());
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        // FIFO inside a payload directory.
+        let stage = valid_stage("inv-fifo");
+        nix_mkfifo(&stage.join("criu/pipe")).unwrap();
+        assert!(inventory(&stage).is_err());
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        // Non-UTF-8 filename must not be lossily replaced.
+        let stage = valid_stage("inv-nonutf8");
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, b'.', b'i', b'm', b'g']);
+            fs::write(stage.join("criu").join(bad), b"x").unwrap();
+        }
+        assert!(inventory(&stage).unwrap_err().contains("non-UTF-8"));
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        // Unrepresentable name for the chunk API ('+' is refused there).
+        let stage = valid_stage("inv-plus");
+        fs::write(stage.join("criu/a+b.img"), b"x").unwrap();
+        assert!(inventory(&stage).is_err());
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+    }
+
+    #[test]
+    fn inventory_requires_payload_dirs_and_upper_tar() {
+        let stage = valid_stage("inv-missing-ext");
+        let _ = fs::remove_dir_all(stage.join("external"));
+        assert!(inventory(&stage).is_err());
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        let stage = valid_stage("inv-missing-tar");
+        let _ = fs::remove_file(stage.join("rootfs/upper.tar"));
+        assert!(inventory(&stage).unwrap_err().contains("upper.tar"));
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
+
+        let stage = valid_stage("inv-no-criu");
+        let _ = fs::remove_file(stage.join("criu/core-1.img"));
+        let _ = fs::remove_file(stage.join("criu/pstree.img"));
+        assert!(inventory(&stage).is_err());
+        let _ = fs::remove_dir_all(stage.parent().unwrap());
     }
 }
