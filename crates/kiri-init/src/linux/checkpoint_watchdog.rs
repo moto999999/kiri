@@ -3172,4 +3172,31 @@ mod tests {
         }
         let _ = child.wait();
     }
+    #[test]
+    fn watchdog_spawn_refuses_non_host_topology() {
+        // The VM-guest PID 1 gate: without KIRI_AGENT_DIR the agent
+        // is not a host process and no independent guardian can
+        // outlive it — spawn must refuse before anything else.
+        let prev = std::env::var_os("KIRI_AGENT_DIR");
+        // SAFETY: test-local env mutation, restored below; the
+        // topology check reads it at call time.
+        unsafe { std::env::remove_var("KIRI_AGENT_DIR") };
+        let req = WatchdogRequest {
+            checkpoint_id: "ckpt-topo".into(),
+            root_pid: 4242,
+            root_starttime: 777,
+            images_dir: PathBuf::from("/tmp/stage-ckpt-topo/criu"),
+            arm_for: Duration::from_secs(60),
+        };
+        let result = WatchdogClient::spawn(&req);
+        // SAFETY: restore the environment exactly as found.
+        unsafe {
+            match &prev {
+                Some(v) => std::env::set_var("KIRI_AGENT_DIR", v),
+                None => std::env::remove_var("KIRI_AGENT_DIR"),
+            }
+        }
+        let err = result.err().expect("non-host topology must refuse spawn");
+        assert!(err.contains("PID 1 topology"), "got: {err}");
+    }
 }
