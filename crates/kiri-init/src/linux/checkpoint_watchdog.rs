@@ -10,17 +10,25 @@
 //!   CRIU may stop anything; no ready watchdog ⇒ no dump;
 //! * pins the container root identity (pid + starttime + agent ppid)
 //!   and validates it at arm time;
-//! * learns the CRIU subprocess identity the moment it spawns
-//!   (`CRIU` message, acked) so a recovery can stop a still-running
-//!   dump before touching the tree;
+//! * **spawns and owns CRIU itself** (M2.15.2): the agent sends a
+//!   bounded `LAUNCH` request, the watchdog derives the exact argv
+//!   from the `HELLO`-pinned identity, resolves the trusted
+//!   executable itself, spawns the child, pidfd-pins and
+//!   starttime-validates it before reporting `CRIU_STARTED`, and
+//!   supervises it to a positively-confirmed exit. There is no
+//!   spawn→notify window: the tracking process is the spawner, so
+//!   agent death at any point leaves CRIU already supervised;
 //! * monitors a private socketpair channel: agent death closes it
 //!   (EOF), a lost/failed `DISARM` ack fails the capture, and an
 //!   overall deadline bounds the armed lifetime;
-//! * on agent loss: stops/awaits CRIU (pidfd SIGKILL, identity
-//!   validated; cmdline-scan fallback for the spawn→notify window),
-//!   takes a fresh census, and resumes the original tree with the
-//!   same [`super::procfs::resume_tree`] protocol the agent uses —
-//!   then exits and never publishes anything.
+//! * on agent loss: runs the explicit CRIU termination barrier
+//!   ([`Termination`]): every tracked CRIU process and helper is
+//!   pidfd-pinned, frozen, SIGKILLed and positively confirmed gone
+//!   — plus a fresh complete discovery proving no related process
+//!   remains — *before* the shared
+//!   [`super::procfs::resume_tree`] protocol touches the tree. An
+//!   unconfirmed termination never resumes anything: the watchdog
+//!   stays alive, fail-closed, retrying (see the M2.15.2 report).
 //!
 //! Independence: the watchdog is `setsid()` (own session/process
 //! group) before exec, inherits no agent descriptors except the
@@ -51,7 +59,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::procfs::{
-    ProcSource as _, RealProcSource, ResumeOptions, ensure_pidfd_support, resume_tree,
+    ProcError, ProcSource, RealProcSource, ResumeOptions, TaskInfo, ensure_pidfd_support,
+    resume_tree,
 };
 
 /// argv[1] sentinel selecting watchdog mode in `linux::main`.
@@ -62,6 +71,39 @@ const MAX_ARM_SECS: u64 = 900;
 const RECOVERY_BUDGET: Duration = Duration::from_secs(30);
 /// Agent-side READY handshake bound.
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounds on a `LAUNCH` request the watchdog will accept.
+const MAX_LAUNCH_TIMEOUT_SECS: u64 = 900;
+const MAX_LAUNCH_OUTPUT: usize = 256 * 1024;
+/// Pause between termination-barrier attempts in recovery.
+const BARRIER_POLL: Duration = Duration::from_millis(50);
+
+/// The one CRIU argv this watchdog will ever run for a capture,
+/// derived from the `HELLO`-pinned root/images-dir plus fixed
+/// literals. Both the agent client (validation) and the watchdog
+/// (construction) use this single definition so they cannot drift.
+pub fn expected_criu_args(root_pid: i32, images_dir: &std::path::Path) -> Vec<String> {
+    let stage = images_dir.parent().unwrap_or(images_dir);
+    vec![
+        "dump".into(),
+        "--tree".into(),
+        root_pid.to_string(),
+        "--images-dir".into(),
+        images_dir.to_string_lossy().into_owned(),
+        "--leave-stopped".into(),
+        "--file-locks".into(),
+        "--external".into(),
+        "mnt[/etc/hostname]:hostname".into(),
+        "--external".into(),
+        "mnt[/etc/hosts]:hosts".into(),
+        "--external".into(),
+        "mnt[/etc/resolv.conf]:resolvconf".into(),
+        "--work-dir".into(),
+        stage.to_string_lossy().into_owned(),
+        "-o".into(),
+        stage.join("dump.log").to_string_lossy().into_owned(),
+        "-v2".into(),
+    ]
+}
 
 /// What the agent asks a watchdog to guard.
 #[derive(Debug, Clone)]
@@ -74,12 +116,47 @@ pub struct WatchdogRequest {
     pub arm_for: Duration,
 }
 
+/// One supervised CRIU launch request (agent side). `program` and
+/// `args` are the *expected* trusted invocation built by the agent;
+/// the production client validates them against the argv it derives
+/// from the `HELLO`-pinned identity before sending anything, and
+/// the watchdog derives its argv itself — an agent-supplied argv is
+/// never executed as-is. Fakes in tests consume `program`/`args`
+/// directly.
+#[derive(Debug, Clone)]
+pub struct CriuLaunchRequest {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub timeout: Duration,
+    pub max_output: usize,
+}
+
+/// The positively-confirmed outcome of one supervised CRIU run.
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // pid/starttime are provenance for callers/tests
+pub struct CriuLaunchOutcome {
+    pub pid: i32,
+    pub starttime: u64,
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub timed_out: bool,
+    pub output_truncated: bool,
+}
+
 /// An armed watchdog handle (agent side). One per capture.
 pub trait ResumeWatchdog: Send {
-    /// Records the CRIU subprocess identity; acked by the watchdog.
-    /// An error means the watchdog is gone/misbehaving and the agent
-    /// must stop CRIU and fail closed.
-    fn notify_criu(&self, pid: i32, starttime: u64) -> Result<(), String>;
+    /// Asks the watchdog to spawn, pin, supervise and reap CRIU,
+    /// returning only after CRIU's exit (and every helper's) is
+    /// positively confirmed and its bounded output delivered. An
+    /// error means supervision failed (watchdog refusal, channel
+    /// loss): the agent must fail the capture closed and resume
+    /// the tree itself.
+    fn launch_criu(&self, req: &CriuLaunchRequest) -> Result<CriuLaunchOutcome, String>;
+    /// Records the agent's verified-resumption completion. The
+    /// watchdog acks only in a terminal CRIU state; `DISARM` is
+    /// refused until this has been recorded.
+    fn resumed_verified(&self) -> Result<(), String>;
     /// Disarms after verified resumption. Only an explicit ack
     /// counts; a lost ack is an error (see [`WatchdogClient`]).
     fn disarm(&self) -> Result<(), String>;
@@ -118,6 +195,7 @@ struct LineChan {
     eof: bool,
 }
 
+#[derive(Debug)]
 enum LineRead {
     Line(String),
     Eof,
@@ -139,6 +217,64 @@ impl LineChan {
         self.stream.write_all(line.as_bytes())?;
         self.stream.write_all(b"\n")?;
         self.stream.flush()
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.stream.write_all(bytes)?;
+        self.stream.flush()
+    }
+
+    /// Reads exactly `n` raw bytes (the CRIU_DONE output frames),
+    /// consuming any bytes already buffered past the header line
+    /// first. `Err(LineRead)` mirrors `read_line` outcomes.
+    fn read_exact_vec(&mut self, n: usize, timeout: Duration) -> Result<Vec<u8>, LineRead> {
+        use std::os::fd::AsRawFd as _;
+        let deadline = Instant::now() + timeout;
+        let mut out: Vec<u8> = Vec::with_capacity(n);
+        if n == 0 {
+            return Ok(out);
+        }
+        let from_pending = n.min(self.pending.len());
+        out.extend_from_slice(&self.pending[..from_pending]);
+        self.pending.drain(..from_pending);
+        while out.len() < n {
+            if self.eof {
+                return Err(LineRead::Eof);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(LineRead::Timeout);
+            }
+            let millis = remaining.as_millis().min(i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid pollfd for our stream.
+            let ready = unsafe { libc::poll(&mut pfd, 1, millis) };
+            if ready == 0 {
+                return Err(LineRead::Timeout);
+            }
+            if ready < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(LineRead::Io(format!("poll: {e}")));
+            }
+            let mut buf = vec![0u8; (n - out.len()).min(16384)];
+            match self.stream.read(&mut buf) {
+                Ok(0) => {
+                    self.eof = true;
+                    return Err(LineRead::Eof);
+                }
+                Ok(m) => out.extend_from_slice(&buf[..m]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(LineRead::Io(format!("read: {e}"))),
+            }
+        }
+        Ok(out)
     }
 
     fn read_line(&mut self, timeout: Duration) -> LineRead {
@@ -210,6 +346,8 @@ pub struct WatchdogClient {
     token: String,
     chan: Mutex<Option<LineChan>>,
     child: Mutex<Option<Child>>,
+    /// The only argv this client will ask the watchdog to run.
+    expected_args: Vec<String>,
 }
 
 fn wait_reap(child: &mut Child, timeout: Duration) -> bool {
@@ -356,6 +494,7 @@ impl WatchdogClient {
                 token,
                 chan: Mutex::new(Some(chan)),
                 child: Mutex::new(Some(child)),
+                expected_args: expected_criu_args(req.root_pid, &req.images_dir),
             }),
             Ok(line) => {
                 let _ = child.kill();
@@ -384,21 +523,128 @@ fn sanitize(text: &str) -> String {
 }
 
 impl ResumeWatchdog for WatchdogClient {
-    fn notify_criu(&self, pid: i32, starttime: u64) -> Result<(), String> {
+    fn launch_criu(&self, req: &CriuLaunchRequest) -> Result<CriuLaunchOutcome, String> {
+        // Agent-side validation: never ask the watchdog to run
+        // anything but the single expected invocation against the
+        // trusted executable. (The watchdog re-derives both itself;
+        // this is defence in depth, and a mismatch fails closed
+        // before CRIU can exist.)
+        if req.args != self.expected_args {
+            return Err("launch request does not match the pinned CRIU argv".into());
+        }
+        match super::criu::resolve_trusted() {
+            Some(trusted) if req.program == trusted => {}
+            Some(_) => {
+                return Err("launch program is not the trusted CRIU executable".into());
+            }
+            None => {
+                return Err("no trusted CRIU executable for supervised launch".into());
+            }
+        }
+        let timeout_secs = req.timeout.as_secs().max(1);
+        if timeout_secs > MAX_LAUNCH_TIMEOUT_SECS || req.max_output > MAX_LAUNCH_OUTPUT {
+            return Err("launch request exceeds watchdog bounds".into());
+        }
         let mut guard = self.chan();
         let chan = guard
             .as_mut()
             .ok_or_else(|| "watchdog channel already closed".to_string())?;
-        chan.write_line(&format!("CRIU {pid} {starttime}"))
-            .map_err(|e| format!("watchdog CRIU notify write: {e}"))?;
-        match chan.read_line(Duration::from_secs(2)) {
-            LineRead::Line(line) if line == format!("CRIU_OK {}", self.token) => Ok(()),
-            LineRead::Line(line) => {
-                Err(format!("watchdog CRIU notify refused: {}", sanitize(&line)))
+        chan.write_line(&format!(
+            "LAUNCH {} {timeout_secs} {}",
+            self.token, req.max_output
+        ))
+        .map_err(|e| format!("watchdog LAUNCH write: {e}"))?;
+        // Overall bound: CRIU timeout (enforced watchdog-side) plus
+        // grace for spawn-to-exit confirmation and output transfer.
+        let overall = req.timeout + Duration::from_secs(30);
+        let deadline = Instant::now() + overall;
+        let mut started: Option<(i32, u64)> = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("supervised CRIU launch timed out waiting for the watchdog".into());
             }
-            LineRead::Eof => Err("watchdog died during CRIU notify".into()),
-            LineRead::Timeout => Err("watchdog CRIU notify timed out".into()),
-            LineRead::Io(e) => Err(format!("watchdog CRIU notify read: {e}")),
+            let line = match chan.read_line(remaining) {
+                LineRead::Line(l) => Ok(l),
+                LineRead::Eof => Err("watchdog died during supervised CRIU run".into()),
+                LineRead::Timeout => Err("watchdog CRIU outcome timed out".into()),
+                LineRead::Io(e) => Err(format!("watchdog CRIU outcome read: {e}")),
+            }?;
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            match fields.first().copied() {
+                Some("CRIU_STARTED") if fields.len() == 4 && fields[1] == self.token => {
+                    let pid: i32 = fields[2].parse().map_err(|_| "bad CRIU_STARTED pid")?;
+                    let start: u64 = fields[3].parse().map_err(|_| "bad CRIU_STARTED start")?;
+                    if pid <= 1 || start == 0 {
+                        return Err("watchdog reported an invalid CRIU identity".into());
+                    }
+                    started = Some((pid, start));
+                }
+                Some("CRIU_DONE") if fields.len() == 7 && fields[1] == self.token => {
+                    let parse = |i: usize| -> Result<i64, String> {
+                        fields[i]
+                            .parse()
+                            .map_err(|_| "bad CRIU_DONE field".to_string())
+                    };
+                    let exit_code: Option<i32> = if fields[2] == "none" {
+                        None
+                    } else {
+                        Some(parse(2)? as i32)
+                    };
+                    let timed_out = parse(3)? != 0;
+                    let truncated = parse(4)? != 0;
+                    let out_len = parse(5)
+                        .and_then(|v| usize::try_from(v).map_err(|_| "bad out_len".to_string()))?;
+                    let err_len = parse(6)
+                        .and_then(|v| usize::try_from(v).map_err(|_| "bad err_len".to_string()))?;
+                    let frame_deadline = deadline.saturating_duration_since(Instant::now());
+                    let stdout = chan
+                        .read_exact_vec(out_len, frame_deadline)
+                        .map_err(|r| format!("CRIU stdout frame: {r:?}"))?;
+                    let frame_deadline = deadline.saturating_duration_since(Instant::now());
+                    let stderr = chan
+                        .read_exact_vec(err_len, frame_deadline)
+                        .map_err(|r| format!("CRIU stderr frame: {r:?}"))?;
+                    let (pid, start) = started.unwrap_or((0, 0));
+                    return Ok(CriuLaunchOutcome {
+                        pid,
+                        starttime: start,
+                        exit_code,
+                        stdout,
+                        stderr,
+                        timed_out,
+                        output_truncated: truncated,
+                    });
+                }
+                Some("ERR") => {
+                    return Err(format!(
+                        "watchdog refused supervised CRIU launch: {}",
+                        sanitize(&line)
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected watchdog message during CRIU run: {}",
+                        sanitize(&line)
+                    ));
+                }
+            }
+        }
+    }
+
+    fn resumed_verified(&self) -> Result<(), String> {
+        let mut guard = self.chan();
+        let chan = guard
+            .as_mut()
+            .ok_or_else(|| "watchdog channel already closed".to_string())?;
+        chan.write_line(&format!("RESUMED {}", self.token))
+            .map_err(|e| format!("watchdog RESUMED write: {e}"))?;
+        match chan.read_line(Duration::from_secs(5)) {
+            LineRead::Line(line) if line == format!("RESUMED_OK {}", self.token) => Ok(()),
+            LineRead::Line(line) => Err(format!("watchdog RESUMED refused: {}", sanitize(&line))),
+            LineRead::Eof => Err("watchdog died during RESUMED".into()),
+            LineRead::Timeout => Err("watchdog RESUMED timed out".into()),
+            LineRead::Io(e) => Err(format!("watchdog RESUMED read: {e}")),
         }
     }
 
@@ -478,6 +724,629 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
+/// Lifecycle state of the one supervised CRIU operation (M2.15.2).
+/// Transitions are validated by [`CriuState::can_transition`];
+/// `Exited` is terminal, `Failed` is terminal unless a process was
+/// actually spawned (barrier retries may still reconcile it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CriuState {
+    NotStarted,
+    Starting,
+    Running,
+    Stopping,
+    Exited,
+    Unknown,
+    Failed,
+}
+
+impl CriuState {
+    fn can_transition(self, to: CriuState) -> bool {
+        use CriuState::*;
+        matches!(
+            (self, to),
+            (NotStarted, Starting)
+                | (NotStarted, Stopping)
+                | (NotStarted, Exited)
+                | (NotStarted, Failed)
+                | (Starting, Running)
+                | (Starting, Stopping)
+                | (Starting, Exited)
+                | (Starting, Unknown)
+                | (Starting, Failed)
+                | (Running, Stopping)
+                | (Running, Exited)
+                | (Running, Unknown)
+                | (Running, Failed)
+                | (Stopping, Stopping)
+                | (Stopping, Exited)
+                | (Stopping, Unknown)
+                | (Stopping, Failed)
+                | (Unknown, Running)
+                | (Unknown, Stopping)
+                | (Unknown, Exited)
+                | (Unknown, Failed)
+                | (Failed, Stopping)
+                | (Failed, Exited)
+        )
+    }
+}
+
+/// One termination-attempt verdict. Only `Stopped` and
+/// `AlreadyExited` permit resumption; every other variant is an
+/// explicit refusal the caller must not interpret as success.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Termination {
+    /// Every relevant process positively confirmed terminated.
+    Stopped,
+    /// Every relevant process positively established already gone
+    /// (never spawned, or spawned and already exited).
+    AlreadyExited,
+    /// Termination requested but exit not yet confirmed.
+    Pending(String),
+    /// Identity or enumeration insufficient to establish the state.
+    Unknown(String),
+    /// An unrecoverable-class error (e.g. `EPERM`/`ENOSYS` on
+    /// signal): still not success, barrier must not proceed.
+    Failed(String),
+}
+
+impl Termination {
+    fn permits_resume(&self) -> bool {
+        matches!(self, Termination::Stopped | Termination::AlreadyExited)
+    }
+
+    fn severity(&self) -> u8 {
+        match self {
+            Termination::Failed(_) => 3,
+            Termination::Unknown(_) => 2,
+            Termination::Pending(_) => 1,
+            _ => 0,
+        }
+    }
+
+    fn merge(worst: &mut Option<Termination>, candidate: Termination) {
+        let replace = match worst {
+            None => true,
+            Some(current) => candidate.severity() > current.severity(),
+        };
+        if replace {
+            *worst = Some(candidate);
+        }
+    }
+}
+
+/// One tracked task incarnation: pid + starttime identity plus the
+/// pidfd retained for the whole termination decision (never dropped
+/// before the decision completes).
+struct Tracked<S: ProcSource> {
+    pid: i32,
+    starttime: u64,
+    handle: Option<S::PidFd>,
+    /// Positively proven gone (pidfd exited, incarnation changed,
+    /// or — for the watchdog's own child — reaped).
+    gone: bool,
+    kill_sent: bool,
+}
+
+/// Supervision bookkeeping for the single CRIU operation.
+struct Supervision<S: ProcSource> {
+    state: CriuState,
+    main: Option<Tracked<S>>,
+    helpers: Vec<Tracked<S>>,
+    ever_spawned: bool,
+    /// True only in the real watchdog process (child-subreaper):
+    /// orphans reparent to us and are discoverable as direct
+    /// children. False in-process (test threads share a process
+    /// whose other children are not ours to adopt).
+    subreaper: bool,
+}
+
+impl<S: ProcSource> Supervision<S> {
+    fn new(subreaper: bool) -> Self {
+        Supervision {
+            state: CriuState::NotStarted,
+            main: None,
+            helpers: Vec::new(),
+            ever_spawned: false,
+            subreaper,
+        }
+    }
+
+    fn transition(&mut self, to: CriuState) -> Result<(), String> {
+        if self.state.can_transition(to) {
+            self.state = to;
+            Ok(())
+        } else {
+            Err(format!(
+                "illegal CRIU state transition {:?} -> {:?}",
+                self.state, to
+            ))
+        }
+    }
+
+    #[allow(dead_code)]
+    fn tracked_count(&self) -> usize {
+        self.helpers.len() + usize::from(self.main.is_some())
+    }
+}
+
+fn classify_open_error(pid: i32, e: &ProcError) -> Termination {
+    match e {
+        // Gone or never-bound: reconcile on the next discovery.
+        ProcError::Vanished => Termination::Pending(format!(
+            "pidfd open for {pid} reported vanished; reconciling"
+        )),
+        ProcError::Permission(why) => {
+            Termination::Unknown(format!("pidfd open for {pid} denied ({why})"))
+        }
+        ProcError::Unsupported(why) => {
+            Termination::Failed(format!("pidfd open for {pid} unsupported ({why})"))
+        }
+        other => Termination::Unknown(format!("pidfd open for {pid} failed ({other})")),
+    }
+}
+
+fn classify_signal_error(pid: i32, op: &str, e: &ProcError) -> Termination {
+    match e {
+        ProcError::Vanished => {
+            Termination::Pending(format!("{op} for {pid} reported vanished; confirming exit"))
+        }
+        ProcError::Permission(why) => Termination::Failed(format!("{op} for {pid} failed ({why})")),
+        ProcError::Unsupported(why) => {
+            Termination::Failed(format!("{op} for {pid} unsupported ({why})"))
+        }
+        other => Termination::Unknown(format!("{op} for {pid} failed ({other})")),
+    }
+}
+
+/// True when the tracked incarnation is positively gone via its
+/// pidfd. Marks `gone` on observation.
+fn refresh_gone<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> bool {
+    if t.gone {
+        return true;
+    }
+    if let Some(handle) = &t.handle
+        && src.pidfd_exited(handle)
+    {
+        t.gone = true;
+        return true;
+    }
+    false
+}
+
+/// Acquires (once) the pidfd for a tracked process and validates
+/// the incarnation against the recorded starttime while holding
+/// the handle. A starttime mismatch means the handle binds a
+/// *different* incarnation (pid reused before the open): the
+/// original is gone, the new process is never signalled through
+/// this tracked entry.
+fn acquire_handle<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<(), Termination> {
+    if refresh_gone(src, t) || t.handle.is_some() {
+        return Ok(());
+    }
+    match src.open_pidfd(t.pid) {
+        Ok(handle) => {
+            // Validate while holding the handle.
+            match src.process_stat(t.pid) {
+                Ok(now) if t.starttime == 0 || now.starttime == t.starttime => {
+                    if t.starttime == 0 {
+                        t.starttime = now.starttime;
+                    }
+                    let exited = src.pidfd_exited(&handle);
+                    t.handle = Some(handle);
+                    if exited {
+                        t.gone = true;
+                    }
+                    Ok(())
+                }
+                Ok(_) => {
+                    // Wrong incarnation behind this handle: drop
+                    // it (never signal through it) and record the
+                    // original as gone — pid reuse requires the
+                    // original's exit.
+                    t.gone = true;
+                    Ok(())
+                }
+                Err(ProcError::Vanished) => {
+                    t.handle = Some(handle);
+                    if refresh_gone(src, t) {
+                        Ok(())
+                    } else {
+                        Err(Termination::Pending(format!(
+                            "process {} vanished before identity validation; confirming via pidfd",
+                            t.pid
+                        )))
+                    }
+                }
+                Err(e) => {
+                    // Handle held but identity unprovable: never
+                    // signal through it this attempt.
+                    t.handle = Some(handle);
+                    Err(classify_open_error(t.pid, &e))
+                }
+            }
+        }
+        Err(e) => Err(classify_open_error(t.pid, &e)),
+    }
+}
+
+/// Identity revalidation immediately before signalling: the stat
+/// must still name the tracked incarnation. Returns false (with a
+/// classified refusal) when signalling would be unsafe/incomplete.
+fn validated_alive<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<bool, Termination> {
+    if refresh_gone(src, t) {
+        return Ok(false);
+    }
+    if t.handle.is_none() {
+        acquire_handle(src, t)?;
+        if t.gone {
+            return Ok(false);
+        }
+    }
+    match src.process_stat(t.pid) {
+        Ok(now) if t.starttime == 0 || now.starttime == t.starttime => {
+            if t.starttime == 0 {
+                t.starttime = now.starttime;
+            }
+            Ok(!refresh_gone(src, t))
+        }
+        Ok(_) => {
+            // Incarnation changed under our pidfd: the tracked
+            // process is gone; never signal the new one. With a
+            // handle it began (at open) as the tracked incarnation
+            // only if the pidfd was acquired before reuse — the
+            // pidfd-exited proof decides; without exit proof stay
+            // Pending this attempt.
+            if refresh_gone(src, t) {
+                Ok(false)
+            } else if t.handle.is_none() {
+                t.gone = true;
+                Ok(false)
+            } else {
+                Err(Termination::Pending(format!(
+                    "process {} incarnation changed; awaiting pidfd exit proof",
+                    t.pid
+                )))
+            }
+        }
+        Err(ProcError::Vanished) => {
+            if refresh_gone(src, t) {
+                Ok(false)
+            } else {
+                Err(Termination::Pending(format!(
+                    "process {} vanished during validation; confirming via pidfd",
+                    t.pid
+                )))
+            }
+        }
+        Err(e) => Err(classify_open_error(t.pid, &e)),
+    }
+}
+
+/// SIGSTOP (freeze) one tracked process through its validated
+/// pidfd. Used on the main process first so it cannot spawn unseen
+/// helpers while the related set is enumerated.
+fn freeze_tracked<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<(), Termination> {
+    if !validated_alive(src, t)? {
+        return Ok(());
+    }
+    let handle = t
+        .handle
+        .as_ref()
+        .expect("validated_alive ensures a handle or Err");
+    match src.send_signal(handle, libc::SIGSTOP) {
+        Ok(()) => Ok(()),
+        Err(ProcError::Vanished) => {
+            if refresh_gone(src, t) {
+                Ok(())
+            } else {
+                Err(Termination::Pending(format!(
+                    "freeze of {} reported vanished; confirming exit",
+                    t.pid
+                )))
+            }
+        }
+        Err(e) => Err(classify_signal_error(t.pid, "SIGSTOP", &e)),
+    }
+}
+
+/// SIGKILL one tracked process through its validated pidfd,
+/// checking the result. A failure is returned, never swallowed.
+fn kill_tracked<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<(), Termination> {
+    if !validated_alive(src, t)? {
+        return Ok(());
+    }
+    let handle = t
+        .handle
+        .as_ref()
+        .expect("validated_alive ensures a handle or Err");
+    match src.send_signal(handle, libc::SIGKILL) {
+        Ok(()) => {
+            t.kill_sent = true;
+            Ok(())
+        }
+        Err(ProcError::Vanished) => {
+            t.kill_sent = true;
+            if refresh_gone(src, t) {
+                Ok(())
+            } else {
+                Err(Termination::Pending(format!(
+                    "SIGKILL of {} reported vanished; confirming exit",
+                    t.pid
+                )))
+            }
+        }
+        Err(e) => Err(classify_signal_error(t.pid, "SIGKILL", &e)),
+    }
+}
+
+/// Complete enumeration of every process related to the tracked
+/// CRIU operation: the tracked seeds, all their descendants, and
+/// (subreaper mode only) direct children of the watchdog plus
+/// their descendants. **Fail-closed**: any listing error, duplicate
+/// pid, or non-`Vanished` stat failure is `Err` (incomplete) — a
+/// missing/incomplete enumeration can never be read as "no related
+/// process". A pid that vanished between listing and stat is
+/// skipped only because it demonstrably no longer exists.
+fn discover_related<S: ProcSource>(
+    src: &S,
+    seeds: &[i32],
+    self_pid: i32,
+    subreaper: bool,
+) -> Result<Vec<(i32, u64)>, String> {
+    let pids = src
+        .list_pids()
+        .map_err(|e| format!("incomplete enumeration: {e}"))?;
+    let mut by_pid: std::collections::BTreeMap<i32, TaskInfo> = Default::default();
+    let mut seen: std::collections::HashSet<i32> = Default::default();
+    for pid in pids {
+        if pid <= 0 {
+            continue;
+        }
+        if !seen.insert(pid) {
+            return Err(format!("incomplete enumeration: duplicate pid {pid}"));
+        }
+        match src.process_stat(pid) {
+            Ok(info) => {
+                if info.pid != pid {
+                    return Err(format!(
+                        "incomplete inspection: stat for {pid} names {}",
+                        info.pid
+                    ));
+                }
+                by_pid.insert(pid, info);
+            }
+            Err(ProcError::Vanished) => continue,
+            Err(e) => {
+                return Err(format!("incomplete inspection of pid {pid}: {e}"));
+            }
+        }
+    }
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = Default::default();
+    for info in by_pid.values() {
+        children.entry(info.ppid).or_default().push(info.pid);
+    }
+    let mut related: std::collections::HashSet<i32> = Default::default();
+    let mut stack: Vec<i32> = seeds.to_vec();
+    if subreaper && self_pid > 1 {
+        stack.push(self_pid);
+    }
+    while let Some(pid) = stack.pop() {
+        if pid == self_pid || !related.insert(pid) {
+            continue;
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    related.remove(&self_pid);
+    let mut out: Vec<(i32, u64)> = related
+        .iter()
+        .filter_map(|pid| by_pid.get(pid).map(|t| (*pid, t.starttime)))
+        .collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// One termination attempt (no sleeping, no state beyond `sup`):
+/// freeze main, acquire/validate every tracked pidfd, freeze+kill
+/// helpers and main, poll exit proof, then a fresh complete
+/// discovery. Success requires *all* tracked processes proven gone
+/// **and** an empty fresh discovery.
+fn stop_attempt<S: ProcSource>(sup: &mut Supervision<S>, src: &S, self_pid: i32) -> Termination {
+    if !sup.ever_spawned {
+        // The watchdog itself never created a CRIU process for
+        // this capture (state NotStarted, or spawn refused before
+        // any child existed): absence is proven by our own
+        // supervision record, not by a /proc scan.
+        return Termination::AlreadyExited;
+    }
+    if sup.state == CriuState::Exited {
+        return Termination::Stopped;
+    }
+    if let Err(e) = sup.transition(CriuState::Stopping) {
+        return Termination::Failed(e);
+    }
+    let mut worst: Option<Termination> = None;
+
+    // 1. Freeze the main process so it cannot spawn unseen helpers.
+    if let Some(main) = &mut sup.main
+        && let Err(e) = freeze_tracked(src, main)
+    {
+        Termination::merge(&mut worst, e);
+    }
+    // 2. Acquire/validate handles for every tracked helper.
+    for helper in &mut sup.helpers {
+        if let Err(e) = acquire_handle(src, helper) {
+            Termination::merge(&mut worst, e);
+        }
+    }
+    if let Some(main) = &mut sup.main
+        && let Err(e) = acquire_handle(src, main)
+    {
+        Termination::merge(&mut worst, e);
+    }
+    // 3. Freeze helpers, then SIGKILL every live tracked process.
+    for helper in &mut sup.helpers {
+        if let Err(e) = freeze_tracked(src, helper) {
+            Termination::merge(&mut worst, e);
+        }
+    }
+    for helper in &mut sup.helpers {
+        if let Err(e) = kill_tracked(src, helper) {
+            Termination::merge(&mut worst, e);
+        }
+    }
+    if let Some(main) = &mut sup.main
+        && let Err(e) = kill_tracked(src, main)
+    {
+        Termination::merge(&mut worst, e);
+    }
+    // 4. Poll exit proof for every tracked process.
+    let mut any_kill_sent = false;
+    if let Some(main) = &mut sup.main {
+        any_kill_sent |= main.kill_sent;
+        refresh_gone(src, main);
+    }
+    for helper in &mut sup.helpers {
+        any_kill_sent |= helper.kill_sent;
+        refresh_gone(src, helper);
+    }
+    // 5. Fresh complete discovery of related processes.
+    let mut seeds: Vec<i32> = Vec::new();
+    if let Some(main) = &sup.main {
+        seeds.push(main.pid);
+    }
+    seeds.extend(sup.helpers.iter().map(|h| h.pid));
+    let discovered_new: Vec<(i32, u64)> =
+        match discover_related(src, &seeds, self_pid, sup.subreaper) {
+            Err(why) => {
+                Termination::merge(&mut worst, Termination::Unknown(why));
+                Vec::new()
+            }
+            Ok(found) => {
+                let mut new_entries = Vec::new();
+                for &(pid, start) in &found {
+                    let known = sup.main.as_ref().is_some_and(|m| {
+                        m.pid == pid && (m.starttime == 0 || m.starttime == start)
+                    }) || sup
+                        .helpers
+                        .iter()
+                        .any(|h| h.pid == pid && (h.starttime == 0 || h.starttime == start));
+                    if known {
+                        continue;
+                    }
+                    // Same pid, different incarnation: the tracked
+                    // original is gone (pid reuse requires its exit).
+                    if let Some(main) = &mut sup.main
+                        && main.pid == pid
+                        && !main.gone
+                        && (main.handle.is_none() || refresh_gone(src, main))
+                    {
+                        main.gone = true;
+                    }
+                    for helper in &mut sup.helpers {
+                        if helper.pid == pid
+                            && !helper.gone
+                            && (helper.handle.is_none() || refresh_gone(src, helper))
+                        {
+                            helper.gone = true;
+                        }
+                    }
+                    new_entries.push((pid, start));
+                }
+                // A tracked process that discovery still lists with its
+                // recorded starttime but which we marked gone is a
+                // contradiction: un-mark and stay pending.
+                for (pid, start) in &found {
+                    if let Some(main) = &mut sup.main
+                        && main.pid == *pid
+                        && main.starttime == *start
+                        && main.gone
+                        && !refresh_gone(src, main)
+                    {
+                        main.gone = false;
+                    }
+                    for helper in &mut sup.helpers {
+                        if helper.pid == *pid && helper.starttime == *start && helper.gone {
+                            helper.gone = false;
+                        }
+                    }
+                }
+                new_entries
+            }
+        };
+    for (pid, start) in discovered_new {
+        sup.helpers.push(Tracked {
+            pid,
+            starttime: start,
+            handle: None,
+            gone: false,
+            kill_sent: false,
+        });
+        Termination::merge(
+            &mut worst,
+            Termination::Pending(format!(
+                "discovered related process {pid} starttime {start}; terminating it next"
+            )),
+        );
+    }
+    // Recompute after discovery fixes (gone flags may have cleared).
+    let mut any_alive = false;
+    if let Some(main) = &sup.main {
+        any_alive |= !main.gone;
+    }
+    any_alive |= sup.helpers.iter().any(|h| !h.gone);
+    if any_alive && worst.is_none() {
+        Termination::merge(
+            &mut worst,
+            Termination::Pending("tracked CRIU process(es) not yet confirmed exited".into()),
+        );
+    }
+    if let Some(out) = worst {
+        // Permanent-class errors move the machine to Failed; the
+        // barrier still retries from there and may reconcile.
+        if matches!(out, Termination::Failed(_)) {
+            let _ = sup.transition(CriuState::Failed);
+        }
+        return out;
+    }
+    // All tracked gone and discovery found nothing new: proven.
+    let _ = sup.transition(CriuState::Exited);
+    if any_kill_sent {
+        Termination::Stopped
+    } else {
+        Termination::AlreadyExited
+    }
+}
+
+/// The termination barrier proper: attempts until positively
+/// confirmed, or `max_attempts` (tests). `between` runs after each
+/// failed attempt (real recovery: reap our child + sleep; tests:
+/// script the next process state). Never returns a permitting
+/// verdict except `Stopped`/`AlreadyExited`.
+#[allow(dead_code)] // used by deterministic tests; recover() uses the same loop inline to reap
+fn termination_barrier<S: ProcSource>(
+    sup: &mut Supervision<S>,
+    src: &S,
+    self_pid: i32,
+    max_attempts: Option<usize>,
+    between: &mut dyn FnMut(&mut Supervision<S>),
+) -> Termination {
+    let mut attempts = 0usize;
+    loop {
+        let out = stop_attempt(sup, src, self_pid);
+        if out.permits_resume() {
+            return out;
+        }
+        attempts += 1;
+        if max_attempts.is_some_and(|m| attempts >= m) {
+            return out;
+        }
+        between(sup);
+    }
+}
+
 struct Armed {
     token: String,
     checkpoint_id: String,
@@ -486,18 +1355,169 @@ struct Armed {
     agent_pid: i32,
     images_dir: PathBuf,
     deadline: Instant,
-    criu: Option<(i32, u64)>,
+    resumed_verified: bool,
+}
+
+/// Real-process supervision state (watchdog side, production): the
+/// generic [`Supervision`] plus the `Child` and its pipes.
+struct RealSup {
+    sup: Supervision<RealProcSource>,
+    child: Option<Child>,
+    child_status: Option<std::process::ExitStatus>,
+    stdout_pipe: Option<std::process::ChildStdout>,
+    stderr_pipe: Option<std::process::ChildStderr>,
+    out_buf: Vec<u8>,
+    err_buf: Vec<u8>,
+    truncated: bool,
+    timed_out: bool,
+    exit_code: Option<i32>,
+    exited: bool,
+    drain_deadline: Option<Instant>,
+    pipes_open: [bool; 2],
+}
+
+impl RealSup {
+    fn new(subreaper: bool) -> Self {
+        RealSup {
+            sup: Supervision::new(subreaper),
+            child: None,
+            child_status: None,
+            stdout_pipe: None,
+            stderr_pipe: None,
+            out_buf: Vec::new(),
+            err_buf: Vec::new(),
+            truncated: false,
+            timed_out: false,
+            exit_code: None,
+            exited: false,
+            drain_deadline: None,
+            pipes_open: [true, true],
+        }
+    }
+
+    /// Reaps the CRIU child (our own) and any tracked helpers that
+    /// were reparented to us (subreaper mode), recording positive
+    /// exit proof. Called between barrier attempts.
+    fn reap(&mut self) {
+        if let Some(child) = &mut self.child
+            && !self.exited
+        {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    use std::os::unix::process::ExitStatusExt as _;
+                    self.exited = true;
+                    self.child_status = Some(status);
+                    self.exit_code = status.code().or_else(|| status.signal().map(|s| -s));
+                    self.drain_deadline = Some(Instant::now() + Duration::from_millis(200));
+                    if let Some(main) = &mut self.sup.main {
+                        main.gone = true;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {}
+            }
+        }
+        if self.sup.subreaper {
+            let helper_pids: Vec<i32> = self.sup.helpers.iter().map(|h| h.pid).collect();
+            for pid in helper_pids {
+                // SAFETY: plain waitpid on a tracked pid; ECHILD
+                // (not our child) is ignored — pidfd proof stands.
+                let mut status = 0;
+                let r = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+                if r == pid {
+                    for helper in &mut self.sup.helpers {
+                        if helper.pid == pid {
+                            helper.gone = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_pipes(&mut self, max_output: usize) {
+        use std::io::Read as _;
+        let mut chunk = [0u8; 8192];
+        if self.pipes_open[0] {
+            if let Some(pipe) = &mut self.stdout_pipe {
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => {
+                            self.pipes_open[0] = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            let (buf, trunc) = (&mut self.out_buf, &mut self.truncated);
+                            super::criu::append_bounded(buf, &chunk[..n], max_output, trunc);
+                            if n < chunk.len() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.pipes_open[0] = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.pipes_open[0] = false;
+            }
+        }
+        if self.pipes_open[1] {
+            if let Some(pipe) = &mut self.stderr_pipe {
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => {
+                            self.pipes_open[1] = false;
+                            break;
+                        }
+                        Ok(n) => {
+                            let (buf, trunc) = (&mut self.err_buf, &mut self.truncated);
+                            super::criu::append_bounded(buf, &chunk[..n], max_output, trunc);
+                            if n < chunk.len() {
+                                break;
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(_) => {
+                            self.pipes_open[1] = false;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                self.pipes_open[1] = false;
+            }
+        }
+    }
 }
 
 /// Watchdog process entry (argv selected): takes fd 3, closes every
-/// other inherited descriptor, and runs the protocol loop. Diverges.
+/// other inherited descriptor, becomes a child subreaper (so CRIU
+/// orphans reparent to us, stays discoverable), and runs the
+/// protocol loop. Diverges.
 pub fn entry() -> ! {
     use std::os::fd::FromRawFd as _;
     // SAFETY: fd 3 is the socketpair end the agent passed us; the
     // agent guarantees it is open and ours.
     let stream = unsafe { UnixStream::from_raw_fd(3) };
     close_other_fds();
-    let code = watchdog_main(stream);
+    // Child-subreaper: orphaned CRIU helpers reparent to this
+    // process instead of PID 1, so they remain our direct children
+    // and discovery can find them after their parent dies. Without
+    // it we cannot prove helper absence after main exit — refuse
+    // to arm rather than pretend otherwise.
+    // SAFETY: plain scalar prctl.
+    let r = unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1usize, 0, 0, 0) };
+    if r != 0 {
+        eprintln!(
+            "kiri-checkpoint-watchdog: cannot set child-subreaper ({})",
+            io::Error::last_os_error()
+        );
+        std::process::exit(2);
+    }
+    let code = watchdog_main_with(stream, None, true);
     std::process::exit(code)
 }
 
@@ -513,6 +1533,20 @@ fn close_other_fds() {
 }
 
 fn watchdog_main(stream: UnixStream) -> i32 {
+    watchdog_main_with(stream, None, false)
+}
+
+/// Outcome of the supervised-run loop.
+enum RunEnd {
+    Done,
+    AgentLost(String),
+}
+
+fn watchdog_main_with(
+    stream: UnixStream,
+    program_override: Option<PathBuf>,
+    subreaper: bool,
+) -> i32 {
     let mut chan = LineChan::new(stream);
     let hello_line = match chan.read_line(Duration::from_secs(10)) {
         LineRead::Line(l) => l,
@@ -529,54 +1563,94 @@ fn watchdog_main(stream: UnixStream) -> i32 {
             return 2;
         }
     };
-    let armed = match arm(&hello_line, &mut chan) {
+    let mut armed = match arm(&hello_line, &mut chan) {
         Ok(a) => a,
         Err(code) => return code,
     };
     let _ = chan.write_line(&format!("READY {}", armed.token));
-    let mut armed = armed;
+    let src = RealProcSource;
+    let self_pid = std::process::id() as i32;
+    let mut rs = RealSup::new(subreaper);
     loop {
         if Instant::now() >= armed.deadline {
-            return recover(&armed, "armed deadline exceeded");
+            return recover(&armed, &mut rs, "armed deadline exceeded");
         }
         match chan.read_line(Duration::from_millis(100)) {
             LineRead::Timeout => continue,
-            LineRead::Eof => return recover(&armed, "agent channel closed (agent gone)"),
-            LineRead::Io(e) => return recover(&armed, &format!("agent channel error: {e}")),
+            LineRead::Eof => return recover(&armed, &mut rs, "agent channel closed (agent gone)"),
+            LineRead::Io(e) => {
+                return recover(&armed, &mut rs, &format!("agent channel error: {e}"));
+            }
             LineRead::Line(line) => {
                 let fields: Vec<&str> = line.split_whitespace().collect();
                 match fields.first().copied() {
-                    Some("CRIU") if fields.len() == 3 => {
-                        let parsed = (|| -> Option<(i32, u64)> {
-                            let pid: i32 = fields[1].parse().ok()?;
-                            let start: u64 = fields[2].parse().ok()?;
-                            (pid > 1 && start > 0).then_some((pid, start))
+                    Some("LAUNCH") if fields.len() == 4 && fields[1] == armed.token => {
+                        let parsed = (|| -> Option<(u64, usize)> {
+                            let secs: u64 = fields[2].parse().ok()?;
+                            let max_out: usize = fields[3].parse().ok()?;
+                            (secs >= 1
+                                && secs <= MAX_LAUNCH_TIMEOUT_SECS
+                                && max_out <= MAX_LAUNCH_OUTPUT)
+                                .then_some((secs, max_out))
                         })();
                         match parsed {
-                            Some((pid, start)) => {
-                                armed.criu = Some((pid, start));
-                                if chan
-                                    .write_line(&format!("CRIU_OK {}", armed.token))
-                                    .is_err()
-                                {
-                                    return recover(&armed, "agent lost during CRIU ack");
+                            None => {
+                                let _ = chan.write_line("ERR invalid-launch-request");
+                            }
+                            Some((secs, max_out)) => {
+                                match handle_launch(
+                                    &mut chan,
+                                    &armed,
+                                    &mut rs,
+                                    &src,
+                                    self_pid,
+                                    program_override.clone(),
+                                    secs,
+                                    max_out,
+                                ) {
+                                    LaunchResult::Done => continue,
+                                    LaunchResult::Refused => continue,
+                                    LaunchResult::Recover(reason) => {
+                                        return recover(&armed, &mut rs, &reason);
+                                    }
                                 }
                             }
-                            None => {
-                                eprintln!(
-                                    "kiri-checkpoint-watchdog: refusing malformed CRIU identity"
-                                );
-                                let _ = chan.write_line("ERR invalid-criu-identity");
+                        }
+                    }
+                    Some("RESUMED") if fields.len() == 2 && fields[1] == armed.token => {
+                        match terminal_check(&armed, &rs, &src, self_pid) {
+                            Ok(()) => {
+                                armed.resumed_verified = true;
+                                let _ = chan.write_line(&format!("RESUMED_OK {}", armed.token));
+                            }
+                            Err(why) => {
+                                eprintln!("kiri-checkpoint-watchdog: RESUMED refused: {why}");
+                                let _ = chan.write_line(&format!("ERR resumed-refused:{why}"));
                             }
                         }
                     }
                     Some("DISARM") if fields.len() == 2 && fields[1] == armed.token => {
-                        let _ = chan.write_line(&format!("DISARMED {}", armed.token));
-                        eprintln!(
-                            "kiri-checkpoint-watchdog: checkpoint {} disarmed (root {} verified resumed by agent)",
-                            armed.checkpoint_id, armed.root_pid
-                        );
-                        return 0;
+                        if !armed.resumed_verified {
+                            eprintln!(
+                                "kiri-checkpoint-watchdog: DISARM refused: agent resumption not yet verified"
+                            );
+                            let _ = chan.write_line("ERR disarm-refused:not-resumed");
+                            continue;
+                        }
+                        match terminal_check(&armed, &rs, &src, self_pid) {
+                            Ok(()) => {
+                                let _ = chan.write_line(&format!("DISARMED {}", armed.token));
+                                eprintln!(
+                                    "kiri-checkpoint-watchdog: checkpoint {} disarmed (root {} verified resumed by agent, CRIU terminal)",
+                                    armed.checkpoint_id, armed.root_pid
+                                );
+                                return 0;
+                            }
+                            Err(why) => {
+                                eprintln!("kiri-checkpoint-watchdog: DISARM refused: {why}");
+                                let _ = chan.write_line(&format!("ERR disarm-refused:{why}"));
+                            }
+                        }
                     }
                     _ => {
                         eprintln!(
@@ -585,6 +1659,278 @@ fn watchdog_main(stream: UnixStream) -> i32 {
                         );
                     }
                 }
+            }
+        }
+    }
+}
+
+/// DISARM/RESUMED gate: CRIU in a terminal proven state and a
+/// fresh complete discovery finds no related process.
+fn terminal_check(
+    _armed: &Armed,
+    rs: &RealSup,
+    src: &RealProcSource,
+    self_pid: i32,
+) -> Result<(), String> {
+    let sup = &rs.sup;
+    match sup.state {
+        CriuState::NotStarted => {}
+        CriuState::Exited => {}
+        CriuState::Failed if !sup.ever_spawned => {}
+        other => {
+            return Err(format!("criu-not-terminal:{other:?}"));
+        }
+    }
+    let mut seeds: Vec<i32> = Vec::new();
+    if let Some(main) = &sup.main {
+        seeds.push(main.pid);
+    }
+    seeds.extend(sup.helpers.iter().map(|h| h.pid));
+    let related = discover_related(src, &seeds, self_pid, sup.subreaper)?;
+    if !related.is_empty() {
+        return Err(format!("criu-related-present:{}", related.len()));
+    }
+    Ok(())
+}
+
+enum LaunchResult {
+    Done,
+    Refused,
+    Recover(String),
+}
+
+/// Applies one validated `LAUNCH`: derive argv, resolve trusted
+/// program, spawn, pidfd-pin + starttime-validate, report
+/// `CRIU_STARTED`, supervise to confirmed exit, deliver
+/// `CRIU_DONE` + bounded output frames.
+#[allow(clippy::too_many_arguments)]
+fn handle_launch(
+    chan: &mut LineChan,
+    armed: &Armed,
+    rs: &mut RealSup,
+    src: &RealProcSource,
+    self_pid: i32,
+    program_override: Option<PathBuf>,
+    timeout_secs: u64,
+    max_output: usize,
+) -> LaunchResult {
+    if rs.sup.state != CriuState::NotStarted {
+        let _ = chan.write_line("ERR duplicate-launch");
+        eprintln!("kiri-checkpoint-watchdog: refusing duplicate LAUNCH");
+        return LaunchResult::Refused;
+    }
+    let _ = rs.sup.transition(CriuState::Starting);
+    let Some(program) = program_override.or_else(super::criu::resolve_trusted) else {
+        let _ = rs.sup.transition(CriuState::Failed);
+        let _ = chan.write_line("ERR no-trusted-criu");
+        eprintln!("kiri-checkpoint-watchdog: no trusted CRIU executable; launch refused");
+        return LaunchResult::Refused;
+    };
+    let args = expected_criu_args(armed.root_pid, &armed.images_dir);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut child = match super::criu::spawn_sanitized(&program, &arg_refs) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = rs.sup.transition(CriuState::Failed);
+            let _ = chan.write_line("ERR criu-spawn-failed");
+            eprintln!("kiri-checkpoint-watchdog: CRIU spawn failed: {e:?}");
+            return LaunchResult::Refused;
+        }
+    };
+    rs.sup.ever_spawned = true;
+    let pid = child.id() as i32;
+    {
+        use std::os::fd::AsRawFd as _;
+        if let Some(out) = child.stdout.take() {
+            super::criu::set_nonblocking(out.as_raw_fd());
+            rs.stdout_pipe = Some(out);
+        }
+        if let Some(err) = child.stderr.take() {
+            super::criu::set_nonblocking(err.as_raw_fd());
+            rs.stderr_pipe = Some(err);
+        }
+    }
+    rs.child = Some(child);
+    let mut tracked = Tracked {
+        pid,
+        starttime: 0,
+        handle: None,
+        gone: false,
+        kill_sent: false,
+    };
+    // Pin identity immediately: pidfd + starttime, while holding
+    // the handle. From here the watchdog owns CRIU regardless of
+    // the agent's fate.
+    let mut fast_exited = false;
+    match src.open_pidfd(pid) {
+        Ok(handle) => match src.process_stat(pid) {
+            Ok(now) => {
+                tracked.starttime = now.starttime;
+                tracked.handle = Some(handle);
+                if src.pidfd_exited(tracked.handle.as_ref().unwrap()) || now.state == b'Z' {
+                    fast_exited = true;
+                }
+            }
+            Err(_) => {
+                tracked.handle = Some(handle);
+            }
+        },
+        Err(_) => {}
+    }
+    rs.sup.main = Some(tracked);
+    if fast_exited {
+        rs.reap();
+    }
+    let (state_ok, started_start) = {
+        let main = rs.sup.main.as_ref().unwrap();
+        (main.starttime > 0 && main.handle.is_some(), main.starttime)
+    };
+    if state_ok {
+        let _ = rs.sup.transition(CriuState::Running);
+        let _ = chan.write_line(&format!(
+            "CRIU_STARTED {} {pid} {started_start}",
+            armed.token
+        ));
+    } else {
+        let _ = rs.sup.transition(CriuState::Unknown);
+        eprintln!(
+            "kiri-checkpoint-watchdog: CRIU pid {pid} identity not yet pinnable at spawn; supervising unpinned"
+        );
+    }
+    match supervise_run(
+        chan,
+        armed,
+        rs,
+        src,
+        self_pid,
+        Duration::from_secs(timeout_secs),
+        max_output,
+    ) {
+        RunEnd::AgentLost(why) => LaunchResult::Recover(why),
+        RunEnd::Done => {
+            let exit_field = match rs.exit_code {
+                Some(code) => code.to_string(),
+                None => "none".to_string(),
+            };
+            let header = format!(
+                "CRIU_DONE {} {} {} {} {} {}",
+                armed.token,
+                exit_field,
+                u8::from(rs.timed_out),
+                u8::from(rs.truncated),
+                rs.out_buf.len(),
+                rs.err_buf.len()
+            );
+            let stdout = std::mem::take(&mut rs.out_buf);
+            let stderr = std::mem::take(&mut rs.err_buf);
+            if chan.write_line(&header).is_err()
+                || chan.write_bytes(&stdout).is_err()
+                || chan.write_bytes(&stderr).is_err()
+            {
+                return LaunchResult::Recover("agent lost during CRIU_DONE delivery".into());
+            }
+            LaunchResult::Done
+        }
+    }
+}
+
+/// Supervises the spawned CRIU: polls the control channel, pipes
+/// and child exit; on timeout SIGKILLs via the retained pidfd; on
+/// child exit confirms termination of *all* related processes
+/// (helpers included) before returning `Done`.
+fn supervise_run(
+    chan: &mut LineChan,
+    armed: &Armed,
+    rs: &mut RealSup,
+    src: &RealProcSource,
+    self_pid: i32,
+    timeout: Duration,
+    max_output: usize,
+) -> RunEnd {
+    let criu_deadline = Instant::now() + timeout;
+    let mut kill_sent_for_timeout = false;
+    loop {
+        // Agent-loss / armed-deadline detection comes first each
+        // slice so a dead agent is noticed within ~10 ms even if
+        // CRIU is healthy.
+        match chan.read_line(Duration::from_millis(10)) {
+            LineRead::Line(line) => {
+                eprintln!(
+                    "kiri-checkpoint-watchdog: ignoring message during CRIU run: {}",
+                    sanitize(&line)
+                );
+            }
+            LineRead::Eof => return RunEnd::AgentLost("agent channel closed during CRIU".into()),
+            LineRead::Io(e) => {
+                return RunEnd::AgentLost(format!("agent channel error during CRIU: {e}"));
+            }
+            LineRead::Timeout => {}
+        }
+        if Instant::now() >= armed.deadline {
+            return RunEnd::AgentLost("armed deadline exceeded during CRIU".into());
+        }
+        rs.reap();
+        rs.drain_pipes(max_output);
+        if !rs.exited && Instant::now() >= criu_deadline && !kill_sent_for_timeout {
+            kill_sent_for_timeout = true;
+            rs.timed_out = true;
+            if let Some(main) = &mut rs.sup.main {
+                let _ = acquire_handle(src, main);
+                match kill_tracked(src, main) {
+                    Ok(()) => eprintln!(
+                        "kiri-checkpoint-watchdog: CRIU pid {} SIGKILL sent on timeout",
+                        main.pid
+                    ),
+                    Err(e) => {
+                        eprintln!("kiri-checkpoint-watchdog: CRIU timeout SIGKILL failed: {e:?}")
+                    }
+                }
+            }
+        }
+        if rs.exited {
+            let pipes_done = !rs.pipes_open[0] && !rs.pipes_open[1];
+            let drained = rs.drain_deadline.is_some_and(|d| Instant::now() >= d);
+            if pipes_done || drained {
+                break;
+            }
+        }
+    }
+    // Child exited: confirm every related process is gone before
+    // reporting completion. Agent loss here still routes to
+    // recovery (which continues the same barrier).
+    loop {
+        rs.reap();
+        match stop_attempt(&mut rs.sup, src, self_pid) {
+            t if t.permits_resume() => return RunEnd::Done,
+            other => {
+                match chan.read_line(Duration::from_millis(10)) {
+                    LineRead::Line(line) => {
+                        eprintln!(
+                            "kiri-checkpoint-watchdog: ignoring message during CRIU confirmation: {}",
+                            sanitize(&line)
+                        );
+                    }
+                    LineRead::Eof => {
+                        return RunEnd::AgentLost(
+                            "agent channel closed during CRIU confirmation".into(),
+                        );
+                    }
+                    LineRead::Io(e) => {
+                        return RunEnd::AgentLost(format!(
+                            "agent channel error during CRIU confirmation: {e}"
+                        ));
+                    }
+                    LineRead::Timeout => {}
+                }
+                if Instant::now() >= armed.deadline {
+                    return RunEnd::AgentLost(
+                        "armed deadline exceeded during CRIU confirmation".into(),
+                    );
+                }
+                eprintln!(
+                    "kiri-checkpoint-watchdog: CRIU termination unconfirmed ({other:?}); retrying"
+                );
+                std::thread::sleep(Duration::from_millis(20));
             }
         }
     }
@@ -663,20 +2009,44 @@ fn arm(line: &str, chan: &mut LineChan) -> Result<Armed, i32> {
         agent_pid: agent_pid as i32,
         images_dir,
         deadline: Instant::now() + Duration::from_secs(arm_secs as u64),
-        criu: None,
+        resumed_verified: false,
     })
 }
 
-/// Agent-loss recovery: stop CRIU first (it must not be able to
-/// change the tree after we resume it), then resume + verify the
-/// original tree. Returns the process exit code (0 = recovered).
-fn recover(armed: &Armed, reason: &str) -> i32 {
+/// Agent-loss recovery: the termination barrier runs to positive
+/// confirmation first — no timeout, no "proceed with caution" —
+/// and only then may `resume_tree` touch the tree. If termination
+/// cannot be confirmed the watchdog stays alive and fail-closed,
+/// retaining every pidfd and retrying; it never resumes an
+/// unproven tree and never exits 0 in that state.
+fn recover(armed: &Armed, rs: &mut RealSup, reason: &str) -> i32 {
     eprintln!(
-        "kiri-checkpoint-watchdog: agent lost for checkpoint {} ({}); recovering root {} starttime {} (agent pid {})",
+        "kiri-checkpoint-watchdog: agent lost for checkpoint {} ({}); terminating CRIU before any resumption (root {} starttime {} agent pid {})",
         armed.checkpoint_id, reason, armed.root_pid, armed.root_starttime, armed.agent_pid
     );
     let src = RealProcSource;
-    stop_criu(armed, &src);
+    let self_pid = std::process::id() as i32;
+    // Manual barrier loop (the closure-free form lets `between`
+    // reap our real child while `stop_attempt` borrows `rs.sup`).
+    let mut attempts: u64 = 0;
+    let term = loop {
+        let out = stop_attempt(&mut rs.sup, &src, self_pid);
+        if out.permits_resume() {
+            break out;
+        }
+        attempts += 1;
+        rs.reap();
+        if attempts % 20 == 1 {
+            eprintln!(
+                "kiri-checkpoint-watchdog: CRIU termination still unconfirmed (attempt {attempts}, {out:?}); tree remains stopped, watchdog remains armed and fail-closed"
+            );
+        }
+        std::thread::sleep(BARRIER_POLL);
+    };
+    eprintln!(
+        "kiri-checkpoint-watchdog: checkpoint {} CRIU termination confirmed ({term:?}); resuming original tree",
+        armed.checkpoint_id
+    );
     let recover_deadline = Instant::now() + RECOVERY_BUDGET;
     loop {
         let out = resume_tree(
@@ -701,117 +2071,6 @@ fn recover(armed: &Armed, reason: &str) -> i32 {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
-}
-
-/// Identity-bound CRIU termination. Candidates: the notified
-/// identity (agent-acked), else — for the spawn→notify window — a
-/// `/proc` scan for a process whose executable is the trusted CRIU
-/// (or named `criu`) and whose cmdline carries *this* capture's
-/// exact `--images-dir`. Every candidate is pidfd-opened,
-/// starttime-validated, and SIGKILLed through the pidfd; exit is
-/// awaited on the pidfd before recovery proceeds.
-fn stop_criu(armed: &Armed, src: &RealProcSource) {
-    let mut candidates: Vec<(i32, u64)> = Vec::new();
-    if let Some(pair) = armed.criu {
-        candidates.push(pair);
-    } else if let Ok(found) = scan_criu_candidates(armed, src) {
-        candidates.extend(found);
-    }
-    for (pid, starttime) in candidates {
-        let handle = match src.open_pidfd(pid) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!(
-                    "kiri-checkpoint-watchdog: CRIU pid {pid} pidfd open failed ({e}); treating as gone"
-                );
-                continue;
-            }
-        };
-        // Validate identity while holding the pidfd; never signal a
-        // mismatched (reused) pid.
-        match src.process_stat(pid) {
-            Ok(now) if now.starttime == starttime => {}
-            Ok(now) => {
-                eprintln!(
-                    "kiri-checkpoint-watchdog: CRIU pid {pid} identity changed (start {} != {starttime}); not signalling",
-                    now.starttime
-                );
-                continue;
-            }
-            Err(e) => {
-                eprintln!(
-                    "kiri-checkpoint-watchdog: CRIU pid {pid} uninspectable ({e}); not signalling"
-                );
-                continue;
-            }
-        }
-        if src.pidfd_exited(&handle) {
-            eprintln!("kiri-checkpoint-watchdog: CRIU pid {pid} already exited");
-            continue;
-        }
-        match src.send_signal(&handle, libc::SIGKILL) {
-            Ok(()) => eprintln!("kiri-checkpoint-watchdog: SIGKILL sent to CRIU pid {pid}"),
-            Err(e) => eprintln!("kiri-checkpoint-watchdog: SIGKILL to CRIU pid {pid} failed: {e}"),
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !src.pidfd_exited(&handle) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if src.pidfd_exited(&handle) {
-            eprintln!("kiri-checkpoint-watchdog: CRIU pid {pid} confirmed exited");
-        } else {
-            eprintln!(
-                "kiri-checkpoint-watchdog: CRIU pid {pid} still not exited after SIGKILL; recovery proceeds with caution"
-            );
-        }
-    }
-}
-
-/// Finds CRIU processes for *this* capture by exact images-dir in
-/// cmdline. Pure matching lives in [`criu_cmdline_matches`] (tested);
-/// this adds the executable and stat evidence.
-fn scan_criu_candidates(armed: &Armed, src: &RealProcSource) -> Result<Vec<(i32, u64)>, String> {
-    let trusted = super::criu::resolve_trusted();
-    let mut out = Vec::new();
-    for pid in src.list_pids().map_err(|e| e.to_string())? {
-        if pid <= 1 {
-            continue;
-        }
-        let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) else {
-            continue;
-        };
-        let exe_ok = match &trusted {
-            Some(path) => exe == *path,
-            None => exe.file_name().is_some_and(|n| n == "criu"),
-        };
-        if !exe_ok {
-            continue;
-        }
-        let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
-            continue;
-        };
-        let args: Vec<Vec<u8>> = cmdline
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-            .map(|a| a.to_vec())
-            .collect();
-        if !criu_cmdline_matches(&args, &armed.images_dir) {
-            continue;
-        }
-        if let Ok(t) = src.process_stat(pid) {
-            out.push((pid, t.starttime));
-        }
-    }
-    Ok(out)
-}
-
-/// True when `args` (argv, NUL-split) contains the exact consecutive
-/// pair `--images-dir <images_dir>` (byte comparison).
-fn criu_cmdline_matches(args: &[Vec<u8>], images_dir: &std::path::Path) -> bool {
-    use std::os::unix::ffi::OsStrExt as _;
-    let want = images_dir.as_os_str().as_bytes();
-    args.windows(2)
-        .any(|w| w[0] == b"--images-dir" && w[1] == want)
 }
 
 #[cfg(test)]
@@ -852,27 +2111,37 @@ mod tests {
     }
 
     #[test]
-    fn cmdline_matching_is_exact() {
+    fn expected_criu_argv_is_exactly_the_pinned_invocation() {
         let images = PathBuf::from("/data/stage-ckpt-1/criu");
-        let argv: Vec<Vec<u8>> = [
-            "criu",
-            "dump",
-            "--images-dir",
-            "/data/stage-ckpt-1/criu",
-            "--tree",
-            "42",
-        ]
-        .iter()
-        .map(|s| s.as_bytes().to_vec())
-        .collect();
-        assert!(criu_cmdline_matches(&argv, &images));
-        let other = PathBuf::from("/data/stage-ckpt-1/criu2");
-        assert!(!criu_cmdline_matches(&argv, &other));
-        let split: Vec<Vec<u8>> = ["--images-dir=/data/stage-ckpt-1/criu"]
-            .iter()
-            .map(|s| s.as_bytes().to_vec())
-            .collect();
-        assert!(!criu_cmdline_matches(&split, &images));
+        let argv = expected_criu_args(42, &images);
+        assert_eq!(
+            argv,
+            [
+                "dump",
+                "--tree",
+                "42",
+                "--images-dir",
+                "/data/stage-ckpt-1/criu",
+                "--leave-stopped",
+                "--file-locks",
+                "--external",
+                "mnt[/etc/hostname]:hostname",
+                "--external",
+                "mnt[/etc/hosts]:hosts",
+                "--external",
+                "mnt[/etc/resolv.conf]:resolvconf",
+                "--work-dir",
+                "/data/stage-ckpt-1",
+                "-o",
+                "/data/stage-ckpt-1/dump.log",
+                "-v2",
+            ]
+        );
+        // A different root/images pair changes exactly those slots.
+        let other = expected_criu_args(7, PathBuf::from("/x/stage-c2/criu").as_path());
+        assert_eq!(other[2], "7");
+        assert_eq!(other[4], "/x/stage-c2/criu");
+        assert_eq!(other[14], "/x/stage-c2");
     }
 
     #[test]
@@ -971,6 +2240,21 @@ mod tests {
             _ => panic!("watchdog did not arm"),
         }
         agent.write_line("DISARM wrong-token").unwrap();
+        // DISARM before the verified-resumption record is refused
+        // and the watchdog stays armed (unknown-command path for
+        // the wrong token, explicit refusal for the right one).
+        agent.write_line("DISARM testtok2").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => {
+                assert!(l.starts_with("ERR"), "pre-RESUMED DISARM must refuse: {l}")
+            }
+            other => panic!("expected DISARM refusal, got {other:?}"),
+        }
+        agent.write_line("RESUMED testtok2").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => assert_eq!(l, "RESUMED_OK testtok2"),
+            other => panic!("expected RESUMED_OK, got {other:?}"),
+        }
         agent.write_line("DISARM testtok2").unwrap();
         match agent.read_line(Duration::from_secs(5)) {
             LineRead::Line(l) => assert_eq!(l, "DISARMED testtok2"),

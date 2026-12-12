@@ -152,6 +152,14 @@ fn watchdog_process_disarms_cleanly_without_signalling() {
     let (mut wd, mut agent, mut reader) = spawn_watchdog();
     hello(&mut agent, "bblackbox2", "ckpt-blackbox2", pid, start, me);
     assert_eq!(read_line(&mut reader), "READY bblackbox2");
+    // DISARM without the verified-resumption record is refused.
+    writeln!(agent, "DISARM bblackbox2").unwrap();
+    agent.flush().unwrap();
+    let refusal = read_line(&mut reader);
+    assert!(refusal.starts_with("ERR"), "got: {refusal}");
+    writeln!(agent, "RESUMED bblackbox2").unwrap();
+    agent.flush().unwrap();
+    assert_eq!(read_line(&mut reader), "RESUMED_OK bblackbox2");
     writeln!(agent, "DISARM bblackbox2").unwrap();
     agent.flush().unwrap();
     assert_eq!(read_line(&mut reader), "DISARMED bblackbox2");
