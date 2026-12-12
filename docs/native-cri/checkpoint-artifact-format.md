@@ -28,6 +28,19 @@ semantics, and a future restore must reject v1 with
 is implemented by M2.18. The M2.17 adoption constraints C1–C6 (§9.1)
 are mandatory for any later restore milestone.
 
+**M2.21 update:** restore is implemented daemon-side as the
+Kiri-specific standalone container restore API
+`POST /kiri/checkpoints/{checkpoint_id}/restore` (opt-in via
+`KIRI_CHECKPOINT_RESTORE=1`, disabled by default). It reuses this
+format's destination spec, eligibility recomputation and registry
+leases, reserves a fresh Engine identity durably before contacting
+the agent, and publishes Running only after the agent's validated
+commit; Exec into a restored container remains rejected (the
+compiled seccomp profile is not in the artifact). Full contract,
+crash reconciliation and limitations:
+`checkpoint-restore-daemon-report.md`. This is not a CRI or
+Kubernetes Pod restore surface.
+
 Labels: **[Implemented]** = present and tested by M2.13 code.
 **[Specified]** = contract defined here, implementation deferred to a later
 milestone. **[M2.12]** = experimentally observed in the PoC.

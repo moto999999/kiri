@@ -1544,7 +1544,10 @@ mod tests {
         let out = run(&f, &request("ckpt-1")).unwrap();
         assert!(out.reconciled);
         assert_eq!(f.agent.count("execute"), 1);
-        assert_eq!(f.engine.restore_intent(&out.container_id).unwrap().root_pid, 556);
+        assert_eq!(
+            f.engine.restore_intent(&out.container_id).unwrap().root_pid,
+            556
+        );
     }
 
     #[test]
