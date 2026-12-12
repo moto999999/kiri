@@ -59,7 +59,7 @@ SSH_CMD=(ssh $SSH_OPTS -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=/
 SCP_CMD=(scp $SSH_OPTS -o GlobalKnownHostsFile=/dev/null -o UserKnownHostsFile=/dev/null -P "$SSH_PORT")
 
 echo "=== install binaries + scripts into guest ==="
-"${SSH_CMD[@]}" "sudo install -d -m 0755 /opt/m219/bin /tmp/m219/scripts /tmp/m219/logs /tmp/m219/state"
+"${SSH_CMD[@]}" "sudo install -d -m 0755 /opt/m219/bin /tmp/m219/scripts /tmp/m219/logs /tmp/m219/state && sudo chmod 755 /tmp/m219"
 "${SCP_CMD[@]}" "$REPO/target/fast/kiri" "$REPO/target/fast/kiri-init" "$SSH_USER@127.0.0.1:/tmp/" || exit 4
 "${SCP_CMD[@]}" "$REPO/$CLIENT_BIN" "$SSH_USER@127.0.0.1:/tmp/client-bin" || exit 4
 "${SCP_CMD[@]}" "$M_ROOT/scripts/guest-01-criu-build.sh" "$M_ROOT/scripts/guest-02-run219.sh" "$M_ROOT/scripts/workload.c" "$M_ROOT/scripts/workload-locks.c" "$M_ROOT/scripts/locktool.c" "$SSH_USER@127.0.0.1:/tmp/" || exit 4
