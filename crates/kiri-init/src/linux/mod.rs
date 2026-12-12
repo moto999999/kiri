@@ -2,6 +2,7 @@ mod agent;
 mod apparmor;
 mod cgroup;
 mod checkpoint;
+mod checkpoint_watchdog;
 mod container;
 mod criu;
 mod devices;
@@ -51,6 +52,19 @@ use sys::{boottime_ns, check, mount};
 const DATA: &str = "/var/lib/kiri";
 
 pub fn main() {
+    // Checkpoint resume watchdog mode: same binary, dedicated argv,
+    // fd 3 = the agent's socketpair (see checkpoint_watchdog.rs).
+    // Checked before any init/agent setup runs.
+    {
+        let mut args = std::env::args_os();
+        let _ = args.next();
+        if let Some(arg1) = args.next()
+            && arg1 == checkpoint_watchdog::WATCHDOG_ARGV
+            && args.next().is_none()
+        {
+            checkpoint_watchdog::entry();
+        }
+    }
     install_panic_hook();
     let init_start_ns = boottime_ns();
     let result = run(init_start_ns);

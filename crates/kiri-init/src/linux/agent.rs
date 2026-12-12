@@ -572,6 +572,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         &super::criu::SystemProbeRunner,
                         super::criu::resolve_trusted(),
                         super::criu::resolve_trusted_tar(),
+                        &super::checkpoint_watchdog::RealWatchdogSpawner,
                     );
                     kiri_proto::encode_checkpoint_capture_report(&mut out, &report)
                 }

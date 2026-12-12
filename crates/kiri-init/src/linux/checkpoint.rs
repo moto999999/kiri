@@ -24,11 +24,16 @@
 //! env-sanitised (the M2.14 prober runner), with bounded output and
 //! kill+reap timeouts.
 //!
-//! Known residual risk (documented in the M2.15 report): if the agent
-//! process itself dies during the stopped window, leave-stopped tasks
-//! stay stopped; the daemon observes link loss and reports resumption
-//! unconfirmed rather than success. A detached resume watchdog is a
-//! possible future hardening, not present in v1.
+//! Agent-death safety (M2.15.1): before CRIU runs, an independent
+//! resume watchdog (`checkpoint_watchdog.rs`, same binary re-exec'd,
+//! setsid, private socketpair channel) is armed and READY-proven; it
+//! learns the CRIU identity at spawn and recovers the tree if the
+//! agent dies (EOF/deadline), stopping CRIU first via pidfd. The
+//! watchdog is disarmed only after this path verifies resumption
+//! with the pidfd protocol (`procfs::resume_tree`) — a lost disarm
+//! ack fails the capture. In the VM-guest PID 1 topology no
+//! independent guardian can exist, so capture is refused there
+//! (see the watchdog module docs).
 
 use std::fs;
 use std::io::{Read, Write};
@@ -502,7 +507,7 @@ pub fn preflight(
     report
 }
 
-fn valid_checkpoint_id(id: &str) -> bool {
+pub(crate) fn valid_checkpoint_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id != "."
@@ -633,6 +638,7 @@ pub fn capture<R: ProbeRunner>(
     runner: &R,
     criu: Option<PathBuf>,
     tar: Option<PathBuf>,
+    watchdog_spawner: &dyn super::checkpoint_watchdog::WatchdogSpawner,
 ) -> CheckpointCaptureReportOwned {
     let deadline = Instant::now() + Duration::from_secs(u64::from(timeout_secs.max(1)));
     let remaining = |deadline: Instant| deadline.saturating_duration_since(Instant::now());
@@ -779,7 +785,60 @@ pub fn capture<R: ProbeRunner>(
             "capture timeout before dump".to_string(),
         );
     }
-    let dump = runner.run(&criu, &arg_refs, budget, 64 * 1024);
+
+    // Independent resume watchdog (M2.15.1): spawned and READY-proven
+    // *before* CRIU can stop anything. No ready watchdog ⇒ no dump.
+    // From here until the resume section below there are no early
+    // returns: every path resumes, verifies, then disarms (or, if
+    // resumption itself could not be verified, abandons the armed
+    // watchdog to its deadline as the safety net).
+    let watchdog = match watchdog_spawner.spawn_watchdog(
+        &super::checkpoint_watchdog::WatchdogRequest {
+            checkpoint_id: checkpoint_id.to_string(),
+            root_pid: expect_pid,
+            root_starttime: expect_starttime,
+            images_dir: images_dir.clone(),
+            arm_for: Duration::from_secs(u64::from(timeout_secs.max(1))) + Duration::from_secs(120),
+        },
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            return fail(
+                &mut report,
+                checkpoint_state::INTERNAL,
+                format!(
+                    "checkpoint resume watchdog unavailable; capture refused before stopping the workload: {e}"
+                ),
+            );
+        }
+    };
+
+    // The CRIU identity is registered with the watchdog from inside
+    // the runner at spawn (no spawn→notify window). If registration
+    // cannot be acked, CRIU is stopped immediately through its
+    // validated pidfd and the capture fails closed.
+    let mut notify_failed: Option<String> = None;
+    let dump = runner.run_with_notify(&criu, &arg_refs, budget, 64 * 1024, &mut |child| {
+        let pid = child.id() as i32;
+        match RealProcSource.process_stat(pid) {
+            Ok(t) => {
+                if let Err(e) = watchdog.notify_criu(pid, t.starttime) {
+                    notify_failed = Some(e);
+                    if let Ok(handle) = RealProcSource.open_pidfd(pid)
+                        && RealProcSource.process_stat(pid).map(|s| s.starttime) == Ok(t.starttime)
+                    {
+                        let _ = RealProcSource.send_signal(&handle, libc::SIGKILL);
+                    } else {
+                        let _ = child.kill();
+                    }
+                }
+            }
+            Err(e) => {
+                notify_failed = Some(format!("cannot identify CRIU subprocess: {e}"));
+                let _ = child.kill();
+            }
+        }
+    });
     // From here the tree may be stopped (leave-stopped success, or a
     // failed dump that left tasks stopped): every path below resumes
     // and verifies before reporting.
@@ -853,17 +912,51 @@ pub fn capture<R: ProbeRunner>(
         }
     }
 
-    // Resume + verify on every path that attempted the dump.
-    let outcome = ensure_resumed(expect_pid, expect_starttime);
+    // Resume + verify on every path that attempted the dump. The
+    // protocol is idempotent, so a bounded retry covers transient
+    // census tears while the agent (and watchdog) stand guard.
+    let mut outcome = ensure_resumed(expect_pid, expect_starttime);
+    for _ in 0..2 {
+        if outcome.resumed || remaining(deadline).is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        outcome = ensure_resumed(expect_pid, expect_starttime);
+    }
     report.resumed = outcome.resumed;
     report.tree_count = outcome.original_processes as u32;
     if !outcome.resumed {
+        // Do NOT disarm: the armed watchdog remains the safety net
+        // and will recover the tree at its deadline if it can.
+        watchdog.abandon();
         return fail(
             &mut report,
             checkpoint_state::RESUME_FAILED,
             format!(
-                "original container resumption could not be verified ({})",
+                "original container resumption could not be verified ({}); resume watchdog left armed to its deadline as the safety net",
                 outcome.detail
+            ),
+        );
+    }
+    // Resumption verified: the watchdog must now disarm *and ack*.
+    // A lost ack is a capture failure (never success), even though
+    // the tree was verified running above.
+    if let Err(e) = watchdog.disarm() {
+        return fail(
+            &mut report,
+            checkpoint_state::INTERNAL,
+            format!(
+                "original container resumption verified ({}) but watchdog disarm unconfirmed: {e}",
+                outcome.detail
+            ),
+        );
+    }
+    if let Some(why) = notify_failed {
+        return fail(
+            &mut report,
+            checkpoint_state::INTERNAL,
+            format!(
+                "CRIU subprocess supervision failed (watchdog notify): {why}; tree resumed and watchdog disarmed"
             ),
         );
     }
@@ -1236,6 +1329,138 @@ mod tests {
         }
     }
 
+    // ---- fake resume watchdogs -------------------------------------------
+
+    use crate::linux::checkpoint_watchdog::{ResumeWatchdog, WatchdogRequest, WatchdogSpawner};
+    use std::sync::Arc;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FakeWatchdogMode {
+        Ready,
+        SpawnErr,
+        NotifyErr,
+        DisarmErr,
+    }
+
+    struct FakeSpawner {
+        mode: FakeWatchdogMode,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    struct FakeWatchdog {
+        mode: FakeWatchdogMode,
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ResumeWatchdog for FakeWatchdog {
+        fn notify_criu(&self, pid: i32, _starttime: u64) -> Result<(), String> {
+            self.calls.lock().unwrap().push(format!("notify:{pid}"));
+            if self.mode == FakeWatchdogMode::NotifyErr {
+                Err("injected notify failure".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn disarm(&self) -> Result<(), String> {
+            self.calls.lock().unwrap().push("disarm".into());
+            if self.mode == FakeWatchdogMode::DisarmErr {
+                Err("injected disarm ack loss".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn abandon(&self) {
+            self.calls.lock().unwrap().push("abandon".into());
+        }
+    }
+
+    impl WatchdogSpawner for FakeSpawner {
+        fn spawn_watchdog(
+            &self,
+            _req: &WatchdogRequest,
+        ) -> Result<Box<dyn ResumeWatchdog>, String> {
+            self.calls.lock().unwrap().push("spawn".into());
+            if self.mode == FakeWatchdogMode::SpawnErr {
+                return Err("injected spawn failure".into());
+            }
+            Ok(Box::new(FakeWatchdog {
+                mode: self.mode,
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    fn fake_watcher() -> FakeSpawner {
+        FakeSpawner {
+            mode: FakeWatchdogMode::Ready,
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn fake_spawner(mode: FakeWatchdogMode) -> (FakeSpawner, Arc<Mutex<Vec<String>>>) {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        (
+            FakeSpawner {
+                mode,
+                calls: calls.clone(),
+            },
+            calls,
+        )
+    }
+
+    /// Runner that spawns a real `sleep` child and invokes the spawn
+    /// notify exactly like the system runner, then stops the fake
+    /// tree (the capture closure kills the sleep on notify failure).
+    struct NotifyRunner {
+        stop_pids: Vec<i32>,
+        sleep_pid: Arc<Mutex<Option<i32>>>,
+    }
+
+    impl ProbeRunner for NotifyRunner {
+        fn run(
+            &self,
+            _program: &Path,
+            _args: &[&str],
+            _timeout: Duration,
+            _max_output: usize,
+        ) -> Result<CommandOutcome, RunFailure> {
+            unreachable!("capture uses run_with_notify")
+        }
+        fn run_with_notify(
+            &self,
+            _program: &Path,
+            _args: &[&str],
+            _timeout: Duration,
+            _max_output: usize,
+            notify: &mut dyn FnMut(&mut std::process::Child),
+        ) -> Result<CommandOutcome, RunFailure> {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            *self.sleep_pid.lock().unwrap() = Some(child.id() as i32);
+            notify(&mut child);
+            for pid in &self.stop_pids {
+                // SAFETY: test-owned children.
+                unsafe {
+                    libc::kill(*pid, libc::SIGSTOP);
+                }
+            }
+            use std::os::unix::process::ExitStatusExt as _;
+            let status = child.wait().unwrap();
+            let code = status
+                .code()
+                .unwrap_or_else(|| -status.signal().unwrap_or(0));
+            Ok(CommandOutcome {
+                exit_code: Some(code),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                timed_out: false,
+                output_truncated: false,
+            })
+        }
+    }
+
     struct Fixture {
         root: PathBuf,
         paths: Paths,
@@ -1366,6 +1591,7 @@ mod tests {
             &runner,
             Some(PathBuf::from("/fake/criu")),
             Some(PathBuf::from("/fake/tar")),
+            &fake_watcher(),
         );
         assert_eq!(
             report.state,
@@ -1425,6 +1651,7 @@ mod tests {
             &runner,
             Some(PathBuf::from("/fake/criu")),
             Some(PathBuf::from("/fake/tar")),
+            &fake_watcher(),
         );
         assert_eq!(report.state, checkpoint_state::CRIU_FAILED);
         assert!(
@@ -1454,6 +1681,7 @@ mod tests {
             &runner,
             Some(PathBuf::from("/fake/criu")),
             Some(PathBuf::from("/fake/tar")),
+            &fake_watcher(),
         );
         assert_eq!(
             report.state,
@@ -1481,6 +1709,7 @@ mod tests {
             &runner,
             Some(PathBuf::from("/fake/criu")),
             Some(PathBuf::from("/fake/tar")),
+            &fake_watcher(),
         );
         assert_eq!(report.state, checkpoint_state::IDENTITY_CHANGED);
         assert!(runner.calls.lock().unwrap().is_empty());
@@ -1719,5 +1948,121 @@ mod tests {
         let _ = fs::remove_file(stage.join("criu/pstree.img"));
         assert!(inventory(&stage).is_err());
         let _ = fs::remove_dir_all(stage.parent().unwrap());
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_refuses_before_criu() {
+        let (fx, view, root_pid, starttime) = fixture("wd-spawn", false);
+        let runner = FakeRunner::default();
+        let (spawner, calls) = fake_spawner(FakeWatchdogMode::SpawnErr);
+        let report = capture(
+            &fx.paths,
+            &fx.engine_id,
+            &view,
+            &fx.run_etc,
+            "ckpt-wd-spawn",
+            root_pid,
+            starttime,
+            30,
+            &runner,
+            Some(PathBuf::from("/fake/criu")),
+            Some(PathBuf::from("/fake/tar")),
+            &spawner,
+        );
+        assert_eq!(
+            report.state,
+            checkpoint_state::INTERNAL,
+            "{}",
+            report.detail
+        );
+        assert!(report.detail.contains("watchdog"), "{}", report.detail);
+        assert!(report.resumed, "nothing was stopped");
+        assert!(
+            runner.calls.lock().unwrap().is_empty(),
+            "CRIU must never run"
+        );
+        assert!(calls.lock().unwrap().iter().any(|c| c == "spawn"));
+    }
+
+    #[test]
+    fn watchdog_disarm_failure_blocks_success_but_tree_ran() {
+        let (fx, view, root_pid, starttime) = fixture("wd-disarm", false);
+        let runner = FakeRunner {
+            stop_pids: fx.children.clone(),
+            tar_bytes: b"fake-tar-bytes".to_vec(),
+            ..Default::default()
+        };
+        let (spawner, calls) = fake_spawner(FakeWatchdogMode::DisarmErr);
+        let report = capture(
+            &fx.paths,
+            &fx.engine_id,
+            &view,
+            &fx.run_etc,
+            "ckpt-wd-disarm",
+            root_pid,
+            starttime,
+            30,
+            &runner,
+            Some(PathBuf::from("/fake/criu")),
+            Some(PathBuf::from("/fake/tar")),
+            &spawner,
+        );
+        assert_eq!(
+            report.state,
+            checkpoint_state::INTERNAL,
+            "{}",
+            report.detail
+        );
+        assert!(report.detail.contains("disarm"), "{}", report.detail);
+        assert!(
+            report.resumed,
+            "tree was verified running: {}",
+            report.detail
+        );
+        assert_ne!(state_of(root_pid), b'T');
+        assert!(calls.lock().unwrap().iter().any(|c| c == "disarm"));
+    }
+
+    #[test]
+    fn watchdog_notify_failure_kills_criu_and_fails_closed() {
+        let (fx, view, root_pid, starttime) = fixture("wd-notify", false);
+        let sleep_pid = Arc::new(Mutex::new(None));
+        let runner = NotifyRunner {
+            stop_pids: fx.children.clone(),
+            sleep_pid: sleep_pid.clone(),
+        };
+        let (spawner, calls) = fake_spawner(FakeWatchdogMode::NotifyErr);
+        let report = capture(
+            &fx.paths,
+            &fx.engine_id,
+            &view,
+            &fx.run_etc,
+            "ckpt-wd-notify",
+            root_pid,
+            starttime,
+            30,
+            &runner,
+            Some(PathBuf::from("/fake/criu")),
+            Some(PathBuf::from("/fake/tar")),
+            &spawner,
+        );
+        assert_ne!(report.state, checkpoint_state::OK, "{}", report.detail);
+        assert!(report.detail.contains("supervision"), "{}", report.detail);
+        assert!(report.resumed, "{}", report.detail);
+        assert_ne!(state_of(root_pid), b'T');
+        // The closure killed the fake CRIU child through its pidfd.
+        let spid = sleep_pid.lock().unwrap().expect("sleep child spawned");
+        assert!(
+            proc_stat_classified(spid).is_err(),
+            "fake CRIU child {spid} must be dead"
+        );
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("notify:")),
+            "notify was attempted"
+        );
     }
 }

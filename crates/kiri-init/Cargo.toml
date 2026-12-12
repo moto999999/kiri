@@ -20,6 +20,8 @@ tar = "0.4"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The frames the zstd layer tests unpack.
 ruzstd = "0.9"
+# Black-box watchdog process tests (socketpair/pre_exec plumbing).
+libc = "0.2"
 
 [lints]
 workspace = true

@@ -99,6 +99,26 @@ pub trait ProbeRunner: Send + Sync {
         timeout: Duration,
         max_output: usize,
     ) -> Result<CommandOutcome, RunFailure>;
+
+    /// Runs a command like [`ProbeRunner::run`], invoking `notify`
+    /// with the live child *immediately after spawn* (before any
+    /// waiting). Checkpoint capture uses this to register the CRIU
+    /// subprocess identity with the resume watchdog at creation —
+    /// there is no spawn→notify window in which the watchdog would
+    /// not know the pid — and to fail closed (the callback may kill
+    /// the child) if that registration cannot be acked. The default
+    /// implementation behaves exactly like `run` (fakes).
+    fn run_with_notify(
+        &self,
+        program: &Path,
+        args: &[&str],
+        timeout: Duration,
+        max_output: usize,
+        notify: &mut dyn FnMut(&mut std::process::Child),
+    ) -> Result<CommandOutcome, RunFailure> {
+        let _ = notify;
+        self.run(program, args, timeout, max_output)
+    }
 }
 
 /// Production runner: `std::process::Command`, no shell, sanitised
@@ -108,6 +128,26 @@ pub trait ProbeRunner: Send + Sync {
 #[derive(Debug, Default)]
 pub struct SystemProbeRunner;
 
+fn spawn_sanitized(program: &Path, args: &[&str]) -> Result<std::process::Child, RunFailure> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.spawn().map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => RunFailure::NotFound,
+        io::ErrorKind::PermissionDenied => RunFailure::PermissionDenied,
+        _ => RunFailure::Other(e.to_string()),
+    })
+}
+
 impl ProbeRunner for SystemProbeRunner {
     fn run(
         &self,
@@ -116,23 +156,20 @@ impl ProbeRunner for SystemProbeRunner {
         timeout: Duration,
         max_output: usize,
     ) -> Result<CommandOutcome, RunFailure> {
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .env_clear()
-            .env(
-                "PATH",
-                "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            )
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => RunFailure::NotFound,
-            io::ErrorKind::PermissionDenied => RunFailure::PermissionDenied,
-            _ => RunFailure::Other(e.to_string()),
-        })?;
+        let mut child = spawn_sanitized(program, args)?;
+        run_bounded(&mut child, timeout, max_output)
+    }
+
+    fn run_with_notify(
+        &self,
+        program: &Path,
+        args: &[&str],
+        timeout: Duration,
+        max_output: usize,
+        notify: &mut dyn FnMut(&mut std::process::Child),
+    ) -> Result<CommandOutcome, RunFailure> {
+        let mut child = spawn_sanitized(program, args)?;
+        notify(&mut child);
         run_bounded(&mut child, timeout, max_output)
     }
 }
@@ -283,9 +320,7 @@ fn run_bounded(
     // Reap if the loop broke via drain deadline before noticing exit.
     if !exited {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_code = status.code().or_else(|| status.signal().map(|s| -s))
-            }
+            Ok(Some(status)) => exit_code = status.code().or_else(|| status.signal().map(|s| -s)),
             Ok(None) => {
                 let _ = child.kill();
                 if let Ok(status) = child.wait() {
@@ -978,6 +1013,67 @@ mod tests {
             runner.run(&missing, &["--version"], Duration::from_secs(1), 1024),
             Err(RunFailure::NotFound)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_with_notify_invokes_callback_at_spawn_with_live_child() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir =
+            std::env::temp_dir().join(format!("kiri-criu-notify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sleeper = write_fake_script(&dir, "criu-sleep", "#!/bin/sh\nsleep 30\n");
+        let runner = SystemProbeRunner;
+        let calls = AtomicUsize::new(0);
+        let seen_pid = std::sync::Mutex::new(0i32);
+        let seen_starttime = std::sync::Mutex::new(0u64);
+        let out = runner
+            .run_with_notify(
+                &sleeper,
+                &["dump"],
+                Duration::from_secs(10),
+                4096,
+                &mut |child| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let pid = child.id() as i32;
+                    *seen_pid.lock().unwrap() = pid;
+                    // The child is live at notify time (identity readable).
+                    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+                    let rest = text.rsplit_once(") ").unwrap().1;
+                    let fields: Vec<&str> = rest.split(' ').collect();
+                    *seen_starttime.lock().unwrap() = fields[19].parse().unwrap();
+                    // Simulate the capture closure's fail-closed kill.
+                    let _ = child.kill();
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "notify runs once, at spawn"
+        );
+        assert!(*seen_pid.lock().unwrap() > 0);
+        assert!(*seen_starttime.lock().unwrap() > 0);
+        assert_eq!(out.exit_code, Some(-9), "killed child reports signal exit");
+        assert!(!out.timed_out);
+
+        // Spawn failure: callback never runs.
+        let calls2 = AtomicUsize::new(0);
+        let missing = dir.join("no-such-criu");
+        assert!(matches!(
+            runner.run_with_notify(
+                &missing,
+                &["dump"],
+                Duration::from_secs(1),
+                1024,
+                &mut |_| {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                },
+            ),
+            Err(RunFailure::NotFound)
+        ));
+        assert_eq!(calls2.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

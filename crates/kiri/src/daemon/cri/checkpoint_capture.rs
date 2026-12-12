@@ -659,8 +659,9 @@ pub fn capture_checkpoint(
         Err(e) => {
             let _ = agent.discard(&checkpoint_id);
             return Err(CaptureError::Internal(format!(
-                "checkpoint capture via agent failed; original container \
-                 resumption is unconfirmed: {e}"
+                "checkpoint capture via agent failed; agent link lost — \
+                 original container resumption is owned by the agent-side \
+                 resume watchdog and cannot be confirmed to the daemon: {e}"
             )));
         }
     };
