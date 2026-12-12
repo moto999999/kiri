@@ -6316,6 +6316,52 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2.14: ExecSync goes through the gated Engine exec paths, so
+    /// a held checkpoint gate refuses it (FailedPrecondition carrying
+    /// the gate's Conflict) instead of running a probe process
+    /// underneath a capture.
+    #[tokio::test]
+    async fn exec_sync_is_refused_under_checkpoint_gate() {
+        let root = fixture_root("exec-sync-gate");
+        let (svc, engine) = ready_fixture(&root, "exec-sync-gate-sandbox");
+        let id = create_workload(&svc, "exec-sync-gate-sandbox", "app", &[]).await;
+        let engine_id = workload_of(&svc, "exec-sync-gate-sandbox", &id)
+            .engine_container_id
+            .unwrap();
+        engine.set_status(&engine_id, crate::daemon::engine::Status::Running);
+        let (guard, _) = engine.acquire_checkpoint_gate(&engine_id).unwrap();
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id.clone(),
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err}");
+        assert!(
+            err.message().contains("checkpoint admission is closed"),
+            "{err}"
+        );
+        drop(guard);
+        // After the guard drops the refusal is gone (the exec now
+        // fails only because no VM is running in this fixture).
+        let err = svc
+            .exec_sync(ExecSyncRequest {
+                container_id: id.clone(),
+                cmd: vec!["true".into()],
+                timeout: 0,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            !err.message().contains("checkpoint admission is closed"),
+            "{err}"
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn update_container_resources_merges_limits_and_rejects_unified_change() {
         let root = fixture_root("update-resources");

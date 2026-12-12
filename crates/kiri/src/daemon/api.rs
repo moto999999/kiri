@@ -6529,7 +6529,7 @@ fn attach(
     r: &mut BufReader<UnixStream>,
 ) -> io::Result<Next> {
     let (want_out, want_err, want_in) = (req.flag("stdout"), req.flag("stderr"), req.flag("stdin"));
-    let (id, tty, rx) = match engine.attach(key) {
+    let (id, tty, subscription) = match engine.attach(key) {
         Ok(v) => v,
         Err(e) => {
             error(w, e)?;
@@ -6538,22 +6538,40 @@ fn attach(
     };
     http::upgrade_if_asked(req, w)?;
     if want_in {
-        forward_stdin(engine.clone(), id, r)?;
+        // The forwarder holds a permit clone until its thread ends
+        // (client EOF), complementing the subscription's own permit
+        // held here across `pump` (M2.14): checkpoint admission sees
+        // this attach as active until both are gone.
+        forward_stdin(
+            engine.clone(),
+            id,
+            r,
+            Some(subscription.activity_permit.clone()),
+        )?;
     }
-    pump(rx, tty, want_out, want_err, w)?;
+    pump(subscription.receiver, tty, want_out, want_err, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);
     Ok(Next::Close)
 }
 
 /// Copies the client's side of a hijacked connection into the process's
 /// stdin, on its own thread, ending with CloseStdin at EOF.
-fn forward_stdin(engine: Arc<Engine>, id: String, r: &mut BufReader<UnixStream>) -> io::Result<()> {
+fn forward_stdin(
+    engine: Arc<Engine>,
+    id: String,
+    r: &mut BufReader<UnixStream>,
+    activity_permit: Option<Arc<super::engine::AttachPermit>>,
+) -> io::Result<()> {
     // Anything the client sent right behind the request is already buffered.
     let early = r.buffer().to_vec();
     let mut stream = r.get_ref().try_clone()?;
     std::thread::Builder::new()
         .name("kiri-stdin".into())
         .spawn(move || {
+            // Held for the thread's whole life when present (Docker
+            // attach, M2.14); an exec start passes `None` — its
+            // activity is the running exec record itself.
+            let _held = activity_permit;
             if !early.is_empty() && engine.input(&id, &early).is_err() {
                 return;
             }
@@ -6711,7 +6729,7 @@ fn exec_start(
     }
     http::upgrade_if_asked(req, w)?;
     if stdin {
-        forward_stdin(engine.clone(), id.to_owned(), r)?;
+        forward_stdin(engine.clone(), id.to_owned(), r, None)?;
     }
     pump(rx, tty, true, true, w)?;
     let _ = w.shutdown(std::net::Shutdown::Write);

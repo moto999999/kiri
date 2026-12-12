@@ -103,6 +103,11 @@ pub(crate) struct BackendAttach {
     pub output: std::sync::mpsc::Receiver<(kiri_proto::Stream, Vec<u8>)>,
     pub end: Arc<std::sync::atomic::AtomicU8>,
     pub permit: Arc<crate::daemon::engine::AttachPermit>,
+    /// The container's per-container checkpoint-activity permit
+    /// (M2.14): cloned into both blocking workers exactly like
+    /// `permit`, so checkpoint admission keeps seeing this attach
+    /// as active until relay/command teardown has finished.
+    pub activity_permit: Arc<crate::daemon::engine::AttachPermit>,
     pub detach: BoxFn<()>,
     guard: DetachGuard,
     pub input: BoxFnArg<Vec<u8>, Result<(), String>>,
@@ -212,6 +217,7 @@ impl RemoteBackend for EngineBackend {
         let sub_id = subscription.sub_id;
         let end = subscription.end.clone();
         let permit = subscription.permit.clone();
+        let activity_permit = subscription.activity_permit.clone();
         let input_engine = engine.clone();
         let input_id = full_id.clone();
         let close_engine = engine.clone();
@@ -226,6 +232,7 @@ impl RemoteBackend for EngineBackend {
             output: subscription.receiver,
             end,
             permit,
+            activity_permit,
             // The guard runs the idempotent detach on drop, so even
             // cancelling the runner future unregisters promptly.
             guard: DetachGuard {
@@ -744,7 +751,10 @@ pub(crate) async fn run_attach<W>(
         // worker has actually exited (M2.10.1), however the runner
         // ends — normal, overflow, disconnect or cancellation.
         let _permit = attach.permit.clone();
+        let _activity_permit = attach.activity_permit.clone();
         relay_handle = tokio::task::spawn_blocking(move || {
+            // Held (and named) so both permits provably outlive the worker.
+            let _held_permits = (_permit, _activity_permit);
             while let Ok((stream, data)) = output.recv() {
                 let wanted = match stream {
                     kiri_proto::Stream::Stdout => want_stdout,
@@ -772,7 +782,9 @@ pub(crate) async fn run_attach<W>(
         let resize = attach.resize.clone();
         let mut cmd_rx = cmd_rx;
         let _permit = attach.permit.clone();
+        let _activity_permit = attach.activity_permit.clone();
         cmd_handle = tokio::task::spawn_blocking(move || {
+            let _held_permits = (_permit, _activity_permit);
             let mut stdin_closed = false;
             while let Some(cmd) = cmd_rx.blocking_recv() {
                 match cmd {
@@ -1371,6 +1383,7 @@ mod tests {
                 output,
                 end,
                 permit,
+                activity_permit: crate::daemon::engine::AttachPermit::inert(),
                 guard: DetachGuard {
                     detach: detach.clone(),
                 },
@@ -2122,6 +2135,105 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// M2.14: a CRI streaming token minted *before* checkpoint
+    /// admission closed must not become active underneath the gate.
+    /// The token holds no Engine activity: activation goes through
+    /// `EngineBackend::start_exec`/`attach`, i.e. the gated Engine
+    /// paths, so claiming the pending session during the gate fails
+    /// at the Engine and succeeds (past the gate) after it drops.
+    #[tokio::test]
+    async fn pending_cri_tokens_cannot_activate_under_checkpoint_gate() {
+        use crate::daemon::engine::Spec;
+        use kiri_image::Image;
+        let root =
+            std::env::temp_dir().join(format!("kiri-cri-rc-gate-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = crate::daemon::engine::boot_without_vm(&root);
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let engine_id = engine
+            .create(Some("gate-pending".into()), spec, &image)
+            .unwrap();
+        engine.set_status(&engine_id, crate::daemon::engine::Status::Running);
+
+        let manager = crate::daemon::cri::streaming::SessionManager::new();
+        let exec_session = ExecSession {
+            cri_container_id: "cri-c1".into(),
+            engine_container_id: engine_id.clone(),
+            cmd: vec!["true".into()],
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        let attach_session = AttachSession {
+            cri_container_id: "cri-c1".into(),
+            engine_container_id: engine_id.clone(),
+            stdin: false,
+            stdout: true,
+            stderr: false,
+            tty: false,
+        };
+        // Both tokens are minted before the gate closes.
+        let exec_token = manager
+            .create(SessionKind::Exec(exec_session.clone()))
+            .unwrap();
+        let attach_token = manager
+            .create(SessionKind::Attach(attach_session.clone()))
+            .unwrap();
+
+        let (guard, _) = engine.acquire_checkpoint_gate(&engine_id).unwrap();
+        let backend = EngineBackend {
+            engine: engine.clone(),
+        };
+        // Claiming pending tokens during the gate works (the HTTP
+        // layer knows nothing of the gate), but activation at the
+        // Engine is refused for exec and attach alike.
+        let claimed = manager.take(&exec_token).unwrap();
+        assert!(matches!(claimed.kind, SessionKind::Exec(_)));
+        let err = match backend.start_exec(&exec_session) {
+            Ok(_) => panic!("exec must not start under the gate"),
+            Err(e) => e,
+        };
+        assert!(err.contains("checkpoint admission is closed"), "{err}");
+        let claimed = manager.take(&attach_token).unwrap();
+        assert!(matches!(claimed.kind, SessionKind::Attach(_)));
+        let err = match backend.attach(&attach_session) {
+            Ok(_) => panic!("attach must not start under the gate"),
+            Err(e) => e,
+        };
+        assert!(err.contains("checkpoint admission is closed"), "{err}");
+        assert_eq!(manager.len(), 0, "claimed one-time tokens are spent");
+
+        drop(guard);
+        // Past the gate, activation proceeds to the (absent) VM and
+        // fails there — not at the gate.
+        let err = match backend.start_exec(&exec_session) {
+            Ok(_) => panic!("no VM in tests: exec start must fail past the gate"),
+            Err(e) => e,
+        };
+        assert!(!err.contains("checkpoint admission is closed"), "{err}");
+        drop(engine);
         let _ = std::fs::remove_dir_all(&root);
     }
 

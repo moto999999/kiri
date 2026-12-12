@@ -13,18 +13,23 @@
 //! active exec process while exiting 0, so a successful dump is not
 //! evidence of a complete tree. Eligibility is the only defence, and a
 //! snapshot answer is worthless if a new exec/attach can be admitted
-//! between the check and the freeze. The required future mechanism — a
+//! between the check and the freeze. The required mechanism — a
 //! per-container admission gate held under the same locks that admit
-//! sessions, sampled-then-frozen — is specified in spec §6.3 and modelled
+//! sessions, sampled-then-frozen — is specified in spec §6.3, modelled
 //! here by [`EligibilityFacts::admission_stable`] plus tri-state session
-//! presence. Recon at M2.13 HEAD: execs are countable under the Engine
-//! state lock (`Engine::running_execs`) and bounded CRI attach has a
-//! count, but Docker attach has no count accessor and no admission gate
-//! exists, so both facts are `Unknown` for any current adapter.
+//! presence, and *implemented* in M2.14 (`Engine::acquire_checkpoint_gate`
+//! in `daemon/engine.rs`, whose snapshot is applied via
+//! [`EligibilityFacts::apply_admission_snapshot`]). Recon at M2.13 HEAD
+//! found no gate and no Docker-attach count, so both facts were
+//! `Unknown` for any adapter then; since M2.14 the gate + per-container
+//! attach permits supply them. Agent-side process ownership and CRIU
+//! probing (M2.14's prober) remain separate facts a capture adapter
+//! must still establish before any container is honestly eligible.
 
 use std::fmt;
 
 use super::checkpoint::{CriuVersion, SUPPORTED_ARCHITECTURES};
+use crate::daemon::engine::CheckpointAdmissionSnapshot;
 
 /// A fact that can be affirmatively yes, affirmatively no, or simply
 /// not established. `Unknown` is never treated as yes anywhere in this
@@ -173,6 +178,59 @@ pub struct EligibilityFacts {
     pub has_unknown_resource: FactBool,
     pub criu: CriuFacts,
     pub kernel: KernelFacts,
+}
+
+impl EligibilityFacts {
+    /// Fills the session/lifecycle/admission facts from an
+    /// authoritative Engine admission snapshot (M2.14) — the only
+    /// honest source for these three facts. Callers must acquire
+    /// [`CheckpointAdmissionGuard`](crate::daemon::engine::CheckpointAdmissionGuard)
+    /// first and pass the snapshot returned *with* the guard: only
+    /// then is absence proven (`AbsentProven` + `admission_stable =
+    /// Yes`). A bare snapshot of a quiet container proves nothing
+    /// (a session could be admitted the instant after it was taken),
+    /// so its zero counts map to `Unknown`, never to absence.
+    ///
+    /// This deliberately does **not** set `process_ownership`: the
+    /// snapshot covers Engine exec/attach records only, and the
+    /// agent-side `procs` cross-check (spec §6.3) remains the
+    /// caller's separate duty. Fabricated `active_exec = false`
+    /// style inputs have no place here: there is no parameter to
+    /// supply them through.
+    pub fn apply_admission_snapshot(&mut self, snapshot: &CheckpointAdmissionSnapshot) {
+        self.lifecycle = match (snapshot.status.as_str(), snapshot.paused) {
+            ("running", false) => LifecycleFact::Running,
+            ("running", true) => LifecycleFact::Paused,
+            ("created", _) => LifecycleFact::Created,
+            ("exited", _) => LifecycleFact::Exited,
+            _ => LifecycleFact::Unknown,
+        };
+        // Absence is proven per kind: the gate is closed and that
+        // kind's count is zero (`session_presence` checks the count
+        // first), so an active attach does not make a zero exec
+        // count "unknown" — the evaluator still rejects overall.
+        let gated = snapshot.gate_generation.is_some();
+        self.exec_sessions = session_presence(snapshot.active_exec, gated);
+        self.attach_sessions = session_presence(snapshot.active_attach, gated);
+        self.admission_stable = if snapshot.gate_generation.is_some() {
+            FactBool::Yes
+        } else {
+            FactBool::No
+        };
+    }
+}
+
+/// Maps one activity count from a snapshot to tri-state presence:
+/// observed activity is `Present`; proven absence (gated snapshot,
+/// zero count) is `AbsentProven`; anything else is `Unknown`.
+fn session_presence(active: usize, proven_absent: bool) -> SessionPresence {
+    if active > 0 {
+        SessionPresence::Present
+    } else if proven_absent {
+        SessionPresence::AbsentProven
+    } else {
+        SessionPresence::Unknown
+    }
 }
 
 /// One explicit, stable rejection reason. `code()` is the durable
@@ -471,6 +529,60 @@ mod tests {
         let mut facts = eligible_facts();
         facts.kernel.architecture = Some("aarch64".to_string());
         assert!(evaluate(&facts).is_eligible());
+    }
+
+    fn snapshot(gate: Option<u64>, exec: usize, attach: usize) -> CheckpointAdmissionSnapshot {
+        CheckpointAdmissionSnapshot {
+            container_id: "eng-gated".into(),
+            status: crate::daemon::engine::Status::Running,
+            paused: false,
+            active_exec: exec,
+            created_execs: 0,
+            active_attach: attach,
+            gate_generation: gate,
+        }
+    }
+
+    #[test]
+    fn gated_snapshot_from_the_engine_gate_proves_absence() {
+        // The M2.14 flow: guard acquired, snapshot taken with it.
+        // Session absence + admission stability are proven by the
+        // gate, never by caller-supplied booleans.
+        let mut facts = eligible_facts();
+        facts.exec_sessions = SessionPresence::Unknown;
+        facts.attach_sessions = SessionPresence::Unknown;
+        facts.admission_stable = FactBool::Unknown;
+        facts.apply_admission_snapshot(&snapshot(Some(7), 0, 0));
+        assert_eq!(facts.exec_sessions, SessionPresence::AbsentProven);
+        assert_eq!(facts.attach_sessions, SessionPresence::AbsentProven);
+        assert_eq!(facts.admission_stable, FactBool::Yes);
+        assert!(evaluate(&facts).is_eligible(), "{:?}", evaluate(&facts));
+
+        // The same quiet counts without a held guard prove nothing:
+        // a bare snapshot remains fail-closed.
+        let mut facts = eligible_facts();
+        facts.apply_admission_snapshot(&snapshot(None, 0, 0));
+        assert_eq!(facts.exec_sessions, SessionPresence::Unknown);
+        assert_eq!(facts.attach_sessions, SessionPresence::Unknown);
+        assert_eq!(facts.admission_stable, FactBool::No);
+        assert_eq!(codes(&facts), vec!["incomplete_process_ownership"]);
+
+        // Observed activity under a snapshot rejects by kind.
+        let mut facts = eligible_facts();
+        facts.apply_admission_snapshot(&snapshot(Some(9), 1, 0));
+        assert_eq!(codes(&facts), vec!["active_exec_session"]);
+        let mut facts = eligible_facts();
+        facts.apply_admission_snapshot(&snapshot(Some(9), 0, 2));
+        assert_eq!(codes(&facts), vec!["active_attach_session"]);
+
+        // Lifecycle comes from the snapshot too: an exited container
+        // is not Running whatever the caller hoped.
+        let mut facts = eligible_facts();
+        let mut exited = snapshot(Some(3), 0, 0);
+        exited.status = crate::daemon::engine::Status::Exited;
+        facts.apply_admission_snapshot(&exited);
+        assert_eq!(facts.lifecycle, LifecycleFact::Exited);
+        assert_eq!(codes(&facts), vec!["unsupported_lifecycle_state"]);
     }
 
     #[test]

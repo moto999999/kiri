@@ -1349,6 +1349,23 @@ pub struct Container {
     /// unchanged. Fed by `try_send` only — a slow CRI client can never
     /// block the event producer or grow without bound.
     bounded_attached: Vec<BoundedAttachSub>,
+    /// Checkpoint admission gate (M2.14): `Some(generation)` while a
+    /// [`CheckpointAdmissionGuard`] holds this container's gate closed.
+    /// In-memory only, never persisted; the generation is unique per
+    /// acquisition (Engine-lifetime monotonic) so a stale guard's drop
+    /// can never reopen a newer gate. Guarded by the Engine `State`
+    /// lock like every other admission decision (see the guard docs).
+    checkpoint_gate: Option<u64>,
+    /// Live Attach sessions on this container (bounded CRI and
+    /// unbounded Docker combined), counted by per-session
+    /// [`AttachPermit`]s against this counter: incremented under the
+    /// `State` lock at admission, decremented lock-free when the last
+    /// permit clone drops — i.e. after subscription, relay/command
+    /// workers and runner teardown, not at Engine registration
+    /// removal. The `Arc` outlives the container in outstanding
+    /// permits, so a late drop after removal decrements an orphan
+    /// counter harmlessly.
+    checkpoint_attach_activity: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Why a bounded attach subscription ended (values of
@@ -1418,16 +1435,11 @@ impl AttachPermit {
             if cur >= max {
                 return None;
             }
-            match counter.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     return Some(Arc::new(AttachPermit {
                         counter: counter.clone(),
-                    }))
+                    }));
                 }
                 Err(actual) => cur = actual,
             }
@@ -1482,7 +1494,10 @@ impl AttachSubIds {
             // `None` once `cur` is `u64::MAX`: exhausted; the
             // counter stays put instead of wrapping to 0.
             let next = cur.checked_add(1)?;
-            match self.0.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
                 // `cur` is ours alone now: no other allocation
                 // can ever hand it out.
                 Ok(_) => return Some(cur),
@@ -1510,14 +1525,12 @@ impl BoundedAttachSub {
     fn finish(&self, code: u8) {
         // First end wins: an overflow recorded before a later exit (or
         // a detach) is the truthful reason this session is over.
-        let _ = self
-            .end
-            .compare_exchange(
-                attach_end::UNKNOWN,
-                code,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            );
+        let _ = self.end.compare_exchange(
+            attach_end::UNKNOWN,
+            code,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 }
 
@@ -1569,6 +1582,247 @@ pub struct AttachSubscription {
     /// until the whole Attach session has terminated, including
     /// after Engine-side overflow removal (M2.10.1).
     pub permit: Arc<AttachPermit>,
+    /// This container's checkpoint-activity permit (M2.14): counted
+    /// per container for checkpoint admission, held by the same
+    /// owners as `permit` (subscription, both workers, runner) via
+    /// clones in the CRI attach path, so the container stays
+    /// "attach-active" until teardown completes — not merely until
+    /// the Engine registration is removed on overflow/detach.
+    pub activity_permit: Arc<AttachPermit>,
+}
+
+/// The unbounded Docker-facing attach subscription (M2.14):
+/// [`Engine::attach`] returns this instead of a bare receiver so the
+/// subscription owns its per-container checkpoint-activity permit
+/// for as long as the receiver (and any stdin forwarder clone) is
+/// alive. Dropping it ends the activity accounting exactly once,
+/// through `Arc<AttachPermit>` drop semantics.
+pub struct DockerAttachSubscription {
+    pub receiver: Receiver<(Stream, Vec<u8>)>,
+    /// Per-container attach-activity permit; see
+    /// [`AttachSubscription::activity_permit`].
+    pub activity_permit: Arc<AttachPermit>,
+}
+
+/// Why checkpoint admission could not be acquired (or a snapshot
+/// could not be taken). Typed and explicit: callers and tests must
+/// never have to parse a message to tell an active exec from an
+/// already-closed gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // consumed by the M2.15 capture milestone; tests exercise it now
+pub enum CheckpointGateError {
+    /// No container with that id exists (or it was removed).
+    NotFound(String),
+    /// The container exists but is not in a lifecycle state that may
+    /// be admitted: only a running, unpaused container qualifies.
+    NotRunning {
+        container_id: String,
+        status: Status,
+        paused: bool,
+    },
+    /// Admission is already closed for this container, by the guard
+    /// generation carried here.
+    AlreadyClosed {
+        container_id: String,
+        generation: u64,
+    },
+    /// Running Exec processes and/or live Attach sessions are active
+    /// on the container. Counts are the admission-time facts under
+    /// the Engine `State` lock; neither kind is cancelled to force
+    /// admission.
+    ActiveActivity {
+        container_id: String,
+        exec: usize,
+        attach: usize,
+    },
+    /// The generation sequence is exhausted (`u64::MAX` issued);
+    /// admission stays closed rather than ever reissuing one.
+    GenerationsExhausted,
+}
+
+impl std::fmt::Display for CheckpointGateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CheckpointGateError::NotFound(id) => write!(f, "no such container: {id}"),
+            CheckpointGateError::NotRunning {
+                container_id,
+                status,
+                paused,
+            } => write!(
+                f,
+                "container {} is not eligible for checkpoint admission (status {}, paused {})",
+                &container_id[..container_id.len().min(12)],
+                status.as_str(),
+                paused
+            ),
+            CheckpointGateError::AlreadyClosed {
+                container_id,
+                generation,
+            } => write!(
+                f,
+                "checkpoint admission is already closed for container {} (generation {generation})",
+                &container_id[..container_id.len().min(12)]
+            ),
+            CheckpointGateError::ActiveActivity {
+                container_id,
+                exec,
+                attach,
+            } => write!(
+                f,
+                "checkpoint admission refused for container {}: {} active exec session(s), {} active attach session(s)",
+                &container_id[..container_id.len().min(12)],
+                exec,
+                attach
+            ),
+            CheckpointGateError::GenerationsExhausted => {
+                write!(f, "checkpoint admission generations exhausted")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CheckpointGateError {}
+
+/// An authoritative, point-in-time view of one container's
+/// checkpoint-relevant runtime facts, sampled under the Engine
+/// `State` lock — the same lock that admits Exec and Attach
+/// activity, which is what makes the view linearizable against
+/// them (see [`CheckpointAdmissionGuard`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointAdmissionSnapshot {
+    /// Canonical Engine container id (resolved, never the caller's key).
+    pub container_id: String,
+    pub status: Status,
+    pub paused: bool,
+    /// Running Exec processes on this container, counted from the
+    /// Engine's actual exec records under the lock. Created-but-not-
+    /// started execs are *not* processes and are reported separately
+    /// in `created_execs`; a finished, inspectable record is neither.
+    pub active_exec: usize,
+    /// Created-but-not-started Exec records. They cannot start while
+    /// the gate is held ([`Engine::exec_start`] re-checks), so they
+    /// do not block admission; they are surfaced so callers never
+    /// mistake them for running processes.
+    pub created_execs: usize,
+    /// Live Attach sessions (bounded CRI + unbounded Docker) on this
+    /// container, by outstanding per-session activity permits: a
+    /// session counts until its subscription, workers and runner
+    /// have all finished, not until its Engine registration ends.
+    pub active_attach: usize,
+    /// `Some(generation)` while admission is closed by a guard.
+    pub gate_generation: Option<u64>,
+}
+
+impl CheckpointAdmissionSnapshot {
+    /// True only when this snapshot proves no Exec/Attach activity
+    /// *and* admission is closed, so the absence stays true until
+    /// the guard drops. A snapshot taken without holding the guard
+    /// never proves absence, however quiet the container looks.
+    pub fn proves_no_active_sessions(&self) -> bool {
+        self.gate_generation.is_some() && self.active_exec == 0 && self.active_attach == 0
+    }
+}
+
+/// RAII handle holding one container's checkpoint admission closed
+/// (M2.14). While it exists, new Exec creation, Exec starts, Attach
+/// subscriptions and lifecycle transitions (stop/kill/pause/start/
+/// remove) for that container are rejected with `Conflict`; other
+/// containers are unaffected. Dropping it — on any path, including
+/// panic unwinding and task cancellation — reopens admission, but
+/// only if its generation is still the container's current gate, so
+/// a stale guard can never reopen a newer gate. If the container was
+/// removed while gated, the (never reused) id simply has no gate to
+/// clear: dropping is a no-op and leaves no stale state.
+///
+/// Synchronization: one domain, the Engine `State` lock. Admission
+/// increments (exec running-marks, attach permits) and gate
+/// close/open all happen under that lock; the linearization point
+/// of every admission decision is its critical section there. No
+/// thread holds the lock across guest RPC, process or network I/O,
+/// sleeps, or async waits; session-manager locks are only ever
+/// taken and released without the `State` lock held (the CRI
+/// streaming manager never calls into the Engine while holding its
+/// own lock, and the Engine never calls into it).
+pub struct CheckpointAdmissionGuard {
+    engine: std::sync::Weak<Engine>,
+    container_id: String,
+    generation: u64,
+}
+
+impl CheckpointAdmissionGuard {
+    /// The canonical Engine container id whose admission is closed.
+    pub fn container_id(&self) -> &str {
+        &self.container_id
+    }
+
+    /// This guard's unique generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl std::fmt::Debug for CheckpointAdmissionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckpointAdmissionGuard")
+            .field("container_id", &self.container_id)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for CheckpointAdmissionGuard {
+    fn drop(&mut self) {
+        let Some(engine) = self.engine.upgrade() else {
+            // The Engine itself is gone; its state went with it.
+            return;
+        };
+        let mut st = engine.lock();
+        if let Some(c) = st.containers.get_mut(&self.container_id)
+            && c.checkpoint_gate == Some(self.generation)
+        {
+            c.checkpoint_gate = None;
+        }
+    }
+}
+
+/// The `Conflict` every gated admission path returns, in one
+/// wording so operators (and tests) can recognise a checkpoint
+/// refusal anywhere: Docker exec/attach, CRI Exec/Attach/ExecSync
+/// and internal execs all surface this Engine `Conflict`.
+fn checkpoint_closed_error(container_id: &str) -> Error {
+    Error::Conflict(format!(
+        "checkpoint admission is closed for container {}: exec/attach activity is suspended for checkpointing",
+        &container_id[..container_id.len().min(12)]
+    ))
+}
+
+/// Builds a [`CheckpointAdmissionSnapshot`] from locked state. The
+/// caller holds the `State` lock; `id` is a resolved canonical id.
+fn snapshot_locked(st: &State, id: &str) -> CheckpointAdmissionSnapshot {
+    let c = st.containers.get(id).expect("resolved");
+    let mut active_exec = 0;
+    let mut created_execs = 0;
+    for e in st.execs.values() {
+        if e.container_id != id {
+            continue;
+        }
+        if e.running {
+            active_exec += 1;
+        } else if e.exit_code.is_none() {
+            created_execs += 1;
+        }
+    }
+    CheckpointAdmissionSnapshot {
+        container_id: id.to_string(),
+        status: c.status,
+        paused: c.paused,
+        active_exec,
+        created_execs,
+        active_attach: c
+            .checkpoint_attach_activity
+            .load(std::sync::atomic::Ordering::Acquire),
+        gate_generation: c.checkpoint_gate,
+    }
 }
 
 impl Container {
@@ -2146,6 +2400,12 @@ struct State {
     /// Build steps running now, by id: where their output and exit go.
     /// Not containers: `docker ps` never lists them.
     steps: HashMap<String, Sender<StepEvent>>,
+    /// Next checkpoint admission generation (M2.14). Starts at 0;
+    /// every acquisition takes `checked_add(1)` first, so issued
+    /// generations are nonzero and unique for the Engine's lifetime.
+    /// A stale guard carries its generation and may only clear the
+    /// gate if the value still matches.
+    next_checkpoint_generation: u64,
 }
 
 /// Keeps layer digests in `retained_layers` until dropped (see `Engine::pin_layers`).
@@ -4535,6 +4795,8 @@ impl Engine {
                     )),
                     attached: Vec::new(),
                     bounded_attached: Vec::new(),
+                    checkpoint_gate: None,
+                    checkpoint_attach_activity: Arc::default(),
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -4800,8 +5062,8 @@ impl Engine {
                     // `MAX_OUTPUT_CHUNK` here so the payload bound
                     // holds by construction, not by trusting producers.
                     let mut overflowed = false;
-                    c.bounded_attached.retain(|sub| {
-                        match send_bounded(&sub.tx, stream, data) {
+                    c.bounded_attached
+                        .retain(|sub| match send_bounded(&sub.tx, stream, data) {
                             Ok(()) => true,
                             Err(mpsc::TrySendError::Full(_)) => {
                                 sub.finish(attach_end::OVERFLOW);
@@ -4809,8 +5071,7 @@ impl Engine {
                                 false
                             }
                             Err(mpsc::TrySendError::Disconnected(_)) => false,
-                        }
-                    });
+                        });
                     if overflowed {
                         // One diagnostic per dropped subscriber (the
                         // subscriber is gone after this, so this cannot
@@ -5943,6 +6204,8 @@ impl Engine {
                 )),
                 attached: Vec::new(),
                 bounded_attached: Vec::new(),
+                checkpoint_gate: None,
+                checkpoint_attach_activity: Arc::default(),
             },
         );
         drop(st);
@@ -5983,6 +6246,13 @@ impl Engine {
             let st = self.lock();
             let id = resolve(&st, key)?;
             let c = &st.containers[&id];
+            // Checkpoint admission (M2.14): a container that exited
+            // while gated must not restart under the capture; the
+            // guard must drop first (after which the usual restart
+            // rules apply again).
+            if c.checkpoint_gate.is_some() {
+                return Err(checkpoint_closed_error(&id));
+            }
             // A start by the restart policy only while it is still pending:
             // nothing to boot a VM for otherwise.
             if c.status == Status::Running
@@ -8066,15 +8336,34 @@ impl Engine {
 
     /// Subscribes to a container's output from now on. Returns the full id
     /// and whether it runs on a terminal (raw stream, no multiplexing).
-    pub fn attach(&self, key: &str) -> Result<(String, bool, Receiver<(Stream, Vec<u8>)>), Error> {
+    /// The subscription is a [`DockerAttachSubscription`]: it owns the
+    /// session's per-container checkpoint-activity permit (M2.14), so
+    /// the container counts as attach-active until the receiver (and
+    /// any stdin-forwarder clone) drops. While checkpoint admission
+    /// is closed for the container this fails `Conflict` like every
+    /// other admission path, under the same `State`-lock section.
+    pub fn attach(&self, key: &str) -> Result<(String, bool, DockerAttachSubscription), Error> {
         let mut st = self.lock();
         let id = resolve(&st, key)?;
+        let c = st.containers.get(&id).expect("resolved");
+        if c.checkpoint_gate.is_some() {
+            return Err(checkpoint_closed_error(&id));
+        }
+        let activity_permit = AttachPermit::try_acquire(&c.checkpoint_attach_activity, usize::MAX)
+            .ok_or_else(|| Error::Conflict("attach activity counter exhausted".into()))?;
         let (tx, rx) = mpsc::channel();
         let c = st.containers.get_mut(&id).expect("resolved");
         if c.status != Status::Exited || !c.spec.auto_remove {
             c.attached.push(tx);
         }
-        Ok((id, c.spec.tty, rx))
+        Ok((
+            id,
+            c.spec.tty,
+            DockerAttachSubscription {
+                receiver: rx,
+                activity_permit,
+            },
+        ))
     }
 
     /// A bounded output subscription, for CRI Attach (M2.10b): the
@@ -8090,10 +8379,7 @@ impl Engine {
     /// production caller can bypass the documented bound. Beyond
     /// the limit this fails `Conflict`. Returns the full id, the
     /// tty flag, and the subscription.
-    pub fn attach_bounded(
-        &self,
-        key: &str,
-    ) -> Result<(String, bool, AttachSubscription), Error> {
+    pub fn attach_bounded(&self, key: &str) -> Result<(String, bool, AttachSubscription), Error> {
         self.attach_bounded_inner(key, BOUNDED_ATTACH_CAPACITY)
     }
 
@@ -8119,6 +8405,18 @@ impl Engine {
         // Resolve first: a failed creation must not take (or leak) a
         // permit.
         let id = resolve(&st, key)?;
+        // Checkpoint admission (M2.14): same linearization point as
+        // gate acquisition — this `State`-lock section. A gated
+        // container admits no bounded attach, and no permit is taken.
+        let activity_counter = {
+            let c = st.containers.get(&id).expect("resolved");
+            if c.checkpoint_gate.is_some() {
+                return Err(checkpoint_closed_error(&id));
+            }
+            c.checkpoint_attach_activity.clone()
+        };
+        let activity_permit = AttachPermit::try_acquire(&activity_counter, usize::MAX)
+            .ok_or_else(|| Error::Conflict("attach activity counter exhausted".into()))?;
         let permit = AttachPermit::try_acquire(
             &self.bounded_attach_permits,
             MAX_BOUNDED_ATTACH_SESSIONS,
@@ -8159,6 +8457,7 @@ impl Engine {
                 receiver: rx,
                 end,
                 permit,
+                activity_permit,
             },
         ))
     }
@@ -8203,6 +8502,93 @@ impl Engine {
             Ok(id) => st.containers[&id].bounded_attached.len(),
             Err(_) => 0,
         }
+    }
+
+    /// Samples the checkpoint-admission facts for one container under
+    /// the `State` lock, without closing admission. The result is a
+    /// momentary view: [`CheckpointAdmissionSnapshot::proves_no_active_sessions`]
+    /// is false for it (no gate is held), so eligibility must treat
+    /// session absence from a bare snapshot as unproven. Acquisition
+    /// is [`acquire_checkpoint_gate`](Self::acquire_checkpoint_gate).
+    #[allow(dead_code)]
+    pub fn checkpoint_snapshot(
+        &self,
+        key: &str,
+    ) -> Result<CheckpointAdmissionSnapshot, CheckpointGateError> {
+        let st = self.lock();
+        let id = resolve(&st, key).map_err(|e| match e {
+            Error::NotFound(m) => CheckpointGateError::NotFound(m),
+            other => CheckpointGateError::NotFound(format!("{other:?}")),
+        })?;
+        Ok(snapshot_locked(&st, &id))
+    }
+
+    /// Closes checkpoint admission for one running container and
+    /// returns the RAII guard together with the authoritative
+    /// snapshot taken in the same `State`-lock section that closed
+    /// the gate (M2.14). The snapshot proves zero active Exec and
+    /// Attach activity *and* that admission is now closed, so the
+    /// absence stays true until the guard drops: there is no window
+    /// between "observed quiet" and "gate closed" for a session to
+    /// race through, because every admission path (exec create,
+    /// exec start, bounded and Docker attach) takes the same lock
+    /// and checks the gate inside its critical section — the
+    /// linearization point documented on
+    /// [`CheckpointAdmissionGuard`].
+    ///
+    /// Fails closed and explicitly: unknown container, a container
+    /// that is not running-and-unpaused, admission already closed, or
+    /// any active Exec/Attach activity (never cancelled to force
+    /// admission). Other containers are unaffected.
+    #[allow(dead_code)] // the M2.15 capture milestone is the production caller
+    pub fn acquire_checkpoint_gate(
+        &self,
+        key: &str,
+    ) -> Result<(CheckpointAdmissionGuard, CheckpointAdmissionSnapshot), CheckpointGateError> {
+        let mut st = self.lock();
+        let id = resolve(&st, key).map_err(|e| match e {
+            Error::NotFound(m) => CheckpointGateError::NotFound(m),
+            other => CheckpointGateError::NotFound(format!("{other:?}")),
+        })?;
+        let snapshot = snapshot_locked(&st, &id);
+        if snapshot.status != Status::Running || snapshot.paused {
+            return Err(CheckpointGateError::NotRunning {
+                container_id: id,
+                status: snapshot.status,
+                paused: snapshot.paused,
+            });
+        }
+        if let Some(generation) = snapshot.gate_generation {
+            return Err(CheckpointGateError::AlreadyClosed {
+                container_id: id,
+                generation,
+            });
+        }
+        if snapshot.active_exec > 0 || snapshot.active_attach > 0 {
+            return Err(CheckpointGateError::ActiveActivity {
+                container_id: id,
+                exec: snapshot.active_exec,
+                attach: snapshot.active_attach,
+            });
+        }
+        let Some(generation) = st.next_checkpoint_generation.checked_add(1) else {
+            return Err(CheckpointGateError::GenerationsExhausted);
+        };
+        st.next_checkpoint_generation = generation;
+        let c = st.containers.get_mut(&id).expect("resolved above");
+        c.checkpoint_gate = Some(generation);
+        let snapshot = snapshot_locked(&st, &id);
+        debug_assert!(snapshot.proves_no_active_sessions());
+        let guard = CheckpointAdmissionGuard {
+            engine: self
+                .me
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::sync::Weak::new()),
+            container_id: id,
+            generation,
+        };
+        Ok((guard, snapshot))
     }
 
     /// Output so far, plus a live subscription if `follow` and still
@@ -8918,6 +9304,13 @@ impl Engine {
                     if paused { "already " } else { "not " }
                 )));
             }
+            // Checkpoint admission (M2.14): no lifecycle transition
+            // while the gate is held (spec §6.3). The builder-unpause
+            // in exec paths cannot reach here — `exec_create` rejects
+            // gated containers before it.
+            if c.checkpoint_gate.is_some() {
+                return Err(checkpoint_closed_error(&id));
+            }
         }
         self.vm()?.freeze(&id, paused)?;
         if let Some(c) = self.lock().containers.get_mut(&id) {
@@ -9327,6 +9720,16 @@ impl Engine {
         let lifecycle = self.lifecycle(key)?;
         let mut stopping = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.resolve(key)?;
+        // Checkpoint admission (M2.14): a gated container may not be
+        // stopped out from under a capture; the guard must drop first.
+        if self
+            .lock()
+            .containers
+            .get(&id)
+            .is_some_and(|c| c.checkpoint_gate.is_some())
+        {
+            return Err(checkpoint_closed_error(&id));
+        }
         *stopping = stopping.wrapping_add(1);
         self.thaw_for_signal(&id);
         let cancelled = by_user && self.mark_stopped(&id);
@@ -9488,6 +9891,15 @@ impl Engine {
         let lifecycle = self.lifecycle(key)?;
         let mut killing = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.resolve(key)?;
+        // Checkpoint admission (M2.14): see `stop_as`.
+        if self
+            .lock()
+            .containers
+            .get(&id)
+            .is_some_and(|c| c.checkpoint_gate.is_some())
+        {
+            return Err(checkpoint_closed_error(&id));
+        }
         self.thaw_for_signal(&id);
         if !self.is_running(&id) {
             if (signal == libc::SIGKILL as u32 || signal == libc::SIGTERM as u32)
@@ -9550,6 +9962,19 @@ impl Engine {
         let lifecycle = self.lifecycle(key)?;
         let mut removing = lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let id = self.resolve(key)?;
+        // Checkpoint admission (M2.14): a gated container cannot be
+        // removed under a capture (the guard must drop first). The
+        // guard's own drop after a later removal is a no-op (see
+        // `CheckpointAdmissionGuard`), so no stale gate can survive
+        // this path either way; container ids are never reused.
+        if self
+            .lock()
+            .containers
+            .get(&id)
+            .is_some_and(|c| c.checkpoint_gate.is_some())
+        {
+            return Err(checkpoint_closed_error(&id));
+        }
         if self.is_running(&id) {
             if !force {
                 return Err(Error::Conflict(format!(
@@ -9784,6 +10209,18 @@ impl Engine {
                 &container_id[..12]
             )));
         }
+        // Checkpoint admission (M2.14): reject before any side effect
+        // (the builder unpause below included). The authoritative
+        // re-check is at the insert point, after every lock release
+        // this function may have taken — both are under the `State`
+        // lock, i.e. the same domain as gate acquisition.
+        if st
+            .containers
+            .get(&container_id)
+            .is_some_and(|c| c.checkpoint_gate.is_some())
+        {
+            return Err(checkpoint_closed_error(&container_id));
+        }
         // A paused BuildKit container is only idle: the exec resumes it. If the
         // idle pause comes back before the exec starts, exec_start resumes it.
         let builder = st
@@ -9842,6 +10279,18 @@ impl Engine {
                 }
                 _ => {}
             }
+        }
+        // Authoritative gate re-check at the insert linearization
+        // point: the builder-unpause and user-lookup paths above
+        // released and reacquired the lock, so a gate may have closed
+        // in between. Checking and inserting under this same section
+        // is what makes create-vs-gate linearizable.
+        if st
+            .containers
+            .get(&container_id)
+            .is_some_and(|c| c.checkpoint_gate.is_some())
+        {
+            return Err(checkpoint_closed_error(&container_id));
         }
         let id = random_hex(32);
         let cmd = config.argv.join(" ");
@@ -9933,6 +10382,16 @@ impl Engine {
                         "Container {} is paused, unpause the container before exec",
                         &container_id[..12]
                     )));
+                }
+                // Checkpoint admission (M2.14): a created-but-not-
+                // started exec must not start while the gate is held.
+                // This check and the `running = true` mark below are
+                // in the same `State`-lock section, so gate
+                // acquisition either happens first (this start is
+                // rejected) or sees the marked exec as active and
+                // fails — never both proceed.
+                Some(c) if c.checkpoint_gate.is_some() => {
+                    return Err(checkpoint_closed_error(&container_id));
                 }
                 _ if already_ran => return Err(Error::Conflict("exec has already run".into())),
                 _ => {}
@@ -14983,7 +15442,8 @@ mod start_wait_tests {
     fn bounded_attach_overflow_drops_slow_subscriber_only() {
         use std::sync::atomic::Ordering;
         let (engine, id, dir) = engine("bounded-overflow");
-        let (_, _, docker_rx) = engine.attach(&id).unwrap();
+        let (_, _, docker_sub) = engine.attach(&id).unwrap();
+        let docker_rx = docker_sub.receiver;
         let (_, _, slow) = engine.attach_bounded_with_capacity(&id, 2).unwrap();
         let (_, _, fast) = engine.attach_bounded_with_capacity(&id, 64).unwrap();
         for n in 0..10 {
@@ -14996,11 +15456,18 @@ mod start_wait_tests {
         // The slow subscriber overflowed and was removed; its end
         // code says overflow, not exit. Exactly its capacity drains.
         assert_eq!(slow.end.load(Ordering::SeqCst), attach_end::OVERFLOW);
-        assert_eq!(engine.bounded_attach_count(&id), 1, "only the fast subscriber remains");
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            1,
+            "only the fast subscriber remains"
+        );
         let drained: Vec<Vec<u8>> = slow.receiver.try_iter().map(|(_, d)| d).collect();
         assert_eq!(drained, [b"chunk-0\n".to_vec(), b"chunk-1\n".to_vec()]);
         assert!(
-            matches!(slow.receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            matches!(
+                slow.receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
             "overflowed subscriber's channel is closed after draining"
         );
         // The fast bounded subscriber and the unbounded Docker attach
@@ -15023,9 +15490,15 @@ mod start_wait_tests {
             .collect();
         let text = String::from_utf8_lossy(&logged);
         for n in 0..10 {
-            assert!(text.contains(&format!("chunk-{n}\n")), "log has chunk-{n}: {text:?}");
+            assert!(
+                text.contains(&format!("chunk-{n}\n")),
+                "log has chunk-{n}: {text:?}"
+            );
         }
-        assert!(text.contains("after-overflow\n"), "log continues after drop: {text:?}");
+        assert!(
+            text.contains("after-overflow\n"),
+            "log continues after drop: {text:?}"
+        );
         // The workload was never signalled or stopped by the drop.
         assert!(matches!(
             engine.with(&id, |c| c.status),
@@ -15065,10 +15538,17 @@ mod start_wait_tests {
         let (engine, id, dir) = self::engine("bounded-detach");
         let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         engine.detach_bounded_attach(&id, sub.sub_id);
-        assert_eq!(engine.bounded_attach_count(&id), 0, "detach removes immediately");
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            0,
+            "detach removes immediately"
+        );
         assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::DETACHED);
         assert!(
-            matches!(sub.receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
+            matches!(
+                sub.receiver.try_recv(),
+                Err(mpsc::TryRecvError::Disconnected)
+            ),
             "detached subscription sees the close with no further output"
         );
         // Life goes on: output flows, a fresh attach receives it, and
@@ -15085,7 +15565,10 @@ mod start_wait_tests {
             data: b"second\n",
         });
         assert_eq!(sub2.receiver.try_recv().unwrap().1, b"second\n".to_vec());
-        assert!(matches!(engine.with(&id, |c| c.status), Ok(Status::Running)));
+        assert!(matches!(
+            engine.with(&id, |c| c.status),
+            Ok(Status::Running)
+        ));
         engine.on_event(Event::Lost);
         assert_eq!(sub2.end.load(Ordering::SeqCst), attach_end::SHUTDOWN);
         assert_eq!(engine.bounded_attach_count(&id), 0);
@@ -15123,7 +15606,11 @@ mod start_wait_tests {
         });
         let pieces: Vec<Vec<u8>> = sub.receiver.try_iter().map(|(_, d)| d).collect();
         assert_eq!(pieces.len(), 3);
-        assert!(pieces.iter().all(|p| p.len() == kiri_proto::MAX_OUTPUT_CHUNK));
+        assert!(
+            pieces
+                .iter()
+                .all(|p| p.len() == kiri_proto::MAX_OUTPUT_CHUNK)
+        );
         assert_eq!(pieces.concat(), big);
         assert_eq!(sub.end.load(Ordering::SeqCst), attach_end::UNKNOWN);
         drop(engine);
@@ -15273,7 +15760,9 @@ mod start_wait_tests {
             pulled_at: 0,
             config: Default::default(),
         };
-        let id_b = engine.create(Some("permit-global-b".into()), spec, &image).unwrap();
+        let id_b = engine
+            .create(Some("permit-global-b".into()), spec, &image)
+            .unwrap();
         let mut subs = Vec::new();
         for _ in 0..MAX_BOUNDED_ATTACH_SESSIONS {
             subs.push(engine.attach_bounded(&id_a).unwrap().2);
@@ -15304,7 +15793,11 @@ mod start_wait_tests {
         let (_, _, a) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
         let a_id = a.sub_id;
         engine.detach_bounded_attach(&id, a_id);
-        assert_eq!(engine.bounded_attach_count(&id), 0, "A unregistered by its own detach");
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            0,
+            "A unregistered by its own detach"
+        );
         assert_eq!(a.end.load(Ordering::SeqCst), attach_end::DETACHED);
         // B attaches to the same container after A is gone.
         let (_, _, b) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
@@ -15350,7 +15843,11 @@ mod start_wait_tests {
                 data: format!("x{n}\n").as_bytes(),
             });
         }
-        assert_eq!(engine.bounded_attach_count(&id), 0, "overflow unregistered A");
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            0,
+            "overflow unregistered A"
+        );
         assert_eq!(a.end.load(Ordering::SeqCst), attach_end::OVERFLOW);
         let (_, _, b) = engine.attach_bounded_with_capacity(&id, 64).unwrap();
         assert_ne!(b.sub_id, a_id, "B must not reuse A's subscription ID");
@@ -15400,14 +15897,24 @@ mod start_wait_tests {
             pulled_at: 0,
             config: Default::default(),
         };
-        let id_b = engine.create(Some("subid-global-b".into()), spec, &image).unwrap();
+        let id_b = engine
+            .create(Some("subid-global-b".into()), spec, &image)
+            .unwrap();
         let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
         for round in 0..3 {
             let (_, _, sa) = engine.attach_bounded(&id_a).unwrap();
             let (_, _, sb) = engine.attach_bounded(&id_b).unwrap();
             assert_ne!(sa.sub_id, sb.sub_id, "round {round}: A/B IDs collide");
-            assert!(seen.insert(sa.sub_id), "round {round}: A ID {} recycled", sa.sub_id);
-            assert!(seen.insert(sb.sub_id), "round {round}: B ID {} recycled", sb.sub_id);
+            assert!(
+                seen.insert(sa.sub_id),
+                "round {round}: A ID {} recycled",
+                sa.sub_id
+            );
+            assert!(
+                seen.insert(sb.sub_id),
+                "round {round}: B ID {} recycled",
+                sb.sub_id
+            );
             engine.detach_bounded_attach(&id_a, sa.sub_id);
             engine.detach_bounded_attach(&id_b, sb.sub_id);
             drop(sa);
@@ -15442,7 +15949,11 @@ mod start_wait_tests {
         let mut guard = successes.lock().unwrap();
         assert_eq!(guard.len(), 16, "admission limit unchanged");
         let ids: std::collections::HashSet<u64> = guard.iter().map(|s| s.sub_id).collect();
-        assert_eq!(ids.len(), guard.len(), "every admitted session got a distinct ID");
+        assert_eq!(
+            ids.len(),
+            guard.len(),
+            "every admitted session got a distinct ID"
+        );
         assert_eq!(engine.bounded_attach_permits_held(), 16);
         guard.clear();
         drop(guard);
@@ -15462,7 +15973,11 @@ mod start_wait_tests {
         ids.0.store(u64::MAX - 1, Ordering::SeqCst);
         assert_eq!(ids.allocate(), Some(u64::MAX - 1));
         assert_eq!(ids.allocate(), None, "exhausted, not wrapped");
-        assert_eq!(ids.0.load(Ordering::SeqCst), u64::MAX, "counter did not wrap to 0");
+        assert_eq!(
+            ids.0.load(Ordering::SeqCst),
+            u64::MAX,
+            "counter did not wrap to 0"
+        );
         assert_eq!(ids.allocate(), None, "stays exhausted");
     }
 
@@ -15473,7 +15988,10 @@ mod start_wait_tests {
         use std::sync::atomic::Ordering;
         let (engine, id, dir) = engine("subid-exhausted");
         let (_, _, live) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
-        engine.bounded_attach_sub_ids.0.store(u64::MAX, Ordering::SeqCst);
+        engine
+            .bounded_attach_sub_ids
+            .0
+            .store(u64::MAX, Ordering::SeqCst);
         assert!(
             matches!(engine.attach_bounded(&id), Err(Error::Conflict(ref m)) if m.contains("exhausted")),
             "exhaustion must fail with an exhausted-IDs Conflict, never a wrapped ID"
@@ -15483,13 +16001,477 @@ mod start_wait_tests {
             1,
             "failed allocation must not leak or steal a permit"
         );
-        assert_eq!(engine.bounded_attach_count(&id), 1, "no registration added or removed");
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            1,
+            "no registration added or removed"
+        );
         engine.on_event(Event::Output {
             id: &id,
             stream: Stream::Stdout,
             data: b"still-live\n",
         });
-        assert_eq!(live.receiver.try_recv().unwrap().1, b"still-live\n".to_vec());
+        assert_eq!(
+            live.receiver.try_recv().unwrap().1,
+            b"still-live\n".to_vec()
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- M2.14 checkpoint admission gate ----
+
+    fn gate_exec_config(internal: bool) -> ExecConfig {
+        ExecConfig {
+            console_size: None,
+            argv: vec!["true".into()],
+            env: Vec::new(),
+            cwd: "/".into(),
+            user: String::new(),
+            tty: false,
+            stdin: false,
+            privileged: false,
+            internal,
+        }
+    }
+
+    /// Local copy of the running-container fixture (the original
+    /// lives in a sibling test module): boot, create, mark Running.
+    fn gate_running_engine(name: &str) -> (Arc<Engine>, String, PathBuf) {
+        let (engine, id, dir) = engine(name);
+        (engine, id, dir)
+    }
+
+    fn insert_gate_running_exec(engine: &Arc<Engine>, container_id: &str, exec_id: &str) {
+        let (tx, _rx) = mpsc::channel();
+        let mut st = engine.lock();
+        st.execs.insert(
+            exec_id.to_owned(),
+            Exec {
+                id: exec_id.to_owned(),
+                container_id: container_id.to_owned(),
+                config: gate_exec_config(false),
+                running: true,
+                exit_code: None,
+                pid: 4242,
+                attached: vec![tx],
+            },
+        );
+    }
+
+    fn is_checkpoint_conflict<T>(result: &Result<T, Error>) -> bool {
+        matches!(result, Err(Error::Conflict(m)) if m.contains("checkpoint admission is closed"))
+    }
+
+    /// A second running container in the same engine (for
+    /// per-container independence assertions).
+    fn gate_second_container(engine: &Arc<Engine>, name: &str) -> String {
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: "sha256:test".into(),
+            index_digest: None,
+            config_digest: "sha256:test".into(),
+            layers: Vec::new(),
+            size: 0,
+            platform: "linux/arm64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["sleep", "60"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        }))
+        .unwrap();
+        let id = engine.create(Some(name.into()), spec, &image).unwrap();
+        engine.lock().containers.get_mut(&id).unwrap().status = Status::Running;
+        id
+    }
+
+    #[test]
+    fn gate_refuses_active_exec_and_attach_per_container() {
+        let (engine, id, dir) = gate_running_engine("gate-active");
+        let other = gate_second_container(&engine, "gate-active-other");
+        // A running exec blocks admission with its typed count; the
+        // other container is unaffected.
+        insert_gate_running_exec(&engine, &id, "exec-gate-a");
+        let err = engine.acquire_checkpoint_gate(&id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckpointGateError::ActiveActivity {
+                    exec: 1,
+                    attach: 0,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let (guard, snap) = engine.acquire_checkpoint_gate(&other).unwrap();
+        assert!(snap.proves_no_active_sessions());
+        drop(guard);
+        // The exec exits: its inspectable finished record must not
+        // block admission forever.
+        engine.on_event(Event::Exited {
+            id: "exec-gate-a",
+            code: 0,
+            oom: false,
+        });
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        drop(guard);
+        // A live bounded attach blocks; dropping the subscription
+        // (its last permit clone) releases admission.
+        let (_, _, sub) = engine.attach_bounded(&id).unwrap();
+        let err = engine.acquire_checkpoint_gate(&id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckpointGateError::ActiveActivity {
+                    exec: 0,
+                    attach: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        drop(sub);
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        drop(guard);
+        // A live Docker (unbounded) attach blocks the same way.
+        let (_, _, docker) = engine.attach(&id).unwrap();
+        let err = engine.acquire_checkpoint_gate(&id).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CheckpointGateError::ActiveActivity {
+                    exec: 0,
+                    attach: 1,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        drop(docker);
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        drop(guard);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gate_held_rejects_exec_attach_and_lifecycle_and_reopens_on_drop() {
+        let (engine, id, dir) = gate_running_engine("gate-held");
+        let other = gate_second_container(&engine, "gate-held-other");
+        // Created before the gate: may not start under it.
+        let pre_created = engine.exec_create(&id, gate_exec_config(false)).unwrap();
+        let (guard, snapshot) = engine.acquire_checkpoint_gate(&id).unwrap();
+        assert_eq!(snapshot.container_id, id);
+        assert_eq!(snapshot.gate_generation, Some(guard.generation()));
+        assert_eq!(snapshot.active_exec, 0);
+        assert_eq!(
+            snapshot.created_execs, 1,
+            "the pre-created exec is reported, not hidden"
+        );
+        assert!(snapshot.proves_no_active_sessions());
+        // Already-closed is its own typed outcome, naming the holder.
+        let err = engine.acquire_checkpoint_gate(&id).unwrap_err();
+        assert!(
+            matches!(err, CheckpointGateError::AlreadyClosed { generation, .. } if generation == guard.generation()),
+            "{err:?}"
+        );
+        // Every admission path rejects, internal execs included.
+        assert!(is_checkpoint_conflict(
+            &engine.exec_create(&id, gate_exec_config(false))
+        ));
+        assert!(is_checkpoint_conflict(
+            &engine.exec_create(&id, gate_exec_config(true))
+        ));
+        assert!(is_checkpoint_conflict(&engine.exec_start(&pre_created)));
+        assert!(!engine.with_exec(&pre_created, |e| e.running).unwrap());
+        assert!(is_checkpoint_conflict(
+            &engine.attach_bounded(&id).map(|_| ())
+        ));
+        assert!(is_checkpoint_conflict(&engine.attach(&id).map(|_| ())));
+        // Lifecycle transitions reject too (spec §6.3).
+        assert!(is_checkpoint_conflict(&engine.pause(&id, true)));
+        assert!(is_checkpoint_conflict(
+            &engine.stop(&id, Duration::from_secs(0)).map(|_| ())
+        ));
+        assert!(is_checkpoint_conflict(
+            &engine.kill(&id, libc::SIGTERM as u32)
+        ));
+        assert!(is_checkpoint_conflict(&engine.remove(&id, false, false)));
+        assert!(is_checkpoint_conflict(&engine.start(&id)));
+        // Container B is unaffected by A's gate.
+        assert!(engine.exec_create(&other, gate_exec_config(false)).is_ok());
+        assert!(engine.attach_bounded(&other).is_ok());
+        // A stale (white-box) guard from a previous generation must
+        // not reopen the current gate when it drops.
+        let stale = CheckpointAdmissionGuard {
+            engine: Arc::downgrade(&engine),
+            container_id: id.clone(),
+            generation: guard.generation().wrapping_add(1),
+        };
+        drop(stale);
+        assert!(is_checkpoint_conflict(
+            &engine.exec_create(&id, gate_exec_config(false))
+        ));
+        // Dropping the real guard reopens admission: creates succeed
+        // again and the pre-created exec's start gets past the gate
+        // (it then fails only because no VM is running in tests).
+        drop(guard);
+        assert_eq!(
+            engine.checkpoint_snapshot(&id).unwrap().gate_generation,
+            None
+        );
+        let created = engine.exec_create(&id, gate_exec_config(false)).unwrap();
+        assert!(engine.attach_bounded(&id).is_ok());
+        match engine.exec_start(&pre_created) {
+            Err(Error::Conflict(m)) => panic!("gate should have reopened, got conflict: {m}"),
+            Err(Error::Io(_)) | Err(Error::BadRequest(_)) => {}
+            other => panic!("expected the no-VM start failure past the gate, got {other:?}"),
+        }
+        engine.forget_exec(&created);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gate_requires_running_known_container_and_fails_closed() {
+        let (engine, id, dir) = gate_running_engine("gate-states");
+        // Unknown container: snapshot and acquisition both fail closed.
+        assert!(matches!(
+            engine.acquire_checkpoint_gate("no-such-container"),
+            Err(CheckpointGateError::NotFound(_))
+        ));
+        assert!(matches!(
+            engine.checkpoint_snapshot("no-such-container"),
+            Err(CheckpointGateError::NotFound(_))
+        ));
+        // A bare snapshot of a quiet container proves nothing.
+        let snap = engine.checkpoint_snapshot(&id).unwrap();
+        assert!(!snap.proves_no_active_sessions());
+        assert_eq!(snap.gate_generation, None);
+        // Exited and paused containers are not admitted.
+        engine.set_status(&id, Status::Exited);
+        assert!(matches!(
+            engine.acquire_checkpoint_gate(&id),
+            Err(CheckpointGateError::NotRunning {
+                status: Status::Exited,
+                ..
+            })
+        ));
+        engine.set_status(&id, Status::Running);
+        engine.lock().containers.get_mut(&id).unwrap().paused = true;
+        assert!(matches!(
+            engine.acquire_checkpoint_gate(&id),
+            Err(CheckpointGateError::NotRunning { paused: true, .. })
+        ));
+        engine.lock().containers.get_mut(&id).unwrap().paused = false;
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        drop(guard);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gate_drop_reopens_after_panic_unwind() {
+        let (engine, id, dir) = gate_running_engine("gate-panic");
+        let (engine2, id2) = (engine.clone(), id.clone());
+        let handle = std::thread::spawn(move || {
+            let _guard = engine2.acquire_checkpoint_gate(&id2).unwrap().0;
+            panic!("simulated capture failure");
+        });
+        assert!(handle.join().is_err(), "the panicking thread must unwind");
+        // The guard dropped during unwinding: admission is open again.
+        assert_eq!(
+            engine.checkpoint_snapshot(&id).unwrap().gate_generation,
+            None
+        );
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        drop(guard);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn attach_activity_outlives_registration_and_permit_clones() {
+        let (engine, id, dir) = gate_running_engine("gate-permit-life");
+        // Detach removes the Engine registration immediately, but
+        // the activity permit (subscription + worker clones) still
+        // counts until the last clone drops.
+        let (_, _, sub) = engine.attach_bounded_with_capacity(&id, 4).unwrap();
+        let permit_clone = sub.activity_permit.clone();
+        engine.detach_bounded_attach(&id, sub.sub_id);
+        assert_eq!(engine.bounded_attach_count(&id), 0, "registration removed");
+        assert_eq!(
+            engine.checkpoint_snapshot(&id).unwrap().active_attach,
+            1,
+            "but the session is still attach-active"
+        );
+        drop(sub);
+        assert_eq!(
+            engine.checkpoint_snapshot(&id).unwrap().active_attach,
+            1,
+            "the worker-held clone still counts"
+        );
+        drop(permit_clone);
+        assert_eq!(engine.checkpoint_snapshot(&id).unwrap().active_attach, 0);
+        // Overflow also removes the registration early; activity
+        // remains until the subscription drops.
+        let (_, _, slow) = engine.attach_bounded_with_capacity(&id, 1).unwrap();
+        for n in 0..4 {
+            engine.on_event(Event::Output {
+                id: &id,
+                stream: Stream::Stdout,
+                data: format!("chunk-{n}\n").as_bytes(),
+            });
+        }
+        assert_eq!(
+            engine.bounded_attach_count(&id),
+            0,
+            "overflowed registration gone"
+        );
+        assert_eq!(engine.checkpoint_snapshot(&id).unwrap().active_attach, 1);
+        drop(slow);
+        assert_eq!(engine.checkpoint_snapshot(&id).unwrap().active_attach, 0);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gate_removal_rejected_then_stale_guard_drop_is_harmless() {
+        let (engine, id, dir) = gate_running_engine("gate-remove");
+        let (guard, _) = engine.acquire_checkpoint_gate(&id).unwrap();
+        let generation = guard.generation();
+        assert!(is_checkpoint_conflict(&engine.remove(&id, true, false)));
+        drop(guard);
+        // Now removal succeeds; a belated duplicate drop of a guard
+        // for the (never reused) id is a no-op, not a panic or a
+        // reopen of anything. (Exited first: with no VM, a force
+        // remove of a Running record would wait for a guest exit
+        // event that never comes.)
+        engine.set_status(&id, Status::Exited);
+        engine.remove(&id, false, false).unwrap();
+        let stale = CheckpointAdmissionGuard {
+            engine: Arc::downgrade(&engine),
+            container_id: id.clone(),
+            generation,
+        };
+        drop(stale);
+        assert!(matches!(
+            engine.acquire_checkpoint_gate(&id),
+            Err(CheckpointGateError::NotFound(_))
+        ));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The linearizability race (spec §2.7): gate acquisition raced
+    /// against bounded attach, Docker attach and exec creation from
+    /// barrier-synchronised threads. For every run exactly one side
+    /// wins — never both proceed concurrently for the same container.
+    #[test]
+    fn gate_races_attach_and_exec_create_exactly_one_wins() {
+        use std::sync::Barrier;
+        let (engine, id, dir) = gate_running_engine("gate-race");
+        // Gate vs bounded attach, many rounds.
+        for round in 0..40 {
+            let barrier = Arc::new(Barrier::new(2));
+            let (e1, e2) = (engine.clone(), engine.clone());
+            let (id1, id2) = (id.clone(), id.clone());
+            let b1 = barrier.clone();
+            let gate_thread = std::thread::spawn(move || {
+                b1.wait();
+                e1.acquire_checkpoint_gate(&id1).map(|(g, _)| g)
+            });
+            let b2 = barrier.clone();
+            let attach_thread = std::thread::spawn(move || {
+                b2.wait();
+                e2.attach_bounded(&id2).map(|(_, _, s)| s)
+            });
+            let gate = gate_thread.join().unwrap();
+            let attach = attach_thread.join().unwrap();
+            assert!(
+                !(gate.is_ok() && attach.is_ok()),
+                "round {round}: gate and bounded attach both admitted"
+            );
+            if gate.is_err() {
+                assert!(
+                    matches!(
+                        gate,
+                        Err(CheckpointGateError::ActiveActivity { attach: 1, .. })
+                    ),
+                    "round {round}: losing gate must name the active attach"
+                );
+            }
+            if attach.is_err() {
+                assert!(
+                    attach.is_ok() || gate.is_ok(),
+                    "round {round}: an attach refusal must be the gate's"
+                );
+            }
+            drop(attach.ok());
+            drop(gate.ok());
+        }
+        // Gate vs Docker (unbounded) attach.
+        for round in 0..40 {
+            let barrier = Arc::new(Barrier::new(2));
+            let (e1, e2) = (engine.clone(), engine.clone());
+            let (id1, id2) = (id.clone(), id.clone());
+            let b1 = barrier.clone();
+            let gate_thread = std::thread::spawn(move || {
+                b1.wait();
+                e1.acquire_checkpoint_gate(&id1).map(|(g, _)| g)
+            });
+            let b2 = barrier.clone();
+            let attach_thread = std::thread::spawn(move || {
+                b2.wait();
+                e2.attach(&id2).map(|(_, _, s)| s)
+            });
+            let gate = gate_thread.join().unwrap();
+            let attach = attach_thread.join().unwrap();
+            assert!(
+                !(gate.is_ok() && attach.is_ok()),
+                "round {round}: gate and Docker attach both admitted"
+            );
+            drop(attach.ok());
+            drop(gate.ok());
+        }
+        // Gate vs exec_create: creation alone is not a process, so
+        // the gate may legitimately follow a creation — but then the
+        // created exec must not be able to *start* under the gate.
+        for round in 0..40 {
+            let barrier = Arc::new(Barrier::new(2));
+            let (e1, e2) = (engine.clone(), engine.clone());
+            let (id1, id2) = (id.clone(), id.clone());
+            let b1 = barrier.clone();
+            let gate_thread = std::thread::spawn(move || {
+                b1.wait();
+                e1.acquire_checkpoint_gate(&id1).map(|(g, _)| g)
+            });
+            let b2 = barrier.clone();
+            let create_thread = std::thread::spawn(move || {
+                b2.wait();
+                e2.exec_create(&id2, gate_exec_config(false))
+            });
+            let gate = gate_thread.join().unwrap();
+            let created = create_thread.join().unwrap();
+            if let (Ok(guard), Ok(exec_id)) = (&gate, &created) {
+                let started = engine.exec_start(exec_id);
+                assert!(
+                    is_checkpoint_conflict(&started),
+                    "round {round}: exec started under a held gate: {started:?}"
+                );
+                drop(guard);
+            }
+            if let Ok(exec_id) = created {
+                engine.forget_exec(&exec_id);
+            }
+            drop(gate.ok());
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -17121,6 +18103,8 @@ mod layer_gc_tests {
                 ))),
                 attached: Vec::new(),
                 bounded_attached: Vec::new(),
+                checkpoint_gate: None,
+                checkpoint_attach_activity: Arc::default(),
             },
         );
     }
@@ -18227,6 +19211,8 @@ mod volume_remove_tests {
             start_owed: false,
             attached: Vec::new(),
             bounded_attached: Vec::new(),
+            checkpoint_gate: None,
+            checkpoint_attach_activity: Arc::default(),
         };
 
         // 1. Direct From<&Container> (health = None).
@@ -18951,6 +19937,8 @@ mod exit_forwards_tests {
                 ))),
                 attached: Vec::new(),
                 bounded_attached: Vec::new(),
+                checkpoint_gate: None,
+                checkpoint_attach_activity: Arc::default(),
             };
             k8s.spec.privileged = true;
             k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});
