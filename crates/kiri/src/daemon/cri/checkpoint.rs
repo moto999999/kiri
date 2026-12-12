@@ -2363,7 +2363,7 @@ mod tests {
         ));
 
         let mut host = host_fixture();
-        host.proto_protocol = 16;
+        host.proto_protocol = 17;
         assert!(matches!(
             manifest.validate_compatibility(&host),
             Err(CompatibilityError::ProtocolMismatch { .. })
