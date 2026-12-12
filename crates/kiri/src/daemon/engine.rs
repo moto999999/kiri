@@ -1366,7 +1366,111 @@ pub struct Container {
     /// permits, so a late drop after removal decrements an orphan
     /// counter harmlessly.
     checkpoint_attach_activity: Arc<std::sync::atomic::AtomicUsize>,
+    /// Checkpoint-restore provenance and transaction intent (M2.21):
+    /// `Some` only for a container created by restoring a format-v2
+    /// checkpoint. Persisted in `containers.json` (see [`Saved`]) so a
+    /// daemon restart can reconcile an intent that was in flight —
+    /// it is never confused with a normally created container. The
+    /// source checkpoint identity is provenance only, never this
+    /// container's runtime identity.
+    pub restore: Option<RestoreIntent>,
 }
+
+/// Phase of a checkpoint-restore transaction (M2.21), persisted with
+/// the reserved container record so the daemon/agent transaction can
+/// be reconciled after a crash at any point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePhase {
+    /// Identity reserved and persisted; the agent was not contacted yet.
+    Reserved,
+    /// Agent preparation (staging) under way.
+    Preparing,
+    /// Agent CRIU restore executing (destination frozen at barriers).
+    Restoring,
+    /// The agent committed the adopted `Process`, but the daemon has
+    /// not yet durably published the container as Running (used when
+    /// the Running publication itself could not be persisted, and as
+    /// the retry entry point for the same request token).
+    AgentCommitted,
+    /// Published Running after validated agent commit. From here the
+    /// container is a normal Engine container (with the documented
+    /// Exec limitation) and normal restart semantics apply.
+    Published,
+    /// Restore failed and cleanup was proven complete. The record is
+    /// retained as the idempotency result for its request token; it
+    /// can be removed like any created container.
+    Failed,
+    /// Restore failed and cleanup could NOT be proven complete, or
+    /// the daemon died mid-transaction and reconciliation is
+    /// required. Resources are retained, never silently dropped.
+    Degraded,
+}
+
+impl RestorePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RestorePhase::Reserved => "reserved",
+            RestorePhase::Preparing => "preparing",
+            RestorePhase::Restoring => "restoring",
+            RestorePhase::AgentCommitted => "agent_committed",
+            RestorePhase::Published => "published",
+            RestorePhase::Failed => "failed",
+            RestorePhase::Degraded => "degraded",
+        }
+    }
+
+    /// Whether the agent may have committed a restored `Process` for
+    /// this intent (publication is the only phase that may be shown
+    /// as Running).
+    pub fn in_flight(self) -> bool {
+        matches!(
+            self,
+            RestorePhase::Reserved
+                | RestorePhase::Preparing
+                | RestorePhase::Restoring
+                | RestorePhase::AgentCommitted
+        )
+    }
+}
+
+/// Durable checkpoint-restore provenance for one Engine container
+/// (M2.21). Codes and ids only — never artifact paths, payload
+/// bytes, environment values or security-context values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoreIntent {
+    /// Source checkpoint id (provenance only).
+    pub checkpoint_id: String,
+    /// Engine container id the checkpoint was captured from, when
+    /// the artifact records one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_engine_container_id: Option<String>,
+    /// Caller idempotency token for this restore request ("" when
+    /// the caller supplied none and the daemon generated one; such a
+    /// token still resolves retries made with the returned value).
+    pub request_token: String,
+    /// Agent preparation attempt id; "" until preparation succeeds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub attempt_id: String,
+    pub phase: RestorePhase,
+    /// Stable restore error code for Failed/Degraded; "" otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error_code: String,
+    /// Cleanup was not proven complete (see [`RestorePhase::Degraded`]).
+    #[serde(default)]
+    pub degraded: bool,
+    /// Adopted root pid reported by the agent (0 until committed).
+    #[serde(default)]
+    pub root_pid: u32,
+    /// When the identity was reserved, unix nanoseconds.
+    pub reserved_unix_ns: u64,
+}
+
+/// The stable Exec limitation for a restored container (M2.20 §8):
+/// the compiled seccomp profile bytes are not in the artifact, so
+/// Exec is rejected rather than run under a weaker or reconstructed
+/// profile.
+pub const RESTORED_EXEC_UNSUPPORTED: &str = "exec into a restored container is not supported: the original seccomp profile cannot be reconstructed exactly from the checkpoint artifact";
 
 /// Why a bounded attach subscription ended (values of
 /// [`AttachSubscription::end`]). Only `EXITED` means the workload
@@ -1933,6 +2037,9 @@ struct Saved {
     restart_count: u32,
     #[serde(default)]
     health: Option<super::health::Health>,
+    /// Checkpoint-restore intent (M2.21); absent for normal containers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<RestoreIntent>,
 }
 
 #[cfg(test)]
@@ -1953,6 +2060,7 @@ impl Saved {
             stopped_by_user: c.stopped_by_user,
             restart_count: c.restart_count,
             health: health.cloned(),
+            restore: c.restore.clone(),
         }
     }
 }
@@ -1984,6 +2092,8 @@ struct SavedRef<'a> {
     restart_count: u32,
     #[serde(default)]
     health: Option<&'a super::health::Health>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restore: Option<&'a RestoreIntent>,
 }
 
 impl<'a> SavedRef<'a> {
@@ -2003,6 +2113,7 @@ impl<'a> SavedRef<'a> {
             stopped_by_user: c.stopped_by_user,
             restart_count: c.restart_count,
             health,
+            restore: c.restore.as_ref(),
         }
     }
 }
@@ -2980,6 +3091,24 @@ pub struct Engine {
     /// and `<state_dir>/volume-sizes.json`), tracking volumes dirtied since the
     /// last guest disk measurement while leaving `GET /system/df` live.
     volume_sizes_cache: Mutex<VolumeSizesCache>,
+    /// The checkpoint artifact registry under the store root (M2.21):
+    /// one shared instance for the daemon's life, so artifact leases
+    /// taken by a restore are the same leases `delete` consults.
+    checkpoint_registry: Arc<super::cri::checkpoint_registry::CheckpointRegistry>,
+    /// Whether the privileged checkpoint-restore administrative API is
+    /// enabled (M2.21). Parsed once at boot from
+    /// `KIRI_CHECKPOINT_RESTORE`; disabled by default.
+    checkpoint_restore_enabled: bool,
+}
+
+/// Whether checkpoint restore is enabled for this daemon process:
+/// `KIRI_CHECKPOINT_RESTORE=1` (or `true`), read once at
+/// [`Engine::boot`], never per request.
+fn checkpoint_restore_enabled() -> bool {
+    matches!(
+        std::env::var("KIRI_CHECKPOINT_RESTORE").as_deref(),
+        Ok("1") | Ok("true")
+    )
 }
 
 struct VolumeSizesCache {
@@ -3122,6 +3251,10 @@ impl Engine {
         let volume_sizes_cache =
             Mutex::new(VolumeSizesCache::load(store.root(), loaded_volumes.all()));
         let volumes = Mutex::new(loaded_volumes);
+        let checkpoint_registry = Arc::new(
+            super::cri::checkpoint_registry::CheckpointRegistry::open(store.root())
+                .map_err(io::Error::other)?,
+        );
         let engine = Arc::new(Engine {
             volumes,
             link: Mutex::new(None),
@@ -3183,6 +3316,8 @@ impl Engine {
             image_labels: Mutex::new(HashMap::new()),
             uplink: Mutex::new(serde_json::Value::Null),
             volume_sizes_cache,
+            checkpoint_registry,
+            checkpoint_restore_enabled: checkpoint_restore_enabled(),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         engine.start_syncer();
@@ -4746,6 +4881,39 @@ impl Engine {
             let mut st = self.lock();
             for s in saved {
                 let was_running = s.status == Status::Running;
+                // Checkpoint-restore reconciliation (M2.21): an intent
+                // still in flight when the daemon stopped cannot be
+                // resumed safely — the agent sees the link close (its
+                // guardian kills an in-flight restore; a committed
+                // `Process` does not survive the agent's exit either),
+                // and a fresh daemon must never silently re-run the
+                // restore. Fail closed: retain the record as Degraded
+                // for the operator to inspect/remove.
+                let mut restore = s.restore;
+                if let Some(intent) = restore.as_mut() {
+                    let code = match intent.phase {
+                        RestorePhase::Reserved
+                        | RestorePhase::Preparing
+                        | RestorePhase::Restoring => {
+                            Some("checkpoint_restore_daemon_restarted")
+                        }
+                        RestorePhase::AgentCommitted => {
+                            Some("checkpoint_restore_daemon_died_after_agent_commit")
+                        }
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        crate::diag::warn!(
+                            "checkpoint restore intent needs reconciliation after daemon restart",
+                            container = &s.id[..12.min(s.id.len())],
+                            phase = intent.phase.as_str(),
+                            code = code,
+                        );
+                        intent.phase = RestorePhase::Degraded;
+                        intent.degraded = true;
+                        intent.error_code = code.to_string();
+                    }
+                }
                 let mut c = Container {
                     lifecycle: Arc::new(Mutex::new(0)),
                     names_sync: Arc::default(),
@@ -4797,6 +4965,7 @@ impl Engine {
                     bounded_attached: Vec::new(),
                     checkpoint_gate: None,
                     checkpoint_attach_activity: Arc::default(),
+                    restore,
                     spec: s.spec,
                 };
                 if let Some(mut health) = s.health {
@@ -4817,7 +4986,16 @@ impl Engine {
                     &c.spec.process_label,
                     &c.spec.mount_label,
                 );
-                if comes_back(&c) {
+                // A restore intent that was never Published never comes
+                // back by restart policy (M2.21): only a Published
+                // restored container gets normal semantics, and then a
+                // policy start is a fresh start from its Spec, not a
+                // resumption of the checkpoint.
+                if comes_back(&c)
+                    && c.restore
+                        .as_ref()
+                        .is_none_or(|i| i.phase == RestorePhase::Published)
+                {
                     // Pending until it starts, also while held: a stop in the meantime cancels it.
                     c.restart_pending = true;
                     restart.push(c.id.clone());
@@ -4878,18 +5056,25 @@ impl Engine {
         Ok(())
     }
 
-    /// Writes `containers.json`. `--rm` containers are left out.
-    fn save(&self) {
+    /// Writes `containers.json` with the given durability. `--rm`
+    /// containers are left out. Errors are returned, not only logged:
+    /// the checkpoint-restore transaction (M2.21) must know whether
+    /// an intent transition is durable before it proceeds.
+    fn persist(&self, durable: kiri_image::jsonfile::Durable) -> Result<(), Error> {
         // Taken before the snapshot, so saves land in the order their
         // snapshots were taken: two saves racing could otherwise write an
         // older snapshot last and undo a newer one.
         let _one_writer = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         if !self.keep_damaged_copy() {
-            return;
+            return Err(Error::Io(io::Error::other(
+                "container records not saved: the damaged list they would replace could not be kept aside",
+            )));
         }
         let watching = self.keeps_everything();
         if watching && !self.keep_foreign_copy() {
-            return;
+            return Err(Error::Io(io::Error::other(
+                "container records not saved: the list was changed outside Kiri and no copy of it could be kept",
+            )));
         }
         let json = {
             let st = self.lock();
@@ -4900,18 +5085,20 @@ impl Engine {
                 .map(|c| SavedRef::from_container(c, st.health.get(&c.id).map(|h| &h.health)))
                 .collect();
             serde_json::to_vec(&saved)
+                .map_err(|e| Error::Io(io::Error::other(format!("serializing containers failed: {e}"))))?
         };
-        let Ok(json) = json else { return };
-        if let Err(e) = kiri_image::jsonfile::replace(
-            &self.records,
-            &json,
-            kiri_image::jsonfile::Durable::Later,
-        ) {
-            crate::diag::error!("saving containers failed", error = e);
-            return;
-        }
+        kiri_image::jsonfile::replace(&self.records, &json, durable).map_err(Error::Io)?;
         if watching {
             *self.on_disk.lock().unwrap_or_else(|e| e.into_inner()) = Some(fingerprint(&json));
+        }
+        Ok(())
+    }
+
+    /// Writes `containers.json`. `--rm` containers are left out.
+    fn save(&self) {
+        if let Err(e) = self.persist(kiri_image::jsonfile::Durable::Later) {
+            crate::diag::error!("saving containers failed", error = format!("{e:?}"));
+            return;
         }
         // The file is complete and current now; making it durable (an fsync,
         // about 5 ms on a Mac's disk) is left to the syncer, so container
@@ -4921,6 +5108,27 @@ impl Engine {
             drop(syncer);
             self.sync_records();
         }
+    }
+
+    /// Like [`save`](Engine::save) but synchronous and fallible: the
+    /// replacement is durable (file and folder synced) before it
+    /// returns, and a failure is the caller's to reconcile (M2.21
+    /// restore-intent transitions). Rare by design.
+    pub fn save_checked(&self) -> Result<(), Error> {
+        self.persist(kiri_image::jsonfile::Durable::Now)
+    }
+
+    /// Whether the checkpoint-restore administrative API is enabled
+    /// in this daemon process (M2.21; parsed once at boot).
+    pub fn checkpoint_restore_enabled(&self) -> bool {
+        self.checkpoint_restore_enabled
+    }
+
+    /// The shared checkpoint artifact registry (M2.21).
+    pub fn checkpoint_registry(
+        &self,
+    ) -> Arc<super::cri::checkpoint_registry::CheckpointRegistry> {
+        self.checkpoint_registry.clone()
     }
 
     /// Before a save replaces a damaged list no copy of which could be kept
@@ -6206,6 +6414,7 @@ impl Engine {
                 bounded_attached: Vec::new(),
                 checkpoint_gate: None,
                 checkpoint_attach_activity: Arc::default(),
+                restore: None,
             },
         );
         drop(st);
@@ -6214,6 +6423,326 @@ impl Engine {
         }
         self.emit_container("create", &id, &[]);
         Ok(id)
+    }
+
+    // ---- checkpoint restore identity/intent (M2.21) -------------------
+    //
+    // The daemon-side half of the restore transaction. The agent
+    // (M2.19/M2.20) owns staging, CRIU and the adopted `Process`;
+    // these methods own only the Engine identity: a fresh id/name
+    // reserved and durably persisted *before* the agent is asked to
+    // execute, phase transitions persisted with `save_checked`, and
+    // Running publication strictly after a validated agent commit.
+
+    /// Reserves a fresh Engine identity for a checkpoint restore:
+    /// allocates a new id (never the checkpoint's source ids),
+    /// applies the normal name rules (invalid -> BadRequest, taken ->
+    /// the ordinary `name_in_use` Conflict), inserts the container
+    /// as Created with its restore intent, and persists it durably
+    /// before returning. On a persistence failure the in-memory
+    /// record is rolled back and no agent work has been requested.
+    pub fn reserve_restore_container(
+        &self,
+        name: Option<String>,
+        mut spec: Spec,
+        layers_top_first: Vec<String>,
+        intent: RestoreIntent,
+    ) -> Result<String, Error> {
+        let id = loop {
+            let id = random_hex(32);
+            if !self.lock().containers.contains_key(&id) {
+                break id;
+            }
+        };
+        let (log_dir, log_config, cri_log_path) = (
+            super::logfile::dir(self.store.root(), &id),
+            spec.log_config.clone(),
+            spec.cri_log_path.clone(),
+        );
+        let mut st = self.lock();
+        let name = match name.filter(|n| !n.is_empty()) {
+            Some(n) => {
+                let n = n.trim_start_matches('/').to_owned();
+                if !valid_container_name(&n) {
+                    return Err(Error::BadRequest(format!(
+                        "Invalid container name ({n}), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"
+                    )));
+                }
+                if let Some(c) = st.containers.values().find(|c| c.name == n) {
+                    return Err(name_in_use(&n, &c.id));
+                }
+                n
+            }
+            None => loop {
+                let n = super::names::random();
+                if !st.containers.values().any(|c| c.name == n) {
+                    break n;
+                }
+            },
+        };
+        if spec.process_label.is_empty() && spec.mount_label.is_empty() {
+            let unconfined_by_mode =
+                spec.privileged || spec.pid_mode == "host";
+            let (proc_lbl, mnt_lbl) =
+                super::selinux::labels_for(&spec.security_opt, unconfined_by_mode)
+                    .map_err(Error::BadRequest)?;
+            spec.process_label = proc_lbl.unwrap_or_default();
+            spec.mount_label = mnt_lbl.unwrap_or_default();
+        } else {
+            super::selinux::reserve_container_labels(&spec.process_label, &spec.mount_label);
+        }
+        st.containers.insert(
+            id.clone(),
+            Container {
+                lifecycle: Arc::new(Mutex::new(0)),
+                names_sync: Arc::default(),
+                start_gate: Arc::default(),
+                id: id.clone(),
+                name,
+                layers: layers_top_first,
+                spec,
+                created: SystemTime::now(),
+                status: Status::Created,
+                started: None,
+                finished: None,
+                exit_code: 0,
+                oom_killed: false,
+                vm_stopped: false,
+                stopped_by_user: false,
+                restart_count: 0,
+                restart_pending: false,
+                exits: 0,
+                size: None,
+                ip: None,
+                pid: 0,
+                forwards: None,
+                live: false,
+                early_input: Vec::new(),
+                early_close: false,
+                start_owed: false,
+                paused: false,
+                extra_ips: Vec::new(),
+                first_if: None,
+                extra_ifs: Vec::new(),
+                ip6: None,
+                extra_ip6s: Vec::new(),
+                log: Arc::new(Mutex::new(
+                    super::logfile::Log::new(log_dir, &log_config).with_cri_path(&cri_log_path),
+                )),
+                attached: Vec::new(),
+                bounded_attached: Vec::new(),
+                checkpoint_gate: None,
+                checkpoint_attach_activity: Arc::default(),
+                restore: Some(intent),
+            },
+        );
+        drop(st);
+        if let Err(e) = self.save_checked() {
+            // Nothing was asked of the agent yet: drop the record.
+            self.lock().containers.remove(&id);
+            return Err(e);
+        }
+        self.emit_container("create", &id, &[]);
+        Ok(id)
+    }
+
+    /// The restore intent a request token already resolved to, if
+    /// any (M2.21 idempotency): `(container id, intent)`.
+    pub fn restore_by_token(&self, token: &str) -> Option<(String, RestoreIntent)> {
+        if token.is_empty() {
+            return None;
+        }
+        let st = self.lock();
+        st.containers
+            .values()
+            .find(|c| c.restore.as_ref().is_some_and(|i| i.request_token == token))
+            .map(|c| (c.id.clone(), c.restore.clone().expect("found")))
+    }
+
+    /// A container's restore intent, if it has one.
+    pub fn restore_intent(&self, id: &str) -> Option<RestoreIntent> {
+        self.lock().containers.get(id).and_then(|c| c.restore.clone())
+    }
+
+    /// The container name for a full id (restore API response).
+    pub fn container_name(&self, id: &str) -> Option<String> {
+        self.lock().containers.get(id).map(|c| c.name.clone())
+    }
+
+    /// Advances a restore intent's phase and persists it durably.
+    /// `attempt_id`/`root_pid` are recorded when non-empty/non-zero;
+    /// `error_code` replaces the stored code when non-empty.
+    pub fn set_restore_phase(
+        &self,
+        id: &str,
+        phase: RestorePhase,
+        attempt_id: &str,
+        root_pid: u32,
+        error_code: &str,
+        degraded: bool,
+    ) -> Result<(), Error> {
+        {
+            let mut st = self.lock();
+            let c = st
+                .containers
+                .get_mut(id)
+                .ok_or_else(|| Error::NotFound(format!("No such container: {id}")))?;
+            let intent = c
+                .restore
+                .as_mut()
+                .ok_or_else(|| Error::Conflict(format!("container {id} is not a restore")))?;
+            intent.phase = phase;
+            if !attempt_id.is_empty() {
+                intent.attempt_id = attempt_id.to_string();
+            }
+            if root_pid != 0 {
+                intent.root_pid = root_pid;
+            }
+            if !error_code.is_empty() {
+                intent.error_code = error_code.to_string();
+            }
+            intent.degraded = degraded;
+        }
+        self.save_checked()
+    }
+
+    /// Best-effort phase advance for failure paths: the error the
+    /// caller is already returning is worth more than a second
+    /// failure here, but a failed persist is logged, never hidden.
+    pub fn set_restore_phase_best_effort(
+        &self,
+        id: &str,
+        phase: RestorePhase,
+        attempt_id: &str,
+        root_pid: u32,
+        error_code: &str,
+        degraded: bool,
+    ) {
+        if let Err(e) = self.set_restore_phase(id, phase, attempt_id, root_pid, error_code, degraded) {
+            crate::diag::error!(
+                "persisting checkpoint restore phase failed",
+                container = &id[..12.min(id.len())],
+                phase = phase.as_str(),
+                error = format!("{e:?}"),
+            );
+            // Keep the in-memory phase: the record stays visible and
+            // reconcilable (a later successful save carries it).
+            let mut st = self.lock();
+            if let Some(intent) = st.containers.get_mut(id).and_then(|c| c.restore.as_mut()) {
+                intent.phase = phase;
+                if !attempt_id.is_empty() {
+                    intent.attempt_id = attempt_id.to_string();
+                }
+                if root_pid != 0 {
+                    intent.root_pid = root_pid;
+                }
+                if !error_code.is_empty() {
+                    intent.error_code = error_code.to_string();
+                }
+                intent.degraded = degraded;
+            }
+        }
+    }
+
+    /// Publishes a restored container as Running after the agent's
+    /// validated commit (M2.21): sets the normal Running fields and
+    /// the adopted root pid, marks the intent Published, and
+    /// persists durably. The `start` event is emitted only after the
+    /// Running record is durable — a container is never shown
+    /// Running before both the agent commit and the daemon persist
+    /// succeeded. On a persistence failure the in-memory record is
+    /// reverted to Created/`AgentCommitted` (the agent still owns
+    /// the running `Process`; the caller retries publication with
+    /// the same request token) and the error is returned.
+    pub fn publish_restored_container(&self, id: &str, root_pid: u32) -> Result<(), Error> {
+        {
+            let mut st = self.lock();
+            let c = st
+                .containers
+                .get_mut(id)
+                .ok_or_else(|| Error::NotFound(format!("No such container: {id}")))?;
+            let intent = c
+                .restore
+                .as_mut()
+                .ok_or_else(|| Error::Conflict(format!("container {id} is not a restore")))?;
+            if !intent.phase.in_flight() {
+                return Err(Error::Conflict(format!(
+                    "container {id} restore is not committable from phase {}",
+                    intent.phase.as_str()
+                )));
+            }
+            intent.phase = RestorePhase::Published;
+            intent.root_pid = root_pid;
+            c.status = Status::Running;
+            c.started = Some(SystemTime::now());
+            c.finished = None;
+            c.pid = root_pid;
+            c.live = true;
+            c.start_owed = true;
+            c.stopped_by_user = false;
+        }
+        if let Err(e) = self.save_checked() {
+            let mut st = self.lock();
+            if let Some(c) = st.containers.get_mut(id) {
+                c.status = Status::Created;
+                c.started = None;
+                c.live = false;
+                c.start_owed = false;
+                c.pid = 0;
+                if let Some(intent) = c.restore.as_mut() {
+                    intent.phase = RestorePhase::AgentCommitted;
+                    intent.degraded = true;
+                    intent.error_code = "checkpoint_restore_persistence_failed".to_string();
+                }
+            }
+            return Err(e);
+        }
+        // Durable Running: emit `start` exactly once, under the lock
+        // (as `take_early` does for a normal start), then health.
+        {
+            let mut st = self.lock();
+            if let Some(c) = st.containers.get_mut(id)
+                && c.status == Status::Running
+                && std::mem::take(&mut c.start_owed)
+            {
+                let (image, attrs) = (c.spec.image.clone(), container_attrs(c));
+                self.emit_container_with("start", id, &image, attrs, &[]);
+            }
+        }
+        self.health_start(id);
+        Ok(())
+    }
+
+    /// Drops a reserved-but-never-contacted restore record (the
+    /// rollback for a reservation whose later pre-agent persist
+    /// failed). Durable when possible; the in-memory drop is what
+    /// the caller relies on.
+    pub fn discard_restore_reservation(&self, id: &str) {
+        self.lock().containers.remove(id);
+        if let Err(e) = self.save_checked() {
+            crate::diag::error!(
+                "discarding checkpoint restore reservation could not be persisted",
+                container = &id[..12.min(id.len())],
+                error = format!("{e:?}"),
+            );
+        }
+    }
+
+    /// Whether a container is a checkpoint restore that was never
+    /// Published: such a record is not a normally created container
+    /// and must not be started (a start would launch a fresh process
+    /// from the image, silently not the requested restore).
+    fn restore_not_published_error(&self, st: &State, id: &str) -> Option<Error> {
+        let c = st.containers.get(id)?;
+        let intent = c.restore.as_ref()?;
+        if intent.phase == RestorePhase::Published {
+            return None;
+        }
+        Some(Error::Conflict(format!(
+            "container {} is a checkpoint-restore reservation that did not complete (phase {}): it cannot be started; remove it and retry the restore",
+            &id[..12.min(id.len())],
+            intent.phase.as_str(),
+        )))
     }
 
     /// Resolves an id, an id prefix or a name to the full id.
@@ -6252,6 +6781,12 @@ impl Engine {
             // rules apply again).
             if c.checkpoint_gate.is_some() {
                 return Err(checkpoint_closed_error(&id));
+            }
+            // M2.21: an unpublished restore reservation is not a
+            // normally created container: starting it would launch a
+            // fresh process from the image, not the requested restore.
+            if let Some(e) = self.restore_not_published_error(&st, &id) {
+                return Err(e);
             }
             // A start by the restart policy only while it is still pending:
             // nothing to boot a VM for otherwise.
@@ -6351,6 +6886,11 @@ impl Engine {
                     io::ErrorKind::WouldBlock,
                     STOPPED,
                 )));
+            }
+            // M2.21: same unpublished-restore refusal as `start_inner`,
+            // rechecked at the claim under the lock.
+            if let Some(e) = self.restore_not_published_error(&st, &id) {
+                return Err(e);
             }
             let c = st.containers.get_mut(&id).expect("resolved");
             if (reason == Start::VmRecovery && !recover_after_vm_loss(c))
@@ -10056,6 +10596,30 @@ impl Engine {
         // retain() prunes the layer on the next boot.
         // The container is already gone: a link that broke a moment ago
         // doesn't make rm fail, retain() takes the layer on the next boot.
+        // M2.21: an unpublished restore intent may still hold agent-side
+        // prepared state under its attempt id: discard it with the agent
+        // first, best-effort (the container record is already gone; a
+        // failed discard is logged and the guest sweep finishes it).
+        if let Some(attempt) = removed.as_ref().and_then(|c| c.restore.as_ref()).filter(
+            |i| i.phase != RestorePhase::Published && !i.attempt_id.is_empty(),
+        ) {
+            let attempt = attempt.attempt_id.clone();
+            if let Some(vm) = self.awake() {
+                match vm.restore_prepare_discard(&attempt, Duration::from_secs(60)) {
+                    Ok(d) if d.ok && !d.degraded => {}
+                    Ok(d) => crate::diag::warn!(
+                        "checkpoint restore discard on remove reported incomplete cleanup",
+                        id = &id[..12],
+                        degraded = d.degraded,
+                    ),
+                    Err(e) => crate::diag::warn!(
+                        "checkpoint restore discard on remove failed; guest sweep will finish it",
+                        id = &id[..12],
+                        error = e,
+                    ),
+                }
+            }
+        }
         if removed.is_some()
             && let Some(vm) = self.awake()
             && let Err(e) = vm.remove(&id)
@@ -10235,6 +10799,22 @@ impl Engine {
             .is_some_and(|c| c.checkpoint_gate.is_some())
         {
             return Err(checkpoint_closed_error(&container_id));
+        }
+        // M2.21/M2.20: no Exec into a restored container, ever, in this
+        // milestone — the compiled seccomp profile bytes are not in the
+        // artifact, so an exec session could only run under a weaker
+        // or unproven replacement profile. The agent enforces the
+        // same rule (`Process.restored`); this is the daemon's stable
+        // wording at creation, the earliest point.
+        if st.containers.get(&container_id).is_some_and(|c| {
+            c.restore
+                .as_ref()
+                .is_some_and(|i| i.phase == RestorePhase::Published)
+        }) {
+            return Err(Error::Conflict(format!(
+                "exec into restored container {} is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact",
+                &container_id[..12]
+            )));
         }
         // A paused BuildKit container is only idle: the exec resumes it. If the
         // idle pause comes back before the exec starts, exec_start resumes it.
@@ -10980,6 +11560,12 @@ fn comes_back(c: &Container) -> bool {
     let policy = c.spec.restart.name.as_str();
     (policy == "always" || (policy == "unless-stopped" && !c.stopped_by_user))
         && !c.spec.auto_remove
+        // M2.21: an unpublished restore intent is never restarted;
+        // only a Published restored container follows the policy (as
+        // a fresh start from its recorded Spec).
+        && c.restore
+            .as_ref()
+            .is_none_or(|i| i.phase == RestorePhase::Published)
 }
 
 /// Containers that join another's network or PID namespace, or link to
@@ -18120,6 +18706,7 @@ mod layer_gc_tests {
                 bounded_attached: Vec::new(),
                 checkpoint_gate: None,
                 checkpoint_attach_activity: Arc::default(),
+                restore: None,
             },
         );
     }
@@ -19228,6 +19815,7 @@ mod volume_remove_tests {
             bounded_attached: Vec::new(),
             checkpoint_gate: None,
             checkpoint_attach_activity: Arc::default(),
+            restore: None,
         };
 
         // 1. Direct From<&Container> (health = None).
@@ -19954,6 +20542,7 @@ mod exit_forwards_tests {
                 bounded_attached: Vec::new(),
                 checkpoint_gate: None,
                 checkpoint_attach_activity: Arc::default(),
+                restore: None,
             };
             k8s.spec.privileged = true;
             k8s.spec.labels = serde_json::json!({"dev.kiri.k8s": "1"});
@@ -20346,5 +20935,216 @@ mod unpack_answer_tests {
         assert_eq!(peer.join().unwrap(), b"hello vsock world");
         assert_eq!(store.diff_ids().get(digest).as_deref(), Some(diff_id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+}
+
+// ---- M2.21 checkpoint-restore intent/identity ----
+
+#[cfg(test)]
+mod restore_intent_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn restore_spec() -> Spec {
+        serde_json::from_value(serde_json::json!({
+            "image": "demo:1", "image_id": "sha256:demo", "entrypoint": [], "cmd": ["/workload"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+        }))
+        .unwrap()
+    }
+
+    fn restore_intent(token: &str) -> RestoreIntent {
+        RestoreIntent {
+            checkpoint_id: "ckpt-1".into(),
+            source_engine_container_id: Some("source-engine-1".into()),
+            request_token: token.into(),
+            attempt_id: String::new(),
+            phase: RestorePhase::Reserved,
+            error_code: String::new(),
+            degraded: false,
+            root_pid: 0,
+            reserved_unix_ns: 1_700_000_000_000_000_000,
+        }
+    }
+
+    fn boot_restore_engine(name: &str) -> (std::path::PathBuf, Arc<Engine>) {
+        let root = std::env::temp_dir().join(format!("kiri-m221-engine-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        (root.clone(), boot_without_vm(&root))
+    }
+
+    #[test]
+    fn restore_reservation_allocates_fresh_identity_and_persists() {
+        let (_root, engine) = boot_restore_engine("reserve");
+        let id = engine
+            .reserve_restore_container(
+                Some("restored-1".into()),
+                restore_spec(),
+                vec!["sha256:layer1".into()],
+                restore_intent("token-1"),
+            )
+            .unwrap();
+        assert_ne!(id, "source-engine-1");
+        assert_eq!(id.len(), 64);
+        // Name rules are the normal Engine ones.
+        let dup = engine.reserve_restore_container(
+            Some("restored-1".into()),
+            restore_spec(),
+            vec![],
+            restore_intent("token-2"),
+        );
+        assert!(matches!(&dup, Err(Error::Conflict(m)) if m.contains("already in use by")), "{dup:?}");
+        let bad = engine.reserve_restore_container(
+            Some("-bad".into()),
+            restore_spec(),
+            vec![],
+            restore_intent("token-3"),
+        );
+        assert!(matches!(bad, Err(Error::BadRequest(_))), "{bad:?}");
+        // Token lookup resolves to the same intent.
+        let (found_id, intent) = engine.restore_by_token("token-1").unwrap();
+        assert_eq!(found_id, id);
+        assert_eq!(intent.phase, RestorePhase::Reserved);
+        assert_eq!(intent.checkpoint_id, "ckpt-1");
+        assert_eq!(intent.source_engine_container_id.as_deref(), Some("source-engine-1"));
+        // Durably persisted before any agent contact.
+        let text = std::fs::read_to_string(_root.join("containers.json")).unwrap();
+        assert!(text.contains("token-1"), "intent must be in containers.json: {text}");
+        assert!(text.contains("\"reserved\""), "phase must be persisted: {text}");
+        // An unpublished intent cannot be started as a normal container.
+        let err = engine.start(&id).unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("did not complete")), "{err:?}");
+        // Phase transitions persist too.
+        engine
+            .set_restore_phase(&id, RestorePhase::Restoring, "attempt-1", 0, "", false)
+            .unwrap();
+        let text = std::fs::read_to_string(_root.join("containers.json")).unwrap();
+        assert!(text.contains("attempt-1") && text.contains("\"restoring\""), "{text}");
+        let _ = std::fs::remove_dir_all(&_root);
+    }
+
+    #[test]
+    fn restore_publication_requires_durable_running_and_rejects_exec() {
+        let (_root, engine) = boot_restore_engine("publish");
+        let id = engine
+            .reserve_restore_container(Some("restored-2".into()), restore_spec(), vec![], restore_intent("token-pub"))
+            .unwrap();
+        let (_recent, rx) = engine.subscribe();
+        engine
+            .set_restore_phase(&id, RestorePhase::Restoring, "attempt-9", 4242, "", false)
+            .unwrap();
+        engine.publish_restored_container(&id, 4242).unwrap();
+        {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            assert_eq!(c.status, Status::Running);
+            assert_eq!(c.pid, 4242);
+            assert_eq!(c.restore.as_ref().unwrap().phase, RestorePhase::Published);
+            assert!(c.restore.as_ref().unwrap().root_pid == 4242);
+        }
+        // The start event follows durable publication.
+        let mut saw_start = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev["Action"] == "start" && ev["Actor"]["ID"] == id {
+                saw_start = true;
+            }
+        }
+        assert!(saw_start, "start event must be emitted on publication");
+        // Exec is rejected precisely, before any session exists.
+        let err = engine
+            .exec_create(
+                &id,
+                ExecConfig {
+                    console_size: None,
+                    argv: vec!["/bin/true".into()],
+                    env: vec![],
+                    cwd: "/".into(),
+                    user: String::new(),
+                    tty: false,
+                    stdin: false,
+                    privileged: false,
+                    internal: false,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::Conflict(m) if m.contains("seccomp profile cannot be reconstructed")),
+            "{err:?}"
+        );
+        assert!(engine.exec_ids(&id).is_empty());
+        let _ = std::fs::remove_dir_all(&_root);
+    }
+
+    #[test]
+    fn restore_publication_persistence_failure_reverts_to_agent_committed() {
+        let (_root, engine) = boot_restore_engine("persistfail");
+        let id = engine
+            .reserve_restore_container(Some("restored-3".into()), restore_spec(), vec![], restore_intent("token-pf"))
+            .unwrap();
+        engine
+            .set_restore_phase(&id, RestorePhase::Restoring, "attempt-7", 777, "", false)
+            .unwrap();
+        // Sabotage containers.json: a directory where the file goes.
+        let records = _root.join("containers.json");
+        std::fs::remove_file(&records).unwrap();
+        std::fs::create_dir(&records).unwrap();
+        let err = engine.publish_restored_container(&id, 777).unwrap_err();
+        assert!(matches!(err, Error::Io(_)), "{err:?}");
+        {
+            let st = engine.lock();
+            let c = &st.containers[&id];
+            assert_eq!(c.status, Status::Created, "never Running without durable publish");
+            let intent = c.restore.as_ref().unwrap();
+            assert_eq!(intent.phase, RestorePhase::AgentCommitted);
+            assert_eq!(intent.root_pid, 777);
+            assert!(intent.degraded);
+        }
+        // Heal the path: the same-token retry path (publish again) works.
+        std::fs::remove_dir(&records).unwrap();
+        engine.publish_restored_container(&id, 777).unwrap();
+        let st = engine.lock();
+        assert_eq!(st.containers[&id].status, Status::Running);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&_root);
+    }
+
+    #[test]
+    fn restore_intent_reconciles_on_daemon_restart() {
+        let (root, engine) = boot_restore_engine("restart");
+        let mut spec = restore_spec();
+        spec.restart = RestartPolicy { name: "always".into(), max_retries: 0 };
+        let inflight = engine
+            .reserve_restore_container(Some("restored-4".into()), spec, vec![], restore_intent("token-rs"))
+            .unwrap();
+        engine
+            .set_restore_phase(&inflight, RestorePhase::Restoring, "attempt-5", 0, "", false)
+            .unwrap();
+        let published = engine
+            .reserve_restore_container(Some("restored-5".into()), restore_spec(), vec![], restore_intent("token-rs2"))
+            .unwrap();
+        engine.publish_restored_container(&published, 31337).unwrap();
+        drop(engine);
+
+        let engine = boot_without_vm(&root);
+        // In-flight at daemon death: Degraded, retained, not restartable.
+        let intent = engine.restore_intent(&inflight).unwrap();
+        assert_eq!(intent.phase, RestorePhase::Degraded);
+        assert!(intent.degraded);
+        assert_eq!(intent.error_code, "checkpoint_restore_daemon_restarted");
+        let err = engine.start(&inflight).unwrap_err();
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("did not complete")), "{err:?}");
+        // Published+Running at daemon death: normal semantics (Exited),
+        // its Spec is startable as a fresh start from the image.
+        {
+            let st = engine.lock();
+            let c = &st.containers[&published];
+            assert_eq!(c.status, Status::Exited);
+            assert_eq!(c.exit_code, 255);
+            assert_eq!(c.restore.as_ref().unwrap().phase, RestorePhase::Published);
+        }
+        assert!(engine.restore_by_token("token-rs2").is_some());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
