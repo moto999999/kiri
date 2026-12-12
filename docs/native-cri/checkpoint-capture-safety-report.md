@@ -464,3 +464,17 @@ themselves and the at-kill process evidence above.
   (carried from M2.12/M2.15; the VM workload upper is widened
   to 512 MiB for window timing, not a scale proof).
 - No restore claim of any kind; M2.16 is untouched by design.
+
+> **M2.15.2 cross-reference (later milestone, factual):** the
+> watchdog recovery protocol described in §3.4/§3.5 above was
+> hardened after an independent source review found that
+> `stop_criu()` failed open (pidfd-open/stat/SIGKILL failures and
+> the still-alive-after-5s case all proceeded to `resume_tree`),
+> that the spawn→notify window left CRIU untracked if the agent
+> died, and that CRIU helpers were not tracked. M2.15.2
+> (`checkpoint-watchdog-correctness-report.md`) makes the watchdog
+> spawn/pidfd-pin/supervise CRIU itself and gates every resumption
+> on an explicit termination barrier. The M2.15.1 results and VM
+> evidence below are preserved as the historical record of what
+> was proven then; they are not retroactively claimed to have
+> tested the M2.15.2 termination guarantees.
