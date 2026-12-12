@@ -1,0 +1,5 @@
+# Disposable-VM run output: bulky logs/evidence tars stay out of git.
+# Small curated summaries are copied to evidence/ at report time.
+logs/
+*.tar
+__pycache__/
