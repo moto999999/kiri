@@ -389,3 +389,21 @@ and no Kubernetes/CRI restore surface claimed or built.
 Each slice compiles and passes its focused tests independently;
 slices 1–2 are safe to merge ahead of the endpoint (no surface is
 exposed until slice 3's route exists, and the gate ships off).
+
+## 15. M2.22 hardening addendum
+
+See `checkpoint-restore-hardening-report.md` (final). Resolution of
+the §12 items: (1) VmLink FIFO — fixed at the transport layer by
+protocol-21 typed correlation; the resync loop in §7 is no longer
+load-bearing. (2) Exec profile — investigated, still rejected by
+design (hardening report §7). (3) Simultaneous agent+guardian loss
+— daemon-side fallback supervisor added (protocol-22 cgroup
+identity, freeze-first, proof-gated cleanup); proven in a
+disposable VM in shared-kernel mode, fail-closed Degraded in VM
+mode. (4) Pause/stats/top — agent cgroup resolution fixed and
+VM-proven. (5) Deterministic fault hooks (`restore-fault-hooks`
+feature) + full pre-commit crash matrix in `lab/m222-restore-hardening/`
+(RESULT_OK, 114 checks). (6) Registry leases are now store-keyed
+across instances; capture per-call registries share the Engine's
+lease table. M2.22 decision: CONDITIONAL GO (VM-mode fallback
+boundary is the condition).

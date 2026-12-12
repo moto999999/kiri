@@ -360,3 +360,18 @@ modifications besides committed M2.20 work; VM evidence under
 `lab/m220-restore-agent/evidence/` (final fresh run `RESULT_OK`,
 guest kernel 6.8.0-147, CRIU 4.3.1 built in-guest; host ran no CRIU);
 no push.
+
+## Appendix — M2.22 hardening addendum
+
+See `checkpoint-restore-hardening-report.md`. Agent-side changes:
+protocol 21 stamps every synchronous reply with its request's
+correlation id (and the async restore-execute/Usage replies with
+their stored ids); protocol 22 reports the destination cgroup's
+path + stat identity at preparation for the daemon fallback;
+`Freeze`/`Update`/`StatsQuery`/`TopQuery` resolve the process's
+recorded destination cgroup instead of `<root>/<id>`; a
+feature-gated timed staging pause supports the deterministic
+fault matrix. Repeated randomized C3 trials (seeded) and the
+agent+guardian-loss daemon-fallback case are VM-proven in
+`lab/m222-restore-hardening/`; the simultaneous-loss boundary in
+VM mode remains guest-init/unit supervision, as recorded here.

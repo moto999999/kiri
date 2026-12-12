@@ -41,6 +41,15 @@ crash reconciliation and limitations:
 `checkpoint-restore-daemon-report.md`. This is not a CRI or
 Kubernetes Pod restore surface.
 
+**M2.22 update:** no artifact format change (still format v2; the
+destination cgroup identity used by daemon-side recovery is
+agent-reported at restore time, never recorded in or derived from
+the artifact). Wire protocol 21 (typed reply correlation) and 22
+(prepare-report cgroup identity) are transport versions, distinct
+from artifact compatibility. Hardening evidence, supported-surface
+matrix and the CONDITIONAL GO decision:
+`checkpoint-restore-hardening-report.md`.
+
 Labels: **[Implemented]** = present and tested by M2.13 code.
 **[Specified]** = contract defined here, implementation deferred to a later
 milestone. **[M2.12]** = experimentally observed in the PoC.
