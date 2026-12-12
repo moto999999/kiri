@@ -1,0 +1,44 @@
+{
+ "apparmor_label": "kiri-default (enforce)",
+ "checkpoint_id": "ckpt-5042eb79e579a0b4b769",
+ "criu_files": 30,
+ "eligible": false,
+ "established_tcp": "absent_proven",
+ "file_locks": "present",
+ "has_filelocks_img": true,
+ "hashes_ok": true,
+ "limits": {
+  "cpu_period": 0,
+  "cpu_quota": 0,
+  "cpu_shares": 0,
+  "cpu_weight": 0,
+  "memory_max_bytes": 0,
+  "memory_swap": 0,
+  "nano_cpus": 0,
+  "pids_max": 0,
+  "shm_size": 0
+ },
+ "net_mode": {
+  "kind": "none"
+ },
+ "reasons": [
+  "file_locks_present"
+ ],
+ "security_complete": true,
+ "selinux_label": "",
+ "stdio": {
+  "stderr": {
+   "kind": "pipe",
+   "pipe_inode": 97541
+  },
+  "stdin": {
+   "kind": "dev_null",
+   "pipe_inode": null
+  },
+  "stdout": {
+   "kind": "pipe",
+   "pipe_inode": 97540
+  },
+  "tty": false
+ }
+}

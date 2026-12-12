@@ -1,0 +1,45 @@
+LOCKEXP_BEFORE mode=none ext=none lockfile_devino=fd:01:262258
+LOCKEXP_BEFORE mode=none no-matching-proc-locks-line
+LOCKEXP mode=none ext=none dump_rc=0 filelocks_img=absent expect=absent
+LOCKEXP_BEFORE mode=posix ext=none lockfile_devino=fd:01:262299
+13: POSIX  ADVISORY  WRITE 38453 fd:01:262299 0 EOF
+LOCKEXP mode=posix ext=none dump_rc=0 filelocks_img=present expect=present
+LOCKEXP_BEFORE mode=flock ext=none lockfile_devino=fd:01:262344
+1: FLOCK  ADVISORY  WRITE 38472 fd:01:262344 0 EOF
+LOCKEXP mode=flock ext=none dump_rc=0 filelocks_img=present expect=present
+LOCKEXP_BEFORE mode=ofd ext=none lockfile_devino=fd:01:262362
+11: OFDLCK ADVISORY  WRITE -1 fd:01:262362 0 EOF
+LOCKEXP mode=ofd ext=none dump_rc=0 filelocks_img=present expect=present
+LOCKEXP_BEFORE mode=posix-child ext=none lockfile_devino=fd:01:262386
+5: POSIX  ADVISORY  WRITE 38512 fd:01:262386 0 EOF
+LOCKEXP mode=posix-child ext=none dump_rc=0 filelocks_img=present expect=present
+LOCKEXP_BEFORE mode=flock-inherited ext=none lockfile_devino=fd:01:262413
+5: FLOCK  ADVISORY  WRITE 38529 fd:01:262413 0 EOF
+LOCKEXP mode=flock-inherited ext=none dump_rc=0 filelocks_img=present expect=present
+LOCKEXP_BEFORE mode=flock-dir ext=none lockfile_devino=
+1: FLOCK  ADVISORY  WRITE 38549 fd:01:262433 0 EOF
+2: POSIX  ADVISORY  WRITE 34709 fd:01:262384 0 EOF
+3: FLOCK  ADVISORY  WRITE 24399 fd:01:262417 0 EOF
+4: POSIX  ADVISORY  WRITE 24382 fd:01:262392 0 EOF
+5: FLOCK  ADVISORY  WRITE 14025 fd:01:532675 0 EOF
+6: FLOCK  ADVISORY  WRITE 38529 fd:01:262413 0 EOF
+7: POSIX  ADVISORY  WRITE 38512 fd:01:262386 0 EOF
+8: FLOCK  ADVISORY  WRITE 37334 00:18:1851 0 EOF
+9: FLOCK  ADVISORY  WRITE 30895 fd:01:262409 0 EOF
+10: FLOCK  ADVISORY  WRITE 29032 fd:01:262407 0 EOF
+11: FLOCK  ADVISORY  WRITE 19224 fd:01:786532 0 EOF
+12: POSIX  ADVISORY  WRITE 14008 fd:01:532653 0 EOF
+13: POSIX  ADVISORY  WRITE 8180 00:18:1741 0 EOF
+14: FLOCK  ADVISORY  WRITE 34727 fd:01:262411 0 EOF
+15: FLOCK  ADVISORY  WRITE 882 00:18:1316 0 EOF
+16: POSIX  ADVISORY  WRITE 30877 fd:01:262382 0 EOF
+17: POSIX  ADVISORY  WRITE 29015 fd:01:262380 0 EOF
+18: POSIX  ADVISORY  WRITE 19207 fd:01:786507 0 EOF
+LOCKEXP mode=flock-dir ext=none dump_rc=0 filelocks_img=present expect=any
+LOCKEXP_BEFORE mode=open-nolock ext=ext-flock lockfile_devino=fd:01:262451
+5: FLOCK  ADVISORY  WRITE 38567 fd:01:262451 0 EOF
+LOCKEXP mode=open-nolock ext=ext-flock dump_rc=0 filelocks_img=absent expect=absent
+LOCKEXP_BEFORE mode=open-nolock ext=ext-posix lockfile_devino=fd:01:262451
+1: POSIX  ADVISORY  WRITE 38588 fd:01:262451 0 EOF
+LOCKEXP mode=open-nolock ext=ext-posix dump_rc=0 filelocks_img=absent expect=any
+LOCKEXP mode=unrelated-ext-posix dump_rc=0 filelocks_img=absent

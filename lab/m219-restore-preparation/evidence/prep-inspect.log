@@ -1,0 +1,178 @@
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_ERR code=restore_ineligible stage=1 reason=established_tcp_unknown degraded=false detail=artifact is not restore-eligible under the initial policy
+
+thread 'daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client' (14698) panicked at crates/kiri/src/daemon/cri/checkpoint_prepare.rs:1284:21:
+preparation failed: restore_ineligible (stage 1): artifact is not restore-eligible under the initial policy [established_tcp_unknown]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client ... FAILED
+
+failures:
+
+failures:
+    daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.06s
+
+--- ps tree (agent/guardian/gated) ---
+--- mountinfo rootfs ---
+agent pipe fds:
+0
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_ERR code=restore_ineligible stage=1 reason=established_tcp_unknown degraded=false detail=artifact is not restore-eligible under the initial policy
+
+thread 'daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client' (19594) panicked at crates/kiri/src/daemon/cri/checkpoint_prepare.rs:1284:21:
+preparation failed: restore_ineligible (stage 1): artifact is not restore-eligible under the initial policy [established_tcp_unknown]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client ... FAILED
+
+failures:
+
+failures:
+    daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.06s
+
+--- ps tree (agent/guardian/gated) ---
+--- mountinfo rootfs ---
+agent pipe fds:
+0
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-4f24d21a062f8c3af971dffe cgroup=restore-attempt-4f24d21a062f8c3af971dffe files=36 staged=159557 stdout_inode=57787 stderr_inode=57789
+PREPARED_HOLDING
+--- ps tree (agent/guardian/gated) ---
+  25033   25029 S    kiri-init       /opt/m219/bin/kiri-init
+  25035   25033 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  25036   25033 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 17:53 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:53 dev
+drwxr-xr-x 2 root root 4096 Dec 12 17:53 etc
+drwxr-xr-x 2 root root 4096 Dec 12 17:53 proc
+-rw-r--r-- 1 root root    3 Dec 12 17:53 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:53 sys
+cgroup.procs lines: 0
+memory.max: max cpu.max: max 100000
+gated pid= comm= cmdline=BOOT_IMAGE=/vmlinuz-6.8.0-147-generic root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0
+agent pipe fds:
+1
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-1aced138fbb6230870fe3fde cgroup=restore-attempt-1aced138fbb6230870fe3fde files=36 staged=151376 stdout_inode=69996 stderr_inode=69998
+PREPARED_HOLDING
+--- ps tree (agent/guardian/gated) ---
+  25121   25117 Z    kiri-init       [kiri-init] <defunct>
+  29665   29661 S    kiri-init       /opt/m219/bin/kiri-init
+  29667   29665 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  29668   29665 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 17:56 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:56 dev
+drwxr-xr-x 2 root root 4096 Dec 12 17:56 etc
+drwxr-xr-x 2 root root 4096 Dec 12 17:56 proc
+-rw-r--r-- 1 root root    3 Dec 12 17:56 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:56 sys
+cgroup.procs lines: 1
+memory.max: max cpu.max: max 100000
+gated pid=29668 comm=kiri-init cmdline=/opt/m219/bin/kiri-init restore-guardian 
+agent pipe fds:
+6
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-b7db12d08ed7f1391ac5779e cgroup=restore-attempt-b7db12d08ed7f1391ac5779e files=36 staged=151377 stdout_inode=78270 stderr_inode=78272
+PREPARED_HOLDING
+--- ps tree (agent/guardian/gated) ---
+  25121   25117 Z    kiri-init       [kiri-init] <defunct>
+  31530   31526 S    kiri-init       /opt/m219/bin/kiri-init
+  31532   31530 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  31533   31530 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 17:58 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:58 dev
+drwxr-xr-x 2 root root 4096 Dec 12 17:58 etc
+drwxr-xr-x 2 root root 4096 Dec 12 17:58 proc
+-rw-r--r-- 1 root root    3 Dec 12 17:58 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 17:58 sys
+cgroup.procs lines: 1
+memory.max: max cpu.max: max 100000
+gated pid=31533 comm=kiri-init cmdline=/opt/m219/bin/kiri-init restore-guardian 
+agent pipe fds:
+6
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-3fe3422829f7918538589a13 cgroup=restore-attempt-3fe3422829f7918538589a13 files=36 staged=167761 stdout_inode=87688 stderr_inode=87690
+PREPARED_HOLDING
+--- ps tree (agent/guardian/gated) ---
+  25121   25117 Z    kiri-init       [kiri-init] <defunct>
+  31624   31620 Z    kiri-init       [kiri-init] <defunct>
+  35362   35358 S    kiri-init       /opt/m219/bin/kiri-init
+  35364   35362 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  35365   35362 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 18:00 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:00 dev
+drwxr-xr-x 2 root root 4096 Dec 12 18:00 etc
+drwxr-xr-x 2 root root 4096 Dec 12 18:00 proc
+-rw-r--r-- 1 root root    3 Dec 12 18:00 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:00 sys
+cgroup.procs lines: 1
+memory.max: max cpu.max: max 100000
+gated pid=35365 comm=kiri-init cmdline=/opt/m219/bin/kiri-init restore-guardian 
+agent pipe fds:
+6
+criu processes during hold (must be none):
+none
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-04b6cf9f17da7dd127791644 cgroup=restore-attempt-04b6cf9f17da7dd127791644 files=36 staged=159568 stdout_inode=98726 stderr_inode=98728
+PREPARED_HOLDING
+--- ps tree (agent/guardian/gated) ---
+  25121   25117 Z    kiri-init       [kiri-init] <defunct>
+  31624   31620 Z    kiri-init       [kiri-init] <defunct>
+  35456   35452 Z    kiri-init       [kiri-init] <defunct>
+  39162   39158 S    kiri-init       /opt/m219/bin/kiri-init
+  39164   39162 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  39165   39162 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 18:02 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 dev
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 etc
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 proc
+-rw-r--r-- 1 root root    3 Dec 12 18:02 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 sys
+cgroup.procs lines: 1
+memory.max: max cpu.max: max 100000
+gated pid=39165 comm=kiri-init cmdline=/opt/m219/bin/kiri-init restore-guardian 
+agent pipe fds:
+6
+criu processes during hold (must be none):
+none

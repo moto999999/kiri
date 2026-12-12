@@ -275,14 +275,20 @@ restore).
 
 ### 2.10 File-lock evidence **[Implemented — conservative]**
 
-`file_locks: present|absent_proven|unknown`. M2.18 claims
-`absent_proven` never: no `filelocks.img` does not prove absence, and a
-`/proc/locks` snapshot cannot prove completeness (OFD locks, locks
-without a visible holder PID, locks held via passed FDs). A captured
-`criu/filelocks.img` proves `present`; otherwise `unknown`. Only
-`absent_proven` could pass the initial restore rule, so every M2.18
-capture is restore-ineligible on this fact alone until a complete
-proof exists. The artifact remains valid for forensics/export.
+`file_locks: present|absent_proven|unknown`. M2.18 claimed
+`absent_proven` never (see the M2.18 report §7 for why neither a bare
+`/proc/locks` snapshot nor a missing `filelocks.img` proves absence).
+**M2.19 update:** `absent_proven` is now claimed only when both
+evidences agree on absence: (1) CRIU's dump with `--file-locks`
+produced no `filelocks.img` (a present image is always `present`,
+whatever the agent proof says), and (2) the agent's stopped-window
+proof completed — a complete FD inventory of the whole seized tree
+(every FD stat'ed; any failure = incomplete) matched against the
+complete global `/proc/locks` table found no lock (any class, any
+holder) on any inventoried inode. Everything else stays `unknown`.
+Only `absent_proven` passes the initial restore rule. See
+`checkpoint-restore-preparation-report.md` §3 for the proof argument,
+its residuals, and the VM lock matrix.
 
 ### 2.11 Persisted restore eligibility **[Implemented]**
 

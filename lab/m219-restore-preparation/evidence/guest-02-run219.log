@@ -1,0 +1,268 @@
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:Mhev3A2h8oyL222NPajPyhu1UM+0G4XtqPinw5upwPA.
+Please contact your system administrator.
+Add correct host key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts to get rid of this message.
+Offending ED25519 key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts:7
+Password authentication is disabled to avoid man-in-the-middle attacks.
+Keyboard-interactive authentication is disabled to avoid man-in-the-middle attacks.
+=== guest env ===
+6.8.0-147-generic
+Version: 4.3.1
+Looks good.
+criu_check_rc=0
+lockdown,capability,landlock,yama,apparmor--- /proc/self/attr ---
+apparmor
+current
+exec
+fscreate
+keycreate
+prev
+smack
+sockcreate
+unconfined
+--- per-lsm attr probe ---
+attr/apparmor/current EXISTS unconfined
+attr/selinux/current absent
+=== TCP table states (§3.2 probes) ===
+-- host netns: --
+/tmp/m219/scripts/guest-02-run219.sh: line 45: host netns:: command not found
+/tmp/m219/scripts/guest-02-run219.sh: line 46: host netns:: command not found
+-- fresh netns: --
+/tmp/m219/scripts/guest-02-run219.sh: line 45: fresh netns:: command not found
+/tmp/m219/scripts/guest-02-run219.sh: line 46: fresh netns:: command not found
+-- netns disable_ipv6: --
+/tmp/m219/scripts/guest-02-run219.sh: line 45: netns disable_ipv6:: command not found
+/tmp/m219/scripts/guest-02-run219.sh: line 46: netns disable_ipv6:: command not found
+NETNS-DISABLED: in-ns tcp6: /proc/net/tcp6
+NETNS-DISABLED: in-ns if_inet6: /proc/net/if_inet6
+NETNS-DISABLED: in-ns tcp: /proc/net/tcp
+NETNS-DISABLED: after lo up tcp6: /proc/net/tcp6
+NETNS-LO-UP: in-ns(lo up) tcp6: /proc/net/tcp6 lines=1
+=== standalone CRIU lock matrix (§3.1) ===
+LOCKEXP_BEFORE mode=none ext=none lockfile_devino=fd:01:262258
+LOCKEXP_BEFORE mode=none no-matching-proc-locks-line
+LOCKEXP mode=none ext=none dump_rc=0 filelocks_img=absent expect=absent
+M219: PASS lockexp none
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38432 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=posix ext=none lockfile_devino=fd:01:262299
+LOCKEXP mode=posix ext=none dump_rc=0 filelocks_img=present expect=present
+M219: PASS lockexp posix
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38453 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=flock ext=none lockfile_devino=fd:01:262344
+LOCKEXP mode=flock ext=none dump_rc=0 filelocks_img=present expect=present
+M219: PASS lockexp flock
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38472 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=ofd ext=none lockfile_devino=fd:01:262362
+LOCKEXP mode=ofd ext=none dump_rc=0 filelocks_img=present expect=present
+M219: PASS lockexp ofd
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38491 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=posix-child ext=none lockfile_devino=fd:01:262386
+LOCKEXP mode=posix-child ext=none dump_rc=0 filelocks_img=present expect=present
+M219: PASS lockexp posix-child
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38510 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=flock-inherited ext=none lockfile_devino=fd:01:262413
+LOCKEXP mode=flock-inherited ext=none dump_rc=0 filelocks_img=present expect=present
+M219: PASS lockexp flock-inherited
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38529 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+Traceback (most recent call last):
+  File "<string>", line 3, in <module>
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/m219/locktest-flock-dir/lockfile'
+LOCKEXP_BEFORE mode=flock-dir ext=none lockfile_devino=
+LOCKEXP mode=flock-dir ext=none dump_rc=0 filelocks_img=present expect=any
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38549 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=open-nolock ext=ext-flock lockfile_devino=fd:01:262451
+LOCKEXP mode=open-nolock ext=ext-flock dump_rc=0 filelocks_img=absent expect=absent
+M219: PASS lockexp open-nolock
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38570 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38567 Killed                  setsid "$M/locktool" "$ext" "$dir" > /dev/null 2>&1
+LOCKEXP_BEFORE mode=open-nolock ext=ext-posix lockfile_devino=fd:01:262451
+LOCKEXP mode=open-nolock ext=ext-posix dump_rc=0 filelocks_img=absent expect=any
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38592 Killed                  setsid "$M/locktool" "$mode" "$dir" > /dev/null 2>&1
+/tmp/m219/scripts/guest-02-run219.sh: line 73: 38588 Killed                  setsid "$M/locktool" "$ext" "$dir" > /dev/null 2>&1
+LOCKEXP mode=unrelated-ext-posix dump_rc=0 filelocks_img=absent
+=== lock matrix done (see /tmp/m219/logs/lock-matrix.log) ===
+/tmp/m219/scripts/guest-02-run219.sh: line 146: 38611 Killed                  setsid "$M/locktool" ext-posix "$M/locktest-unrelated" > /dev/null 2>&1
+/tmp/m219/scripts/guest-02-run219.sh: line 146: 38614 Killed                  setsid "$M/locktool" none "$M/locktest-unrelated2" > /dev/null 2>&1
+=== stack + images ===
+=== lock-free capture: eligibility gate ===
+container m219-none image=m219counter:v1 mode=none lockmode=none cid=7d143f278cc5cc5d02fa88bc29e742a8a23939e1a6d2b041f5bc48263222e993 host_pid=38691 upper=/var/lib/kiri/containers/7d143f278cc5cc5d02fa88bc29e742a8a23939e1a6d2b041f5bc48263222e993/upper
+25121 [kiri-init] <defunct>
+31624 [kiri-init] <defunct>
+35456 [kiri-init] <defunct>
+38680 /opt/m219/bin/kiri-init
+-r--r--r-- 1 root root 0 Dec 12 18:02 /proc/38691/net/if_inet6
+-r--r--r-- 1 root root 0 Dec 12 18:02 /proc/38691/net/tcp6
+container tcp6 lines: 1
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.13s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-0795aaaa939018f5c12f", "criu_files": 36, "eligible": true, "established_tcp": "absent_proven", "file_locks": "absent_proven", "has_filelocks_img": false, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": [], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 94570}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 94569}, "tty": false}}
+ELIGIBLE_ARTIFACT_OK ckpt-0795aaaa939018f5c12f
+ELIGIBLE_CKPT=ckpt-0795aaaa939018f5c12f
+=== locked captures never claim absent_proven ===
+container m219-flock image=m219locks:v1 mode=none lockmode=flock cid=73781aad545e747ded1366787631fee6edd59a7f9be7c2681d9f11f734fb71ab host_pid=38775 upper=/var/lib/kiri/containers/73781aad545e747ded1366787631fee6edd59a7f9be7c2681d9f11f734fb71ab/upper
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.12s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-d6a20e3fc10d96b9f55e", "criu_files": 30, "eligible": false, "established_tcp": "absent_proven", "file_locks": "present", "has_filelocks_img": true, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": ["file_locks_present"], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 97473}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 97472}, "tty": false}}
+LOCKED_OK mode=flock file_locks=present img=True eligible=False reasons=['file_locks_present']
+container m219-posix image=m219locks:v1 mode=none lockmode=posix cid=13c3ddf4d4679339954fdb63cb7667b03a0aa9c4b6e5d579cceb2a3f503c028e host_pid=38847 upper=/var/lib/kiri/containers/13c3ddf4d4679339954fdb63cb7667b03a0aa9c4b6e5d579cceb2a3f503c028e/upper
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.14s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-5042eb79e579a0b4b769", "criu_files": 30, "eligible": false, "established_tcp": "absent_proven", "file_locks": "present", "has_filelocks_img": true, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": ["file_locks_present"], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 97541}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 97540}, "tty": false}}
+LOCKED_OK mode=posix file_locks=present img=True eligible=False reasons=['file_locks_present']
+container m219-ofd image=m219locks:v1 mode=none lockmode=ofd cid=27e5d9f4b7040d0dad46a9db721a9b65c9d10a40e5efa3af481908535d7e85c7 host_pid=38919 upper=/var/lib/kiri/containers/27e5d9f4b7040d0dad46a9db721a9b65c9d10a40e5efa3af481908535d7e85c7/upper
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.13s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-0c8f95710a2de473ecd6", "criu_files": 30, "eligible": false, "established_tcp": "absent_proven", "file_locks": "present", "has_filelocks_img": true, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": ["file_locks_present"], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 96075}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 96074}, "tty": false}}
+LOCKED_OK mode=ofd file_locks=present img=True eligible=False reasons=['file_locks_present']
+container m219-flockdir image=m219locks:v1 mode=none lockmode=flockdir cid=978cc53642cdd9851e9a1b496763d83723b54cb68b95913cc9f9de84ab321cd3 host_pid=38991 upper=/var/lib/kiri/containers/978cc53642cdd9851e9a1b496763d83723b54cb68b95913cc9f9de84ab321cd3/upper
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.12s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-5f4fcc2a188f065ae581", "criu_files": 30, "eligible": false, "established_tcp": "absent_proven", "file_locks": "present", "has_filelocks_img": true, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": ["file_locks_present"], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 95036}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 95035}, "tty": false}}
+LOCKED_OK mode=flockdir file_locks=present img=True eligible=False reasons=['file_locks_present']
+=== bridged capture (G12 regression) ===
+container m219-bridge image=m219counter:v1 mode=bridge lockmode=none cid=72505a054838bf49ccccb879384760f8ebfcd8ba13b46909dad1f3c243efe324 host_pid=39064 upper=/var/lib/kiri/containers/72505a054838bf49ccccb879384760f8ebfcd8ba13b46909dad1f3c243efe324/upper
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.14s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-8e1bb7e777a57ee2048e", "criu_files": 36, "eligible": false, "established_tcp": "absent_proven", "file_locks": "absent_proven", "has_filelocks_img": false, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "bridge"}, "reasons": ["unsupported_network_mode", "unknown_network_shape"], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 99439}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 99438}, "tty": false}}
+BRIDGED_INELIGIBLE_OK ['unsupported_network_mode', 'unknown_network_shape']
+=== guardian selftest (real cgroupfs, root) ===
+SELFTEST_GATED_PID 39142
+SELFTEST_PIDFD_BEFORE_GATE 1
+SELFTEST_PPID_OK 1
+SELFTEST_CGROUP_OK 1
+SELFTEST_ALIVE_WHILE_GATED 1
+SELFTEST_FASTSTOP_KILL_OK 1
+SELFTEST_OK
+=== preparation through daemon entry + real agent ===
+/tmp/m219/scripts/guest-02-run219.sh: line 138: 38629 Killed                  env KIRI_SOCKET="$SOCK" KIRI_DATA_DIR=/var/lib/kiri HOME=/var/lib/kiri-lab-home nohup /opt/m219/bin/kiri daemon >> /var/log/kiri-m219-daemon.log 2>&1
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-04b6cf9f17da7dd127791644 cgroup=restore-attempt-04b6cf9f17da7dd127791644 files=36 staged=159568 stdout_inode=98726 stderr_inode=98728
+PREPARED_HOLDING
+M219: prep agent pid=39162
+--- ps tree (agent/guardian/gated) ---
+  25121   25117 Z    kiri-init       [kiri-init] <defunct>
+  31624   31620 Z    kiri-init       [kiri-init] <defunct>
+  35456   35452 Z    kiri-init       [kiri-init] <defunct>
+  39162   39158 S    kiri-init       /opt/m219/bin/kiri-init
+  39164   39162 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+  39165   39162 S    kiri-init       /opt/m219/bin/kiri-init restore-guardian
+--- mountinfo rootfs ---
+178 28 0:41 / /var/lib/kiri/containers/m219-restored-1/rootfs rw,relatime shared:43 - overlay overlay rw,lowerdir=5843b72823cec712a526bed53344f7370f78b5802fdd851dac0326e306989d05,upperdir=/var/lib/kiri/containers/m219-restored-1/upper,workdir=/var/lib/kiri/containers/m219-restored-1/work,redirect_dir=nofollow,uuid=on,nouserxattr
+M219: PASS upper extracted
+total 24
+-rw-r--r-- 1 root root    3 Dec 12 18:02 child.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 dev
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 etc
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 proc
+-rw-r--r-- 1 root root    3 Dec 12 18:02 state.txt
+drwxr-xr-x 2 root root 4096 Dec 12 18:02 sys
+M219: etc staged: hostname
+hosts
+resolv.conf
+M219: prepared cgroup: /sys/fs/cgroup/kiri/restore-attempt-04b6cf9f17da7dd127791644
+cgroup.procs lines: 1
+memory.max: max cpu.max: max 100000
+gated pid=39165 comm=kiri-init cmdline=/opt/m219/bin/kiri-init restore-guardian 
+agent pipe fds:
+6
+criu processes during hold (must be none):
+none
+M219: PASS hold+discard clean
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-051deb3b51bd0d69f2c57d49 cgroup=restore-attempt-051deb3b51bd0d69f2c57d49 files=36 staged=159568 stdout_inode=98234 stderr_inode=98236
+DISCARD_OK ok=true degraded=false
+test daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.15s
+
+M219: cgroup attempt1=cgroup=restore-attempt-04b6cf9f17da7dd127791644 attempt2=cgroup=restore-attempt-051deb3b51bd0d69f2c57d49
+=== agent SIGKILL during hold -> startup cleanup ===
+M219: killing prep agent 39254 (SIGKILL) with attempt held
+after kill: base exists? yes
+after kill: staging entries: attempt-98300424df7cc777a24db3bb
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-a07b74a35aa6f91d706b4f00 cgroup=restore-attempt-a07b74a35aa6f91d706b4f00 files=36 staged=159568 stdout_inode=99731 stderr_inode=99733
+DISCARD_OK ok=true degraded=false
+test daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 0.16s
+
+M219: PASS agent-kill hold cleanup
+=== agent SIGKILL during preparation copy (big artifact) ===
+container m219-big image=m219locks:v1 mode=none lockmode=bigfile cid=7e00778cbfed3c65c33d2be6114c71691b727319cb6715bac006c3aeb0645d8b host_pid=39349 upper=/var/lib/kiri/containers/7e00778cbfed3c65c33d2be6114c71691b727319cb6715bac006c3aeb0645d8b/upper
+M219: bigfile size: 268435456
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 2.83s
+
+SUMMARY {"apparmor_label": "kiri-default (enforce)", "checkpoint_id": "ckpt-18648653c35d43a60cae", "criu_files": 29, "eligible": true, "established_tcp": "absent_proven", "file_locks": "absent_proven", "has_filelocks_img": false, "hashes_ok": true, "limits": {"cpu_period": 0, "cpu_quota": 0, "cpu_shares": 0, "cpu_weight": 0, "memory_max_bytes": 0, "memory_swap": 0, "nano_cpus": 0, "pids_max": 0, "shm_size": 0}, "net_mode": {"kind": "none"}, "reasons": [], "security_complete": true, "selinux_label": "", "stdio": {"stderr": {"kind": "pipe", "pipe_inode": 100354}, "stdin": {"kind": "dev_null", "pipe_inode": null}, "stdout": {"kind": "pipe", "pipe_inode": 100353}, "tty": false}}
+M219: big ckpt=ckpt-18648653c35d43a60cae
+/tmp/m219/scripts/guest-02-run219.sh: line 138: 39293 Killed                  env KIRI_SOCKET="$SOCK" KIRI_DATA_DIR=/var/lib/kiri HOME=/var/lib/kiri-lab-home nohup /opt/m219/bin/kiri daemon >> /var/log/kiri-m219-daemon.log 2>&1
+M219: big-copy kill window: copying sz=2846720
+big prep client rc=101
+
+running 1 test
+AGENT_HELLO protocol=19
+PREPARE_OK attempt=attempt-4248e7dfe949038fccc448d8 cgroup=restore-attempt-4248e7dfe949038fccc448d8 files=29 staged=268596219 stdout_inode=101726 stderr_inode=101728
+DISCARD_OK ok=true degraded=false
+test daemon::cri::checkpoint_prepare::tests::restore_prepare_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1469 filtered out; finished in 17.78s
+
+M219: PASS agent-kill during copy cleanup
+=== watchdog regression (agent SIGKILL during stopped dump) ===
+container m219-kill image=m219counter:v1 mode=none lockmode=none cid=911fa4063c1fd2835563ff0e7ffc48ee00d1835d46e4a7f1c33556fc63043197 host_pid=41014 upper=/var/lib/kiri/containers/911fa4063c1fd2835563ff0e7ffc48ee00d1835d46e4a7f1c33556fc63043197/upper
+M219: kill window=stopped-window watchdog=41055 root_state=t
+WATCHDOG_REGRESSION_OK pre=10 post=48
+=== final sanity: no restore ever ran ===
+M219: PASS no live criu process at end (zombies excluded)
+M219: PASS no swrk in logs
+/tmp/m219/scripts/guest-02-run219.sh: line 138: 40961 Killed                  env KIRI_SOCKET="$SOCK" KIRI_DATA_DIR=/var/lib/kiri HOME=/var/lib/kiri-lab-home nohup /opt/m219/bin/kiri daemon >> /var/log/kiri-m219-daemon.log 2>&1
+M219: PASS daemon healthy at end
+=== RESULT fail=0 ===
+RESULT_OK
