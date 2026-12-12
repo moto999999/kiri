@@ -355,6 +355,12 @@ decision the spec deferred).
   residual (§2.3): tasks stay stopped, the daemon observes link
   loss and returns `Internal` ("resumption is unconfirmed"), never
   success. No watchdog process in v1; recorded as future hardening.
+  *(M2.15.1 superseded this for the Linux host-process topology:
+  an independent resume watchdog now recovers the tree on agent
+  death, and capture is refused in the VM-guest PID 1 topology
+  where no guardian can outlive PID 1. See
+  `checkpoint-capture-safety-report.md` §2. This section remains
+  the accurate record of M2.15 as built and tested.)*
 - Resume verification failure (agent-side): report
   `RESUME_FAILED` + `resumed=false` → daemon `Internal` fatal,
   staging discarded agent-side, artifact never published.
@@ -476,6 +482,8 @@ once the runner stopped killing it at pipe EOF).
   The 540 s bound caps the whole operation regardless.
 - Agent-death-during-stopped-window residual (§9): explicit fatal
   error, never silent success; a resume watchdog is future work.
+  *(Addressed for host-process mode by M2.15.1; see the cross-ref
+  in §9.)*
 
 ## 13. Deviations from the plan
 
