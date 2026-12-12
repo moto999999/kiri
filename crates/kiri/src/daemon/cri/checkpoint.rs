@@ -742,12 +742,16 @@ impl SecurityContext {
     }
 }
 
-/// File-lock evidence at capture (M2.18 §9). `AbsentProven` may be
-/// claimed only with a complete proof (see the capture report for why
-/// M2.18 never claims it: a `/proc/locks` snapshot cannot prove the
-/// absence of OFD locks or locks without a visible holder PID, and no
-/// `filelocks.img` proves nothing). Only `AbsentProven` could ever pass
-/// the initial restore eligibility rule.
+/// File-lock evidence at capture (M2.18 §9, proof added M2.19 §3.1).
+/// `AbsentProven` may be claimed only with a complete proof: the
+/// agent's stopped-window complete FD inventory of the whole tree
+/// matched against the complete global `/proc/locks` table found no
+/// lock (any class, any holder) on any inventoried inode, *and*
+/// CRIU's own dump with `--file-locks` produced no `filelocks.img`
+/// (a present image always wins as `Present`). A bare `/proc/locks`
+/// snapshot with no inode inventory, or the absence of
+/// `filelocks.img` alone, proves nothing and stays `Unknown`. Only
+/// `AbsentProven` passes the initial restore eligibility rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileLockState {

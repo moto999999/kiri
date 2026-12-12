@@ -620,6 +620,121 @@ fn established_tcp_state(
     }
 }
 
+/// File-lock absence proof (M2.19 §3.1). CRIU 4.3.1 alone cannot
+/// prove there are no locks: its dump writes `filelocks.img` only
+/// for locks matched to dumped FDs — an unmatched POSIX lock fails
+/// the dump, but an unmatched flock/OFD lock is silently skipped
+/// (file-lock.c `dump_file_locks`), and lock matching by inode can
+/// miss on filesystems whose `/proc/locks` device encoding differs
+/// from the FD's `st_dev`. The proof here is independent and
+/// fail-closed, sampled in the stopped window (the tree cannot
+/// change FDs or locks while seized):
+///
+/// 1. a *complete* FD inventory of the whole stopped tree — every
+///    process's every FD stat'ed to `(major, minor, inode)`; any
+///    enumeration/stat failure makes the inventory incomplete; and
+/// 2. the complete global `/proc/locks` table (the kernel iterates
+///    it under `file_rwsem`, a consistent snapshot), parsed strictly.
+///
+/// `ABSENT_PROVEN` iff the inventory completed, the table parsed,
+/// and no lock entry matches any inventoried inode — regardless of
+/// lock class (POSIX/flock/OFD/lease all count) and regardless of
+/// the holder's pid (an external holder on a shared inode is
+/// conservatively `Present`, never skipped). A lock held by the
+/// tree at dump time persists to inventory time because stopped
+/// tasks cannot close FDs or release locks. The daemon additionally
+/// requires CRIU's own verdict to agree: a `filelocks.img` in the
+/// artifact is `Present` no matter what this proof says.
+type LockKey = (u32, u32, u64);
+
+const MAX_LOCK_INVENTORY_FDS: usize = 65_536;
+const MAX_LOCK_TREE_PIDS: usize = 4_096;
+
+/// Parses `/proc/locks` text into (major, minor, inode) keys.
+/// `None` on any malformed non-empty line (wrong field count, bad
+/// numbers): a partially parsed table proves nothing.
+fn parse_proc_locks(text: &str) -> Option<std::collections::HashSet<LockKey>> {
+    let mut keys = std::collections::HashSet::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // `1: POSIX ADVISORY READ 5433 08:01:7864448 128 128`
+        if fields.len() < 8 || !fields[0].ends_with(':') {
+            return None;
+        }
+        let mut dev = fields[5].split(':');
+        let major = u32::from_str_radix(dev.next()?, 16).ok()?;
+        let minor = u32::from_str_radix(dev.next()?, 16).ok()?;
+        let inode: u64 = dev.next()?.parse().ok()?;
+        if dev.next().is_some() {
+            return None;
+        }
+        keys.insert((major, minor, inode));
+    }
+    Some(keys)
+}
+
+/// The lock-absence proof over injected seams:
+/// `inventory(pids)` must return the complete FD-inode key set or
+/// an error; `locks_text` is the bounded `/proc/locks` read.
+fn lock_absence_proof(
+    tree_pids: &[i32],
+    inventory: &dyn Fn(&[i32]) -> Result<std::collections::HashSet<LockKey>, ()>,
+    locks_text: Result<String, std::io::Error>,
+) -> u8 {
+    if tree_pids.is_empty() || tree_pids.len() > MAX_LOCK_TREE_PIDS {
+        return kiri_proto::checkpoint_lock::UNKNOWN;
+    }
+    let Ok(inodes) = inventory(tree_pids) else {
+        return kiri_proto::checkpoint_lock::UNKNOWN;
+    };
+    let Ok(text) = locks_text else {
+        return kiri_proto::checkpoint_lock::UNKNOWN;
+    };
+    let Some(locks) = parse_proc_locks(&text) else {
+        return kiri_proto::checkpoint_lock::UNKNOWN;
+    };
+    if locks.iter().any(|key| inodes.contains(key)) {
+        kiri_proto::checkpoint_lock::PRESENT
+    } else {
+        kiri_proto::checkpoint_lock::ABSENT_PROVEN
+    }
+}
+
+/// Complete FD inventory of a stopped tree against real `/proc`:
+/// every pid's every fd stat'ed (`/proc/<pid>/fd/<n>` metadata
+/// follows the magic link to the open file). Any failure — listing,
+/// a non-numeric fd name, a stat error, or the fd bound — returns
+/// `Err(())`: incomplete means unknown, never a partial set.
+fn real_fd_inode_inventory(
+    pids: &[i32],
+) -> Result<std::collections::HashSet<LockKey>, ()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut keys = std::collections::HashSet::new();
+    for &pid in pids {
+        let entries = fs::read_dir(format!("/proc/{pid}/fd")).map_err(|_| ())?;
+        for entry in entries {
+            let entry = entry.map_err(|_| ())?;
+            let name = entry.file_name();
+            let Some(fd) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                return Err(());
+            };
+            let md = fs::metadata(format!("/proc/{pid}/fd/{fd}")).map_err(|_| ())?;
+            keys.insert((
+                libc::major(md.dev()) as u32,
+                libc::minor(md.dev()) as u32,
+                md.ino(),
+            ));
+            if keys.len() > MAX_LOCK_INVENTORY_FDS {
+                return Err(());
+            }
+        }
+    }
+    Ok(keys)
+}
+
 /// One LSM label's applicability state (M2.19 §3.3), before mapping
 /// to the v2 schema's `Option<String>` (`Label`/`NotEnabled` →
 /// `Some(..)`, `Unknown` → `None`).
@@ -853,6 +968,20 @@ fn sample_stopped_facts(root_pid: i32, expect_starttime: u64, report: &mut Check
     report.established_tcp = established_tcp_state(&|name: &str| {
         read_bounded_classified(&format!("/proc/{root_pid}/net/{name}"), 1024 * 1024)
     });
+    // File-lock absence proof (M2.19 §3.1): complete FD inventory of
+    // the stopped tree (fresh census; failure = unknown) against the
+    // global /proc/locks table. Runs only inside the stopped window.
+    report.lock_absence = match census_with_retries(root_pid, &RealProcSource, 3) {
+        Ok(census) => {
+            let pids: Vec<i32> = census.processes.keys().copied().collect();
+            lock_absence_proof(
+                &pids,
+                &real_fd_inode_inventory,
+                read_bounded_classified("/proc/locks", 16 * 1024 * 1024),
+            )
+        }
+        Err(_) => kiri_proto::checkpoint_lock::UNKNOWN,
+    };
     // Post-sample identity re-verification: if the process changed
     // under us (impossible while stopped, checked anyway), every
     // sampled fact is discarded back to unknown.
@@ -879,6 +1008,7 @@ fn sample_stopped_facts(root_pid: i32, expect_starttime: u64, report: &mut Check
         report.net_interface_count = None;
         report.net_loopback_only = None;
         report.established_tcp = kiri_proto::checkpoint_tcp::UNKNOWN;
+        report.lock_absence = kiri_proto::checkpoint_lock::UNKNOWN;
         report.stdin_inode = 0;
         report.stdout_inode = 0;
         report.stderr_inode = 0;
@@ -2794,5 +2924,55 @@ mod tests {
             &reader(vec![("current", "a\0b")]),
         );
         assert_eq!(aa, LsmLabel::Unknown);
+    }
+
+    #[test]
+    fn lock_absence_proof_is_complete_inventory_or_unknown() {
+        use std::collections::HashSet;
+        let present = kiri_proto::checkpoint_lock::PRESENT;
+        let absent = kiri_proto::checkpoint_lock::ABSENT_PROVEN;
+        let unknown = kiri_proto::checkpoint_lock::UNKNOWN;
+        let locks = "1: POSIX ADVISORY READ 5433 08:01:7864448 128 128\n\
+                     2: FLOCK ADVISORY WRITE 2001 08:01:7864554 0 EOF\n\
+                     3: OFDLCK ADVISORY WRITE -1 00:2f:32388 0 EOF\n";
+        let keys = parse_proc_locks(locks).expect("valid table");
+        assert!(keys.contains(&(8, 1, 7_864_448)));
+        assert!(keys.contains(&(8, 1, 7_864_554)));
+        assert!(keys.contains(&(0x00, 0x2f, 32_388)));
+        assert_eq!(parse_proc_locks(""), Some(HashSet::default()));
+        assert_eq!(parse_proc_locks("garbage line\n"), None);
+        assert_eq!(parse_proc_locks("1: POSIX ADVISORY READ 1 zz:01:9 0 EOF\n"), None);
+        assert_eq!(parse_proc_locks("1: POSIX ADVISORY READ 1 08:01 0 EOF\n"), None);
+
+        let inventory = |set: HashSet<LockKey>| move |_: &[i32]| Ok(set.clone());
+        let none = inventory(HashSet::new());
+        // Empty lock table + complete (empty) inventory: proven.
+        assert_eq!(
+            lock_absence_proof(&[10, 11], &none, Ok(String::new())),
+            absent
+        );
+        // A lock on an inventoried inode (any class/holder): present.
+        let one = inventory(HashSet::from([(8, 1, 7_864_448)]));
+        assert_eq!(lock_absence_proof(&[10], &one, Ok(locks.into())), present);
+        // Locks only on other inodes: proven absent for this tree.
+        let other = inventory(HashSet::from([(8, 1, 42)]));
+        assert_eq!(lock_absence_proof(&[10], &other, Ok(locks.into())), absent);
+        // Incomplete inventory / unreadable or malformed table /
+        // empty pid set: unknown, never absent.
+        let failing = |_: &[i32]| Err(());
+        assert_eq!(lock_absence_proof(&[10], &failing, Ok(locks.into())), unknown);
+        assert_eq!(
+            lock_absence_proof(
+                &[10],
+                &other,
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            ),
+            unknown
+        );
+        assert_eq!(
+            lock_absence_proof(&[10], &other, Ok("garbage\n".into())),
+            unknown
+        );
+        assert_eq!(lock_absence_proof(&[], &other, Ok(locks.into())), unknown);
     }
 }

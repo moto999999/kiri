@@ -261,6 +261,21 @@ fn network_mode_of(spec: &Spec) -> NetworkMode {
     }
 }
 
+/// File-lock state from CRIU's own verdict plus the agent's
+/// stopped-window proof (M2.19 §3.1): a captured `filelocks.img`
+/// (CRIU matched a lock to a dumped FD) is `Present` no matter what
+/// the proof says — the two evidences must agree on absence, and
+/// either one reporting a lock keeps the artifact ineligible.
+fn file_lock_state(has_filelocks_img: bool, lock_absence: u8) -> FileLockState {
+    if has_filelocks_img {
+        FileLockState::Present
+    } else if lock_absence == kiri_proto::checkpoint_lock::ABSENT_PROVEN {
+        FileLockState::AbsentProven
+    } else {
+        FileLockState::Unknown
+    }
+}
+
 fn sampled_stream(kind: u8, inode: u64) -> StreamIdentity {
     let kind = match kind {
         checkpoint_stdio::PIPE => StreamKind::Pipe,
@@ -838,15 +853,15 @@ pub fn capture_checkpoint(
         })
         .collect();
     criu_files.sort_by(|a, b| a.path.cmp(&b.path));
-    // File-lock evidence (§9): a captured filelocks.img proves
-    // presence; its absence proves nothing (OFD locks and locks
-    // without a visible holder are invisible to a /proc snapshot),
-    // so M2.18 records `unknown` and never claims absent_proven.
-    let file_locks = if digests.contains_key("criu/filelocks.img") {
-        FileLockState::Present
-    } else {
-        FileLockState::Unknown
-    };
+    // File-lock evidence (M2.19 §3.1): a captured filelocks.img
+    // proves presence regardless of the agent proof; otherwise the
+    // agent's stopped-window absence proof (complete FD inventory ×
+    // global /proc/locks) may prove absence. Everything else stays
+    // `unknown` — never a guessed absence.
+    let file_locks = file_lock_state(
+        digests.contains_key("criu/filelocks.img"),
+        report.lock_absence,
+    );
     let mut argv: Vec<String> = spec.entrypoint.clone();
     argv.extend(spec.cmd.iter().cloned());
     let resources = match build_resources(&digests, &facts) {
@@ -1977,6 +1992,23 @@ mod tests {
             spec.network_mode = raw.to_string();
             assert_eq!(network_mode_of(&spec), expected, "mode {raw:?}");
         }
+    }
+
+    #[test]
+    fn file_lock_state_requires_both_evidences_to_agree_on_absence() {
+        use kiri_proto::checkpoint_lock as lk;
+        // CRIU matched a lock (image present): Present wins over any
+        // agent proof outcome, even a (wrong) absent proof.
+        assert_eq!(file_lock_state(true, lk::ABSENT_PROVEN), FileLockState::Present);
+        assert_eq!(file_lock_state(true, lk::UNKNOWN), FileLockState::Present);
+        // No image + completed agent proof: proven absent.
+        assert_eq!(file_lock_state(false, lk::ABSENT_PROVEN), FileLockState::AbsentProven);
+        // No image but proof says a lock exists on an inventoried
+        // inode, or never ran: unknown (ineligible) — never upgraded
+        // to present/absent on incomplete evidence.
+        assert_eq!(file_lock_state(false, lk::PRESENT), FileLockState::Unknown);
+        assert_eq!(file_lock_state(false, lk::UNKNOWN), FileLockState::Unknown);
+        assert_eq!(file_lock_state(false, 99), FileLockState::Unknown);
     }
 
     #[test]
