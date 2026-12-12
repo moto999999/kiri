@@ -763,13 +763,18 @@ pub fn capture_checkpoint(
     if probe.freeze_cgroup_collection == FactBool::Yes {
         capabilities.push("freeze-cgroup-collection".to_string());
     }
+    let origin_instance_id = match origin_instance_id(engine.store.root()) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = registry.discard_staging(&checkpoint_id);
+            let _ = agent.discard(&checkpoint_id);
+            return Err(e);
+        }
+    };
     let manifest = super::checkpoint::CheckpointManifest {
         format_version: FORMAT_VERSION,
         checkpoint_id: checkpoint_id.clone(),
-        origin_instance_id: origin_instance_id(engine.store.root()).map_err(|e| {
-            let _ = registry.discard_staging(&checkpoint_id);
-            e
-        })?,
+        origin_instance_id,
         container_id: request
             .cri_container_id
             .clone()
@@ -942,6 +947,364 @@ fn pull_inventory(
         digests.insert(path.clone(), (counted, digest));
     }
     Ok(digests)
+}
+
+// ---- CRI RPC layer (M2.15 slice 3) -------------------------------------------
+
+/// CRI `timeout` default when the caller sends 0 (cri-api: "timeout of
+/// zero means to use the CRI default").
+pub(crate) const DEFAULT_CAPTURE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Hard bound for one capture operation. Kept below the agent link's
+/// 600 s long-call ceiling so the agent's own nearer deadline always
+/// produces a reply (with verified resumption) before transport
+/// timeouts can disconnect the VM link.
+pub(crate) const MAX_CAPTURE_TIMEOUT: Duration = Duration::from_secs(540);
+
+/// Resolves the effective capture budget from the CRI `timeout` field
+/// and an optional caller gRPC deadline. Deterministic: negative and
+/// over-maximum field values are `InvalidArgument`, never clamped
+/// silently.
+pub(crate) fn resolve_timeout(
+    field_secs: i64,
+    grpc_timeout: Option<Duration>,
+) -> Result<Duration, CaptureError> {
+    if field_secs < 0 {
+        return Err(CaptureError::InvalidArgument(format!(
+            "timeout must not be negative (got {field_secs})"
+        )));
+    }
+    let field = if field_secs == 0 {
+        DEFAULT_CAPTURE_TIMEOUT
+    } else {
+        Duration::from_secs(field_secs as u64)
+    };
+    if field > MAX_CAPTURE_TIMEOUT {
+        return Err(CaptureError::InvalidArgument(format!(
+            "timeout of {field_secs}s exceeds the maximum supported {}s",
+            MAX_CAPTURE_TIMEOUT.as_secs()
+        )));
+    }
+    Ok(match grpc_timeout {
+        Some(grpc) if grpc < field => grpc,
+        _ => field,
+    })
+}
+
+/// Parses a gRPC `grpc-timeout` header value (`<int><unit>`, units
+/// H/M/S/m/u/n per the gRPC wire spec). Tonic 0.14 exposes no
+/// server-side deadline getter, so the trait delegate reads the
+/// header itself; unparsable values are ignored (no deadline bound).
+pub(crate) fn parse_grpc_timeout_header(value: &str) -> Option<Duration> {
+    let (digits, unit) = value.split_at(value.len().checked_sub(1)?);
+    let amount: u64 = digits.parse().ok()?;
+    let nanos = match unit {
+        "H" => amount.checked_mul(3_600_000_000_000)?,
+        "M" => amount.checked_mul(60_000_000_000)?,
+        "S" => amount.checked_mul(1_000_000_000)?,
+        "m" => amount.checked_mul(1_000_000)?,
+        "u" => amount.checked_mul(1_000)?,
+        "n" => amount,
+        _ => return None,
+    };
+    Some(Duration::from_nanos(nanos))
+}
+
+/// Validates the CRI `location` export target before any capture work:
+/// required, absolute, parent directory exists and is a plain
+/// directory (canonicalized, so a symlinked parent cannot redirect
+/// the write), plain final filename, and the target must not exist
+/// (no-replace: a checkpoint export never overwrites a caller file).
+pub(crate) fn validate_export_location(location: &str) -> Result<PathBuf, CaptureError> {
+    if location.trim().is_empty() {
+        return Err(CaptureError::InvalidArgument(
+            "location is required: CheckpointContainer writes the checkpoint archive to this path"
+                .to_string(),
+        ));
+    }
+    let path = Path::new(location);
+    if !path.is_absolute() {
+        return Err(CaptureError::InvalidArgument(format!(
+            "location {location:?} must be an absolute path"
+        )));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| {
+            !n.is_empty()
+                && *n != "."
+                && *n != ".."
+                && n.len() <= 255
+                && !n.contains('/')
+                && !n.contains('\\')
+                && !n.chars().any(|c| c.is_control())
+        })
+        .ok_or_else(|| {
+            CaptureError::InvalidArgument(format!(
+                "location {location:?} must end in a plain file name"
+            ))
+        })?
+        .to_string();
+    let parent = path.parent().ok_or_else(|| {
+        CaptureError::InvalidArgument(format!("location {location:?} has no parent directory"))
+    })?;
+    let parent_md = parent.symlink_metadata().map_err(|e| {
+        CaptureError::InvalidArgument(format!(
+            "location parent {} does not exist or is not accessible: {e}",
+            parent.display()
+        ))
+    })?;
+    if parent_md.file_type().is_symlink() || !parent_md.is_dir() {
+        return Err(CaptureError::InvalidArgument(format!(
+            "location parent {} is not a plain directory",
+            parent.display()
+        )));
+    }
+    let canonical_parent = parent.canonicalize().map_err(|e| {
+        CaptureError::InvalidArgument(format!(
+            "location parent {} cannot be resolved: {e}",
+            parent.display()
+        ))
+    })?;
+    let target = canonical_parent.join(&file_name);
+    if target.symlink_metadata().is_ok() {
+        return Err(CaptureError::AlreadyExists(format!(
+            "checkpoint location {} already exists; refusing to overwrite",
+            target.display()
+        )));
+    }
+    Ok(target)
+}
+
+/// Exports a published artifact as a tar archive at `location`
+/// (containerd's `CheckpointContainer` shape: a tar of the checkpoint
+/// directory, `0600`). Written to a sibling temp file, synced, then
+/// hard-linked into place — link failure (`AlreadyExists`) proves the
+/// no-replace property against a racing creator. Export is a copy of
+/// the validated internal artifact; the registry layout is unchanged.
+pub(crate) fn export_artifact(
+    artifact_root: &Path,
+    location: &Path,
+    deadline: Instant,
+) -> Result<(), CaptureError> {
+    ensure_time(deadline).map_err(|_| {
+        CaptureError::DeadlineExceeded(
+            "checkpoint was published but the export exceeded the timeout".to_string(),
+        )
+    })?;
+    let parent = location
+        .parent()
+        .ok_or_else(|| CaptureError::Internal("export location has no parent".to_string()))?;
+    // Deterministic sorted entry list from the published tree.
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![artifact_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = std::fs::read_dir(&dir)
+            .map_err(|e| CaptureError::Internal(format!("export scan {}: {e}", dir.display())))?;
+        for entry in read.flatten() {
+            let path = entry.path();
+            let md = path.symlink_metadata().map_err(|e| {
+                CaptureError::Internal(format!("export scan {}: {e}", path.display()))
+            })?;
+            if md.file_type().is_symlink() {
+                return Err(CaptureError::Internal(format!(
+                    "published artifact entry {} is a symlink; refusing to export",
+                    path.display()
+                )));
+            } else if md.is_dir() {
+                stack.push(path);
+            } else if md.is_file() {
+                entries.push(path);
+            } else {
+                return Err(CaptureError::Internal(format!(
+                    "published artifact entry {} is not a regular file",
+                    path.display()
+                )));
+            }
+        }
+    }
+    entries.sort();
+    let temp = parent.join(format!(
+        ".kiri-checkpoint-export-{}-{}.tmp",
+        std::process::id(),
+        random_hex(6)
+    ));
+    let write_tar = |temp: &Path| -> Result<(), CaptureError> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(temp)
+            .map_err(|e| CaptureError::Internal(format!("export temp create: {e}")))?;
+        {
+            let mut builder = tar::Builder::new(&mut file);
+            builder.follow_symlinks(false);
+            for path in &entries {
+                ensure_time(deadline).map_err(|_| {
+                    CaptureError::DeadlineExceeded(
+                        "checkpoint export exceeded the timeout".to_string(),
+                    )
+                })?;
+                let rel = path.strip_prefix(artifact_root).map_err(|_| {
+                    CaptureError::Internal("export entry escapes artifact".to_string())
+                })?;
+                let mut input = std::fs::File::open(path).map_err(|e| {
+                    CaptureError::Internal(format!("export read {}: {e}", path.display()))
+                })?;
+                builder
+                    .append_file(rel, &mut input)
+                    .map_err(|e| CaptureError::Internal(format!("export tar: {e}")))?;
+            }
+            builder
+                .finish()
+                .map_err(|e| CaptureError::Internal(format!("export tar finish: {e}")))?;
+        }
+        file.sync_all()
+            .map_err(|e| CaptureError::Internal(format!("export sync: {e}")))
+    };
+    if let Err(e) = write_tar(&temp) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
+    match std::fs::hard_link(&temp, location) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp);
+            // Parent sync makes the export name durable; failure here
+            // is reported (the archive exists and is complete).
+            let dir = std::fs::File::open(parent)
+                .map_err(|e| CaptureError::Internal(format!("export parent open: {e}")))?;
+            dir.sync_all()
+                .map_err(|e| CaptureError::Internal(format!("export parent sync: {e}")))?;
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            Err(CaptureError::AlreadyExists(format!(
+                "checkpoint location {} already exists; refusing to overwrite",
+                location.display()
+            )))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(CaptureError::Internal(format!(
+                "export link into place failed: {e}"
+            )))
+        }
+    }
+}
+
+/// Maps the orchestration error taxonomy to gRPC status codes.
+pub(crate) fn capture_to_status(e: CaptureError) -> tonic::Status {
+    let message = e.to_string();
+    match e.kind() {
+        "InvalidArgument" => tonic::Status::invalid_argument(message),
+        "NotFound" => tonic::Status::not_found(message),
+        "FailedPrecondition" => tonic::Status::failed_precondition(message),
+        "AlreadyExists" => tonic::Status::already_exists(message),
+        "DeadlineExceeded" => tonic::Status::deadline_exceeded(message),
+        "Unavailable" => tonic::Status::unavailable(message),
+        _ => tonic::Status::internal(message),
+    }
+}
+
+impl crate::daemon::cri::runtime::RuntimeServiceImpl {
+    /// `CheckpointContainer` (M2.15): forensic capture of one running
+    /// container into the Kiri registry, exported as a tar archive at
+    /// the caller's `location`. Pod-sandbox checkpointing is not
+    /// implemented here: pause-owned pod containers reject at
+    /// eligibility (`shared_namespace`) by design until a pod
+    /// milestone exists. The admission gate (not the sandbox lock) is
+    /// the synchronization domain for the whole capture.
+    pub(crate) async fn checkpoint_container(
+        &self,
+        request: super::generated::runtime_v1::CheckpointContainerRequest,
+        grpc_timeout: Option<Duration>,
+    ) -> Result<
+        tonic::Response<super::generated::runtime_v1::CheckpointContainerResponse>,
+        tonic::Status,
+    > {
+        use super::generated::runtime_v1::CheckpointContainerResponse;
+        let container_id = request.container_id.trim().to_string();
+        if container_id.is_empty() {
+            return Err(tonic::Status::invalid_argument("container_id is required"));
+        }
+        let timeout = resolve_timeout(request.timeout, grpc_timeout).map_err(capture_to_status)?;
+        let location = validate_export_location(&request.location).map_err(capture_to_status)?;
+        let deadline = Instant::now() + timeout;
+
+        // Resolve the CRI id through the durable sandbox records. A
+        // container with no CRI record is addressed by its Engine id
+        // (standalone forensic capture; CRI-created containers always
+        // have a record).
+        let (cri_container_id, engine_key) = {
+            let store = self.pod_store().lock().map_err(|e| {
+                tonic::Status::internal(format!("sandbox records lock failed: {e}"))
+            })?;
+            match super::containers::find_container(&store, &container_id) {
+                Ok((_sandbox_id, record)) => match record.engine_container_id {
+                    Some(engine_id) => (Some(container_id.clone()), engine_id),
+                    None => {
+                        return Err(tonic::Status::not_found(format!(
+                            "container {container_id} has no engine container yet (still being created)"
+                        )));
+                    }
+                },
+                Err(_) => (None, container_id.clone()),
+            }
+        };
+
+        let engine = self.engine();
+        let outcome = tokio::task::spawn_blocking(move || -> Result<CaptureOutcome, CaptureError> {
+            // Existence first: an unknown id is NotFound even when no
+            // agent is connected to ask.
+            engine.checkpoint_container_spec(&engine_key).map_err(|e| match e {
+                EngineError::NotFound(m) => CaptureError::NotFound(m),
+                other => CaptureError::Internal(format!("reading container failed: {other:?}")),
+            })?;
+            let registry = Arc::new(
+                CheckpointRegistry::open(engine.store.root()).map_err(registry_error)?,
+            );
+            let link = engine.awake_link().ok_or_else(|| {
+                CaptureError::Unavailable(
+                    "guest agent is not connected; checkpoint capture needs the agent that owns the container processes"
+                        .to_string(),
+                )
+            })?;
+            let agent: Arc<dyn CheckpointAgent> = Arc::new(VmCheckpointAgent(link));
+            let request = CaptureRequest {
+                cri_container_id,
+                engine_key,
+                timeout: deadline.saturating_duration_since(Instant::now()),
+            };
+            let outcome = capture_checkpoint(&engine, &registry, agent.as_ref(), &request)?;
+            // The artifact is published and the original verified
+            // resumed; the export must still land for RPC success.
+            export_artifact(&outcome.artifact_root, &location, deadline)
+                .map_err(|e| match e {
+                    CaptureError::DeadlineExceeded(m) => CaptureError::DeadlineExceeded(format!(
+                        "checkpoint {} was published but not exported: {m}",
+                        outcome.checkpoint_id
+                    )),
+                    other => other,
+                })?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| tonic::Status::internal(format!("checkpoint task failed: {e}")))?;
+        let outcome = outcome.map_err(capture_to_status)?;
+        diag::info!(
+            "CRI container checkpoint captured",
+            checkpoint_id = &outcome.checkpoint_id,
+            engine_container_id = &outcome.engine_container_id,
+            criu_files = outcome.criu_file_count,
+            criu_bytes = outcome.criu_total_bytes
+        );
+        Ok(tonic::Response::new(CheckpointContainerResponse {}))
+    }
 }
 
 #[cfg(test)]
@@ -1270,6 +1633,239 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind(), "NotFound", "{err}");
         assert!(!agent.called("capture"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_resolution_rules() {
+        assert_eq!(
+            resolve_timeout(0, None).unwrap(),
+            Duration::from_secs(120),
+            "0 means the CRI default"
+        );
+        assert_eq!(resolve_timeout(30, None).unwrap(), Duration::from_secs(30));
+        assert_eq!(
+            resolve_timeout(30, Some(Duration::from_secs(5))).unwrap(),
+            Duration::from_secs(5),
+            "a tighter gRPC deadline wins"
+        );
+        assert_eq!(
+            resolve_timeout(30, Some(Duration::from_secs(90))).unwrap(),
+            Duration::from_secs(30),
+            "a looser gRPC deadline does not extend the field timeout"
+        );
+        assert_eq!(
+            resolve_timeout(-1, None).unwrap_err().kind(),
+            "InvalidArgument"
+        );
+        assert_eq!(
+            resolve_timeout(541, None).unwrap_err().kind(),
+            "InvalidArgument",
+            "over-maximum is rejected, never clamped silently"
+        );
+    }
+
+    #[test]
+    fn grpc_timeout_header_parsing() {
+        assert_eq!(
+            parse_grpc_timeout_header("30S"),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            parse_grpc_timeout_header("2M"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_grpc_timeout_header("500m"),
+            Some(Duration::from_millis(500))
+        );
+        assert_eq!(parse_grpc_timeout_header("0S"), Some(Duration::ZERO));
+        assert_eq!(parse_grpc_timeout_header("bogus"), None);
+        assert_eq!(parse_grpc_timeout_header(""), None);
+        assert_eq!(parse_grpc_timeout_header("99999999999999999999S"), None);
+    }
+
+    fn tempdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-ckpt-export-{name}-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn export_location_validation() {
+        let dir = tempdir("validate");
+        // Relative, empty, missing parent, symlinked parent: argument errors.
+        assert_eq!(
+            validate_export_location("out.tar").unwrap_err().kind(),
+            "InvalidArgument"
+        );
+        assert_eq!(
+            validate_export_location("").unwrap_err().kind(),
+            "InvalidArgument"
+        );
+        let missing = dir.join("nope/out.tar");
+        assert_eq!(
+            validate_export_location(missing.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            "InvalidArgument"
+        );
+        let real = dir.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.join("link")).unwrap();
+        let via_link = dir.join("link/out.tar");
+        assert_eq!(
+            validate_export_location(via_link.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            "InvalidArgument"
+        );
+        // Existing target: AlreadyExists, never overwritten.
+        let taken = dir.join("taken.tar");
+        std::fs::write(&taken, b"keep me").unwrap();
+        assert_eq!(
+            validate_export_location(taken.to_str().unwrap())
+                .unwrap_err()
+                .kind(),
+            "AlreadyExists"
+        );
+        assert_eq!(std::fs::read(&taken).unwrap(), b"keep me");
+        // Happy path: canonical parent + plain name.
+        let ok = dir.join("out.tar");
+        let resolved = validate_export_location(ok.to_str().unwrap()).unwrap();
+        assert_eq!(resolved, dir.canonicalize().unwrap().join("out.tar"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_writes_archive_and_never_overwrites() {
+        let dir = tempdir("tar");
+        let artifact = dir.join("artifact");
+        for (rel, bytes) in [
+            ("manifest.json", b"{}" as &[u8]),
+            ("criu/core-1.img", b"img-one"),
+            ("rootfs/upper.tar", b"upper-bytes"),
+            ("external/etc-hosts", b"hosts-bytes"),
+        ] {
+            let path = artifact.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let location = dir.join("checkpoint.tar");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        export_artifact(&artifact, &location, deadline).unwrap();
+        let before = std::fs::read(&location).unwrap();
+        let mut names: Vec<String> = Vec::new();
+        let mut archive = tar::Archive::new(std::io::Cursor::new(&before));
+        for entry in archive.entries().unwrap() {
+            names.push(
+                entry
+                    .unwrap()
+                    .path()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "criu/core-1.img",
+                "external/etc-hosts",
+                "manifest.json",
+                "rootfs/upper.tar"
+            ]
+        );
+        // Second export to the same location: AlreadyExists, bytes intact.
+        let err = export_artifact(&artifact, &location, deadline).unwrap_err();
+        assert_eq!(err.kind(), "AlreadyExists", "{err}");
+        assert_eq!(std::fs::read(&location).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn rpc_svc(
+        root: &Path,
+        engine: Arc<Engine>,
+    ) -> crate::daemon::cri::runtime::RuntimeServiceImpl {
+        use crate::daemon::cri::config::CriConfig;
+        use crate::daemon::cri::pod::PodSandboxStore;
+        let config = CriConfig::from_value("").unwrap().with_cni(
+            Some(root.join("nope-conf")),
+            Some(root.join("nope-bin")),
+            Duration::from_secs(5),
+        );
+        let pod_store = Arc::new(Mutex::new(PodSandboxStore::load(root).0));
+        crate::daemon::cri::runtime::RuntimeServiceImpl::new(engine, config, pod_store, Vec::new())
+    }
+
+    fn ckpt_req(
+        container: &str,
+        location: &str,
+        timeout: i64,
+    ) -> super::super::generated::runtime_v1::CheckpointContainerRequest {
+        super::super::generated::runtime_v1::CheckpointContainerRequest {
+            container_id: container.to_string(),
+            location: location.to_string(),
+            timeout,
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_rejects_bad_inputs_before_touching_agent() {
+        let (engine, id, dir, _registry) = setup("rpc-bad");
+        let svc = rpc_svc(&dir, engine.clone());
+        let good_loc = dir.join("out.tar").to_string_lossy().into_owned();
+        // Empty container id.
+        let err = svc
+            .checkpoint_container(ckpt_req("   ", &good_loc, 0), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        // Negative timeout.
+        let err = svc
+            .checkpoint_container(ckpt_req(&id, &good_loc, -1), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        // Relative location.
+        let err = svc
+            .checkpoint_container(ckpt_req(&id, "relative.tar", 0), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{err}");
+        // Unknown container: NotFound (existence is checked before any
+        // agent is needed).
+        let err = svc
+            .checkpoint_container(ckpt_req("no-such-container", &good_loc, 0), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound, "{err}");
+        assert!(!dir.join("out.tar").exists(), "failed RPCs write nothing");
+        drop(svc);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rpc_running_container_without_agent_is_unavailable() {
+        let (engine, id, dir, _registry) = setup("rpc-noagent");
+        let svc = rpc_svc(&dir, engine.clone());
+        let loc = dir.join("out.tar").to_string_lossy().into_owned();
+        let err = svc
+            .checkpoint_container(ckpt_req(&id, &loc, 30), None)
+            .await
+            .unwrap_err();
+        // The bare test engine has no VM link: capture cannot proceed,
+        // and that is Unavailable, never a fabricated success.
+        assert_eq!(err.code(), tonic::Code::Unavailable, "{err}");
+        assert!(!dir.join("out.tar").exists());
+        drop(svc);
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

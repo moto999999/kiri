@@ -334,7 +334,7 @@ fn run_serving(
 mod tests {
     use super::*;
     use crate::daemon::cri::generated::runtime_v1::{
-        CgroupDriver, CheckpointContainerRequest, RunPodSandboxRequest, RuntimeConfigRequest,
+        CgroupDriver, CheckpointPodRequest, RunPodSandboxRequest, RuntimeConfigRequest,
         StatusRequest, VersionRequest, runtime_service_client,
     };
     use crate::daemon::engine::boot_without_vm;
@@ -443,14 +443,15 @@ mod tests {
         .unwrap();
         // RunPodSandbox is implemented (M2.3b) — the five lifecycle RPCs are
         // not UNIMPLEMENTED stubs, and the ImageService RPCs are implemented
-        // (M2.5). A still-unimplemented RPC over a real unix socket is
-        // covered by CheckpointContainer below (checkpoint/restore stays
-        // out of scope).
+        // (M2.5). CheckpointContainer landed at M2.15; a still-unimplemented
+        // RPC over a real unix socket is covered by CheckpointPod below
+        // (pod checkpoint/restore stays out of scope).
         let err = client
-            .checkpoint_container(Request::new(CheckpointContainerRequest {
-                container_id: "anything".into(),
-                location: "/tmp/nowhere".into(),
-                timeout: 0,
+            .checkpoint_pod(Request::new(CheckpointPodRequest {
+                pod_sandbox_id: "anything".into(),
+                output_path: "/tmp/nowhere".into(),
+                container_ids: vec!["anything".into()],
+                options: Default::default(),
             }))
             .await
             .unwrap_err();

@@ -696,6 +696,22 @@ impl runtime_service_server::RuntimeService for RuntimeServiceImpl {
         self.exec_sync(request.into_inner()).await
     }
 
+    /// `CheckpointContainer` (M2.15): forensic capture. The caller's
+    /// gRPC deadline (the `grpc-timeout` header) bounds the capture
+    /// alongside the request's own `timeout` field.
+    async fn checkpoint_container(
+        &self,
+        request: Request<CheckpointContainerRequest>,
+    ) -> Result<Response<CheckpointContainerResponse>, Status> {
+        let grpc_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|v| v.to_str().ok())
+            .and_then(crate::daemon::cri::checkpoint_capture::parse_grpc_timeout_header);
+        self.checkpoint_container(request.into_inner(), grpc_timeout)
+            .await
+    }
+
     async fn exec(&self, request: Request<ExecRequest>) -> Result<Response<ExecResponse>, Status> {
         self.exec(request.into_inner()).await
     }
@@ -1225,13 +1241,15 @@ mod tests {
         let svc = test_impl(&root, engine);
         // Directly drive a generated default method: every RPC except the
         // implemented ones must be UNIMPLEMENTED via the default stub.
-        // ExecSync landed at M2.6e and interactive streaming (Exec/
-        // Attach) at M2.7c; checkpoint/restore stays unimplemented.
+        // ExecSync landed at M2.6e, interactive streaming (Exec/Attach)
+        // at M2.7c, and CheckpointContainer at M2.15; CheckpointPod (and
+        // restore) stays unimplemented.
         let err = svc
-            .checkpoint_container(Request::new(CheckpointContainerRequest {
-                container_id: "anything".into(),
-                location: "/tmp/nowhere".into(),
-                timeout: 0,
+            .checkpoint_pod(Request::new(CheckpointPodRequest {
+                pod_sandbox_id: "anything".into(),
+                output_path: "/tmp/nowhere".into(),
+                container_ids: vec!["anything".into()],
+                options: Default::default(),
             }))
             .await
             .unwrap_err();

@@ -26,8 +26,10 @@
 //! versioned manifest types, structural/compatibility validation and
 //! registry-state model of `docs/native-cri/checkpoint-artifact-format.md`,
 //! with the pure eligibility evaluator in `checkpoint_eligibility.rs`.
-//! It captures nothing and invokes no CRIU; the checkpoint RPCs remain
-//! `Unimplemented`.
+//! M2.14 added the admission gate, the crash-safe registry and the CRIU
+//! prober; M2.15 wires forensic `CheckpointContainer` capture
+//! (`checkpoint_capture.rs` + the agent-side capture in `kiri-init`):
+//! `CheckpointPod`/`RestorePod` remain `Unimplemented`.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
@@ -93,7 +95,6 @@ pub(crate) mod checkpoint;
 pub(crate) mod checkpoint_eligibility;
 #[allow(dead_code)]
 pub(crate) mod checkpoint_prober;
-#[allow(dead_code)]
 pub(crate) mod checkpoint_capture;
 #[allow(dead_code)]
 pub(crate) mod checkpoint_registry;
