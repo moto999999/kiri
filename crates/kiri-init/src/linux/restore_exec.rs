@@ -142,6 +142,9 @@ enum HoldAction {
     SendRequest,
     RespondBarrier { idx: usize, success: bool },
     Thaw { after_idx: usize },
+    /// Test hook: delay the commit finalisation after the CRIU
+    /// exit was consumed (agent-death-after-thaw evidence window).
+    CommitReady,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +185,10 @@ pub struct RestoreExec {
     degraded: bool,
     failed: bool,
     criu_exit_code: i32,
+    /// Exit code consumed from the pending table but held by the
+    /// pause-before-commit test hook (the zombie is already
+    /// reaped; the outcome must not be lost across the hold).
+    criu_exit_held: Option<i32>,
     criu_success: bool,
     final_seen: bool,
     helpers_killed: u32,
@@ -222,6 +229,7 @@ impl RestoreExec {
             degraded: false,
             failed: false,
             criu_exit_code: -1,
+            criu_exit_held: None,
             criu_success: false,
             final_seen: false,
             helpers_killed: 0,
@@ -813,6 +821,10 @@ impl RestoreExec {
                         self.fail_to_kill(restore_prep::STAGE_EXEC_RPC, format!("thaw: {e}"));
                     }
                 }
+                HoldAction::CommitReady => {
+                    // Fall through: the CriuExit step below runs
+                    // finalize on the next step() call.
+                }
             }
             return None;
         }
@@ -1016,7 +1028,11 @@ impl RestoreExec {
             self.fail_to_kill(restore_prep::STAGE_EXEC_CRIU_EXIT, "CRIU identity missing".into());
             return;
         };
-        match ctx.pending.peek(cpid, cstart) {
+        let peeked = self
+            .criu_exit_held
+            .map(|c| (c, 0u64))
+            .or_else(|| ctx.pending.peek(cpid, cstart));
+        match peeked {
             Some((code, _at)) => {
                 ctx.pending.take(cpid, cstart);
                 self.criu_exit_code = code;
@@ -1024,6 +1040,15 @@ impl RestoreExec {
                     g.note_criu_exit_consumed();
                 }
                 log_event(&self.attempt(), &format!("criu-exited code={code}"));
+                if !self.failed && self.final_seen && self.criu_success {
+                    let delay = self.hooks.pause_before("before-commit");
+                    if !delay.is_zero() && self.hold_until.is_none() && self.criu_exit_held.is_none() {
+                        self.criu_exit_held = Some(code);
+                        self.hold_until = Some((Instant::now() + delay, HoldAction::CommitReady));
+                        log_event(&self.attempt(), "commit-hold (test hook)");
+                        return;
+                    }
+                }
                 if self.failed || !self.final_seen || !self.criu_success {
                     if !self.failed {
                         self.fail(

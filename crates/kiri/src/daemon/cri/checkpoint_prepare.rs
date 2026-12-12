@@ -1373,4 +1373,344 @@ mod tests {
         let _ = agent.wait();
     }
 
+
+    // ---- M2.20 disposable-VM execute client (ignored) -------------------
+    //
+    // Spawns a real agent (host-process topology), prepares via the
+    // daemon entry, optionally runs an unrelated container under the
+    // SAME agent, then executes the restore and drains agent frames
+    // (Output/Exited interleaved with the execute report) with
+    // timestamps. Env: KIRI_PREP_STORE, KIRI_PREP_CKPT,
+    // KIRI_PREP_NEW_ID, KIRI_INIT_BIN, KIRI_AGENT_LOG (agent stderr
+    // file), KIRI_RESTORE_FAULT (passed to the agent),
+    // KIRI_EXEC_MODE=success|hold|keep, KIRI_EXEC_EXPECT=ok|err,
+    // KIRI_EXEC_GO_FILE, KIRI_EXEC_TIMEOUT_SECS,
+    // KIRI_EXEC_UNRELATED=1, KIRI_EXEC_LAYERS (comma digests),
+    // KIRI_EXEC_OBSERVE_SECS, KIRI_EXEC_KILL_AFTER=1.
+
+    #[cfg(unix)]
+    impl RestoreExecuteAgent for SocketAgent {
+        fn execute(
+            &self,
+            attempt_id: &str,
+            timeout_secs: u32,
+            _call_timeout: Duration,
+        ) -> io::Result<kiri_proto::RestoreExecuteReportOwned> {
+            use std::io::Write as _;
+            let started = std::time::Instant::now();
+            let mut buf = Vec::new();
+            kiri_proto::Msg::RestoreExecuteQuery {
+                attempt_id,
+                timeout_secs,
+            }
+            .encode(&mut buf);
+            let mut stream = self.stream.lock().unwrap();
+            stream.write_all(&buf)?;
+            stream.flush().unwrap();
+            loop {
+                let frame = read_frame(&mut stream)?;
+                let t = started.elapsed().as_millis();
+                match kiri_proto::decode(&frame) {
+                    Ok(kiri_proto::Msg::RestoreExecuteReport(r)) => return Ok(r.to_owned()),
+                    Ok(kiri_proto::Msg::Output { id, stream: st, data }) => {
+                        println!(
+                            "FRAME t_ms={t} OUTPUT id={id} stream={st:?} data={}",
+                            String::from_utf8_lossy(data).trim_end()
+                        );
+                    }
+                    Ok(kiri_proto::Msg::Exited(e)) => {
+                        println!("FRAME t_ms={t} EXITED id={} code={}", e.id, e.code);
+                    }
+                    Ok(kiri_proto::Msg::Started { id, pid, starting }) => {
+                        println!("FRAME t_ms={t} STARTED id={id} pid={pid} starting={starting}");
+                    }
+                    Ok(other) => {
+                        println!("FRAME t_ms={t} OTHER {other:?}");
+                    }
+                    Err(e) => return Err(io::Error::other(format!("decode: {e:?}"))),
+                }
+                let _ = { use std::io::Write as _; std::io::stdout().flush() };
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl SocketAgent {
+        fn send_frame(&self, buf: &[u8]) -> io::Result<()> {
+            use std::io::Write as _;
+            let mut stream = self.stream.lock().unwrap();
+            stream.write_all(buf)?;
+            stream.flush()
+        }
+
+        fn run_unrelated(&self, layers: &[String]) -> io::Result<()> {
+            let net = kiri_proto::Net {
+                bridge: "",
+                ip: [0; 4],
+                prefix: 0,
+                gateway: [0; 4],
+                extra_hosts: &[],
+                dns_names: &[],
+                opts: &[],
+            };
+            let mut buf = Vec::new();
+            kiri_proto::encode_run(
+                &mut buf,
+                "m220-other",
+                layers,
+                &["/workload".to_string()],
+                &[] as &[String],
+                "/",
+                "",
+                "m220-other",
+                kiri_proto::run_flags::NET_NONE,
+                net,
+                &[] as &[String],
+                &kiri_proto::Limits::default(),
+                0,
+                &[] as &[String],
+                &[],
+            );
+            self.send_frame(&buf)
+        }
+
+        /// Drains frames for `secs`, printing them; returns
+        /// (saw_output_for_id, exit_code_for_id).
+        fn drain(&self, secs: u64, want_id: &str) -> (bool, Option<i32>) {
+            let started = std::time::Instant::now();
+            let mut saw = false;
+            let mut code = None;
+            let mut stream = self.stream.lock().unwrap();
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+            while started.elapsed() < Duration::from_secs(secs) {
+                match read_frame(&mut stream) {
+                    Ok(frame) => {
+                        let t = started.elapsed().as_millis();
+                        match kiri_proto::decode(&frame) {
+                            Ok(kiri_proto::Msg::Output { id, stream: st, data }) => {
+                                if id == want_id {
+                                    saw = true;
+                                }
+                                println!(
+                                    "DRAIN t_ms={t} OUTPUT id={id} stream={st:?} data={}",
+                                    String::from_utf8_lossy(data).trim_end()
+                                );
+                            }
+                            Ok(kiri_proto::Msg::Exited(e)) => {
+                                println!("DRAIN t_ms={t} EXITED id={} code={}", e.id, e.code);
+                                if e.id == want_id {
+                                    code = Some(e.code);
+                                    break;
+                                }
+                            }
+                            Ok(kiri_proto::Msg::Started { id, pid, starting }) => {
+                                println!("DRAIN t_ms={t} STARTED id={id} pid={pid} starting={starting}");
+                            }
+                            Ok(other) => println!("DRAIN t_ms={t} OTHER {other:?}"),
+                            Err(e) => {
+                                println!("DRAIN decode err {e:?}");
+                                break;
+                            }
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::TimedOut => {}
+                    Err(e) => {
+                        println!("DRAIN read err {e}");
+                        break;
+                    }
+                }
+                let _ = { use std::io::Write as _; std::io::stdout().flush() };
+            }
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(900)));
+            (saw, code)
+        }
+
+        fn kill(&self, id: &str, signal: u32) -> io::Result<()> {
+            let mut buf = Vec::new();
+            kiri_proto::Msg::Kill { id, signal }.encode(&mut buf);
+            self.send_frame(&buf)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "M2.20 disposable-VM restore-execute client (see checkpoint-restore-agent-report.md)"]
+    fn restore_execute_vm_client() {
+        use std::io::Write as _;
+        use std::time::Instant;
+        let store = std::env::var("KIRI_PREP_STORE").unwrap_or_else(|_| "/var/lib/kiri".into());
+        let store_path = PathBuf::from(&store);
+        let ckpt = std::env::var("KIRI_PREP_CKPT").expect("KIRI_PREP_CKPT is required");
+        let new_id =
+            std::env::var("KIRI_PREP_NEW_ID").unwrap_or_else(|_| "m220-restored-1".into());
+        let mode = std::env::var("KIRI_EXEC_MODE").unwrap_or_else(|_| "success".into());
+        let expect = std::env::var("KIRI_EXEC_EXPECT").unwrap_or_else(|_| "ok".into());
+        let timeout_secs: u64 = std::env::var("KIRI_EXEC_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(180);
+        let init_bin =
+            std::env::var("KIRI_INIT_BIN").unwrap_or_else(|_| "/opt/m220/bin/kiri-init".into());
+        let home = store_path.join("lab-home");
+        let _ = fs::create_dir_all(&home);
+        let agent_dir = store_path.join("m220-agentdir");
+        let _ = fs::remove_dir_all(&agent_dir);
+        fs::create_dir_all(&agent_dir).unwrap();
+        let listen_path = agent_dir.join(format!("h{}.sock", kiri_proto::HOST_PORT));
+        let listener = std::os::unix::net::UnixListener::bind(&listen_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut cmd = std::process::Command::new(&init_bin);
+        cmd.env("KIRI_AGENT_DIR", &agent_dir)
+            .env("KIRI_AGENT_DATA", &store_path)
+            .env("KIRI_DATA_DIR", &store_path)
+            .env("HOME", &home)
+            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null());
+        if let Ok(fault) = std::env::var("KIRI_RESTORE_FAULT") {
+            if !fault.is_empty() {
+                cmd.env("KIRI_RESTORE_FAULT", fault);
+            }
+        }
+        if let Ok(log) = std::env::var("KIRI_AGENT_LOG") {
+            if let Some(parent) = Path::new(&log).parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            match fs::File::create(&log) {
+                Ok(f) => {
+                    cmd.stderr(std::process::Stdio::from(f));
+                }
+                Err(_) => {}
+            }
+        }
+        let mut agent = cmd.spawn().expect("spawn agent");
+        let mut stream = {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            panic!("agent did not dial within 60s");
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(900)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+        let hello_frame = read_frame(&mut stream).expect("agent hello");
+        match kiri_proto::decode(&hello_frame) {
+            Ok(kiri_proto::Msg::Hello(h)) => {
+                assert_eq!(h.protocol, kiri_proto::PROTOCOL, "agent protocol");
+                println!("AGENT_HELLO protocol={}", h.protocol);
+            }
+            other => panic!("expected agent Hello, got {other:?}"),
+        }
+        let registry = Arc::new(CheckpointRegistry::open(&store_path).unwrap());
+        let origin = super::super::checkpoint_capture::origin_instance_id(&store_path)
+            .expect("origin instance id")
+            .to_string();
+        let socket_agent = SocketAgent {
+            stream: Mutex::new(stream),
+        };
+        let request = PrepareRequest {
+            checkpoint_id: ckpt.clone(),
+            new_container_id: new_id.clone(),
+            timeout: Duration::from_secs(timeout_secs),
+        };
+        let report = prepare_checkpoint_restore(&registry, &socket_agent, &origin, &request)
+            .expect("prepare");
+        println!(
+            "PREPARE_OK attempt={} cgroup={} root_pid=0",
+            report.attempt_id, report.cgroup_name
+        );
+        let _ = { use std::io::Write as _; std::io::stdout().flush() };
+
+        if mode == "hold" {
+            println!("PREPARED_HOLDING");
+            let _ = { use std::io::Write as _; std::io::stdout().flush() };
+            if let Ok(go) = std::env::var("KIRI_EXEC_GO_FILE") {
+                let deadline = Instant::now() + Duration::from_secs(900);
+                while !Path::new(&go).exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                println!("GO_FILE_SEEN {go}");
+            } else {
+                let hold: u64 = std::env::var("KIRI_PREP_HOLD_SECS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(30);
+                std::thread::sleep(Duration::from_secs(hold));
+            }
+        }
+
+        if std::env::var("KIRI_EXEC_UNRELATED").as_deref() == Ok("1") {
+            let layers: Vec<String> = std::env::var("KIRI_EXEC_LAYERS")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            socket_agent.run_unrelated(&layers).expect("run unrelated");
+            let (saw, _) = socket_agent.drain(3, "m220-other");
+            println!("UNRELATED_STARTED saw_output={saw}");
+        }
+
+        let exec_result = execute_prepared_restore(
+            &socket_agent,
+            &report.attempt_id,
+            Duration::from_secs(timeout_secs),
+        );
+        match exec_result {
+            Ok(r) => {
+                println!(
+                    "EXEC_REPORT ok={} code={} stage={} degraded={} root_pid={} root_starttime={} criu_pid={} criu_exit={} helpers={} criu_success={} detail={}",
+                    r.ok, r.error_code, r.stage, r.degraded, r.root_pid, r.root_starttime,
+                    r.criu_pid, r.criu_exit_code, r.helpers_killed, r.criu_success, r.detail
+                );
+                if expect == "ok" {
+                    assert!(r.ok, "execute failed: {r:?}");
+                    println!("EXEC_OK root_pid={} criu_pid={}", r.root_pid, r.criu_pid);
+                } else {
+                    assert!(!r.ok, "execute unexpectedly ok: {r:?}");
+                    println!("EXEC_ERR_EXPECTED stage={} code={}", r.stage, r.error_code);
+                }
+                let _ = { use std::io::Write as _; std::io::stdout().flush() };
+                if r.ok && std::env::var("KIRI_EXEC_OBSERVE_SECS").is_ok() {
+                    let observe: u64 = std::env::var("KIRI_EXEC_OBSERVE_SECS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(6);
+                    let (saw, _) = socket_agent.drain(observe, &new_id);
+                    println!("RESTORED_OUTPUT saw={saw}");
+                }
+                if r.ok && std::env::var("KIRI_EXEC_KILL_AFTER").as_deref() == Ok("1") {
+                    socket_agent.kill(&new_id, 9).expect("kill restored");
+                    let (_, code) = socket_agent.drain(15, &new_id);
+                    println!("RESTORED_KILLED code={code:?}");
+                }
+            }
+            Err(e) => {
+                println!("EXEC_IO_ERR {e}");
+                if mode != "keep" && expect != "err" {
+                    panic!("execute io error: {e}");
+                }
+                println!("AGENT_DIED_OBSERVED");
+            }
+        }
+        let _ = { use std::io::Write as _; std::io::stdout().flush() };
+        if std::env::var("KIRI_EXEC_UNRELATED").as_deref() == Ok("1") {
+            let _ = socket_agent.kill("m220-other", 9);
+            let _ = socket_agent.drain(8, "m220-other");
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
 }
