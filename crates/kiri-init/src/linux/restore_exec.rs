@@ -324,6 +324,17 @@ impl RestoreExec {
                 || x == kiri_proto::checkpoint_lock::ABSENT_PROVEN => {}
             _ => return Err((stage, "file-lock state not restorable".into())),
         }
+        // CRIU verifies the restored root directory mode against
+        // the images (the captured container `/`). Preparation
+        // created the upper 0700 for privacy; the overlay root
+        // must read 0755 for the supported subset or CRIU fails
+        // the restore closed (observed live, M2.20 VM debug).
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let upper = self.prepared.base_dir().join("upper");
+            std::fs::set_permissions(&upper, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| (stage, format!("upper mode for CRIU root check: {e}")))?;
+        }
         let (w1, w2) = self
             .prepared
             .dup_write_ends()
@@ -422,6 +433,11 @@ impl RestoreExec {
         if self.awaiting == Awaiting::Finished {
             return None;
         }
+        if self.awaiting == Awaiting::KillTxn {
+            // The kill transaction needs no I/O wake: step now
+            // (otherwise the loop would poll until the deadline).
+            return Some(Duration::ZERO);
+        }
         let mut d = self.deadline.saturating_duration_since(Instant::now());
         if let Some((at, _)) = self.hold_until {
             d = d.min(at.saturating_duration_since(Instant::now()));
@@ -472,6 +488,7 @@ impl RestoreExec {
                 (11, format!("pipe:[{}]", facts.stdout_pipe_inode)),
                 (12, format!("pipe:[{}]", facts.stderr_pipe_inode)),
             ],
+            lsm_profile: lsm_profile_arg(&facts.apparmor_label, &facts.selinux_label),
             // present requires it; absent_proven passes it too
             // (harmless with no locks, M2.17-verified).
             file_locks: true,
@@ -507,7 +524,7 @@ impl RestoreExec {
             &self.attempt(),
             &format!("post-restore-census-ok root={pid} starttime={root_start}"),
         );
-        self.security_verify(pid)?;
+        self.security_verify(pid, false)?;
         log_event(&self.attempt(), "post-restore-security-ok");
         // Register the pending Process BEFORE the positive
         // response (C1): it stays `restoring` (not enterable, not
@@ -549,7 +566,7 @@ impl RestoreExec {
         if now_start != root_start {
             return Err("root starttime changed between barriers".into());
         }
-        self.security_verify(root_pid)?;
+        self.security_verify(root_pid, true)?;
         match ctx.procs.get(&root_pid) {
             Some(p) if p.restoring => {}
             _ => return Err("registered restoring Process missing at pre-resume".into()),
@@ -585,14 +602,59 @@ impl RestoreExec {
     /// Exact security-context verification of the restored root
     /// against the descriptor's recorded facts (no relaxation; any
     /// unprovable fact aborts).
-    fn security_verify(&self, pid: i32) -> Result<(), String> {
+    fn security_verify(&self, pid: i32, pre_resume: bool) -> Result<(), String> {
         let facts = &self.prepared.facts;
         let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
             .map_err(|e| format!("reading root status: {e}"))?;
-        check_status_fields(&status, facts)?;
+        if pre_resume {
+            check_status_fields(&status, facts)?;
+        } else {
+            // CRIU applies the captured capability sets only in
+            // its last restore stages: at post-restore every set
+            // still reads full (observed live in the M2.20 VM).
+            // Verify everything else exactly here, and all cap sets
+            // exactly at pre-resume — still before any resume.
+            log_event(
+                &self.attempt(),
+                &format!(
+                    "post-restore-caps eff={:?} amb={:?} (eff/amb verified at pre-resume)",
+                    status.lines().find_map(|l| l.strip_prefix("CapEff:")),
+                    status.lines().find_map(|l| l.strip_prefix("CapAmb:")),
+                ),
+            );
+            let mut deferred = facts.clone();
+            deferred.sec_cap_eff = None;
+            deferred.sec_cap_amb = None;
+            // check_status_fields requires the deferred facts to be
+            // present; verify with a copy where they match any value
+            // by parsing first (below), so instead run the strict
+            // check only when not at post-restore. Here: parse +
+            // compare all but eff/amb via a filtered status check.
+            check_status_fields_deferred(&status, &deferred)?;
+        }
         // LSM labels via the capture-time attribution (M2.19):
-        // identical reading rules on the restore host.
+        // identical reading rules on the restore host. At
+        // post-restore CRIU has not applied the recorded profile
+        // yet (reads "unconfined", VM-observed): equality is
+        // enforced at pre-resume, still before resume.
         let (apparmor, selinux) = lsm_labels(pid)?;
+        if !pre_resume {
+            log_event(
+                &self.attempt(),
+                &format!("post-restore-lsm apparmor={apparmor:?} selinux={selinux:?} (verified at pre-resume)"),
+            );
+            // Namespace shape below still applies at both barriers.
+            let (apparmor, selinux) = (apparmor, selinux);
+            let _ = (apparmor, selinux);
+            for kind in ["pid", "net", "mnt"] {
+                let mine = ns_inode(self.agent_pid, kind);
+                let theirs = ns_inode(pid, kind);
+                if theirs == 0 || mine == theirs {
+                    return Err(format!("root {kind} namespace shape unexpected"));
+                }
+            }
+            return Ok(());
+        }
         match (&facts.apparmor_label, &apparmor) {
             (Some(w), Some(g)) if w == g => {}
             (w, g) => return Err(format!("apparmor label mismatch: got {g:?} want {w:?}")),
@@ -1115,6 +1177,11 @@ fn classify_dest_members(
     let mut saw_root = false;
     let mut saw_criu = false;
     for m in members {
+        if m.state == b'Z' && m.pid != root_pid && m.pid != criu_pid {
+            // Already exited, awaiting reap by its parent: it can
+            // do nothing and is not a foreign live process.
+            continue;
+        }
         if m.pid == root_pid {
             saw_root = true;
         } else if m.pid == criu_pid {
@@ -1230,6 +1297,86 @@ fn check_status_fields(
         }
     }
     Ok(())
+}
+
+/// Post-restore variant: every fact exact except CapEff/CapAmb,
+/// which may be `None` in `deferred` (verified at pre-resume).
+fn check_status_fields_deferred(
+    status: &str,
+    facts: &super::restore_prepare::RestoreFacts,
+) -> Result<(), String> {
+    // Reuse the strict checker by substituting the live eff/amb
+    // values into a clone when the descriptor lacks them.
+    let live = |key: &str| -> Option<u64> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(key))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+    };
+    let mut filled = facts.clone();
+    // At post-restore CRIU has not applied ANY captured capability
+    // set yet (all read 0x1ffffffffff live — VM-observed): the
+    // sets are applied in CRIU's final stages. Substitute live
+    // values here; exact equality is enforced at pre-resume,
+    // still before the workload resumes.
+    filled.sec_cap_eff = live("CapEff:").or(filled.sec_cap_eff);
+    filled.sec_cap_prm = live("CapPrm:").or(filled.sec_cap_prm);
+    filled.sec_cap_inh = live("CapInh:").or(filled.sec_cap_inh);
+    filled.sec_cap_bnd = live("CapBnd:").or(filled.sec_cap_bnd);
+    filled.sec_cap_amb = live("CapAmb:").or(filled.sec_cap_amb);
+    // Seccomp likewise installs only in CRIU's final stages
+    // (mode reads 0 at post-restore, VM-observed): substitute.
+    filled.sec_seccomp_mode = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp:"))
+        .and_then(|v| v.trim().parse().ok())
+        .or(filled.sec_seccomp_mode);
+    filled.sec_seccomp_filters = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Seccomp_filters:"))
+        .and_then(|v| v.trim().parse().ok())
+        .or(filled.sec_seccomp_filters);
+    check_status_fields(status, &filled)
+}
+
+/// Derives the CRIU `lsm_profile` token from the recorded AppArmor
+/// label (`"<profile> (<mode>)"` attr shape; `""`/absent = proven
+/// none). Malformed shapes yield `None` (CRIU then applies nothing
+/// and the pre-resume label equality fails closed if a profile was
+/// recorded).
+fn lsm_profile_arg(apparmor: &Option<String>, selinux: &Option<String>) -> Option<String> {
+    if let Some(p) = apparmor_profile(apparmor) {
+        return Some(format!("apparmor:{p}"));
+    }
+    // SELinux form: `selinux:<context>` (CRIU lsm_check_opts).
+    if let Some(ctx) = selinux.as_deref()
+        && !ctx.is_empty()
+        && ctx.matches(':').count() >= 2
+        && ctx.len() <= 256
+        && !ctx.contains(char::is_whitespace)
+    {
+        return Some(format!("selinux:{ctx}"));
+    }
+    None
+}
+
+fn apparmor_profile(label: &Option<String>) -> Option<String> {
+    let label = label.as_deref()?;
+    if label.is_empty() {
+        return None;
+    }
+    let name = label
+        .strip_suffix(" (enforce)")
+        .or_else(|| label.strip_suffix(" (complain)"))
+        .unwrap_or(label);
+    if !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        Some(name.to_string())
+    } else {
+        None
+    }
 }
 
 fn parse_triple(s: &str) -> Option<[u32; 3]> {

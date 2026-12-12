@@ -758,6 +758,7 @@ pub fn guardian_main(mut stream: UnixStream) -> i32 {
         }
         let mut parts = text.splitn(5, ' ');
         let _ = parts.next();
+        let mut exit_after_reply = false;
         let reply: String = match cmd.as_str() {
             "ARM" => {
                 match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -837,6 +838,10 @@ pub fn guardian_main(mut stream: UnixStream) -> i32 {
                         }
                         let (proven, killed) = helper_cleanup(st, (rp, rs));
                         if proven {
+                            // Exit after the reply WITHOUT the EOF
+                            // recovery path: the adopted tree is
+                            // the agent's now (DISARMROOT success).
+                            exit_after_reply = true;
                             format!("READY {killed}")
                         } else {
                             format!("ERR helper cleanup unproven: killed={killed}")
@@ -861,7 +866,11 @@ pub fn guardian_main(mut stream: UnixStream) -> i32 {
             }
             _ => "ERR unknown command".to_string(),
         };
-        if write_line(&mut stream, &reply).is_err() {
+        let write_ok = write_line(&mut stream, &reply).is_ok();
+        if exit_after_reply && write_ok {
+            return 0;
+        }
+        if !write_ok {
             // Peer vanished mid-reply: same fast-stop-first rule.
             if let Some(st) = &state {
                 if let Some(gate) = &st.criu_gate {
@@ -898,8 +907,18 @@ fn spawn_criu_cmd(
         Some(s) => s,
         None => return SpawnReply::Err("not armed".into()),
     };
-    if st.criu.is_some() || st.criu_gate.is_some() || st.gated.is_some() {
+    if st.criu.is_some() || st.criu_gate.is_some() {
         return SpawnReply::Err("gate already prepared".into());
+    }
+    // M2.19 preparation leaves the inert proof child gated in the
+    // destination cgroup. The CRIU spawn replaces it: abort it now
+    // (SIGSTOP-first via its pidfd; the agent's generic reaper
+    // collects the zombie — SIGCHLD wakes the loop, and barriers
+    // also skip zombies, so no census can confuse it).
+    if let Some(inert) = st.gated.take() {
+        if let Err(e) = inert.abort() {
+            return SpawnReply::Err(format!("aborting inert proof child: {e}"));
+        }
     }
     // 1. Inherit fds (fresh pipe write ends) from the agent.
     let (_payload, fds) = match recv_fds(stream, 2) {
@@ -1651,6 +1670,61 @@ mod tests {
         // SAFETY: read from our pipe read end.
         assert_eq!(unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), 1) }, 1);
         assert_eq!(buf, [b'x']);
+    }
+
+    #[test]
+    fn spawn_criu_transfers_rpc_fd_before_clone3() {
+        // Real guardian child (re-exec of this test binary is NOT the
+        // agent binary, so drive spawn_guardian via env override is
+        // unavailable; instead exercise send_fds/recv_fds in the exact
+        // production order over a stream socketpair: line, fd msg,
+        // fd msg back — the sequence spawn_criu_impl performs.
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        // SAFETY: fresh descriptors.
+        let a = unsafe { UnixStream::from_raw_fd(fds[0]) };
+        let b = unsafe { UnixStream::from_raw_fd(fds[1]) };
+        let mut mkpipe = || {
+            let mut pipe = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: fresh descriptors.
+            unsafe { OwnedFd::from_raw_fd(pipe[1]) }
+        };
+        let w1 = mkpipe();
+        let w2 = mkpipe();
+        // Agent side: line then fd message (like spawn_criu_impl).
+        use std::io::Write as _;
+        let mut a2 = a.try_clone().unwrap();
+        let w1raw = w1.as_raw_fd();
+        let w2raw = w2.as_raw_fd();
+        a2.write_all(b"SPAWNCRIU /bin/true /tmp 0\n").unwrap();
+        send_fds(&a2, b"INHERITFDS\n", &[w1raw, w2raw]).unwrap();
+        // Guardian side: byte-wise line read must not over-read the fd message.
+        let mut b2 = b.try_clone().unwrap();
+        let mut line: Vec<u8> = Vec::new();
+        let n = read_line_bytes(&mut b2, &mut line).unwrap();
+        assert!(n > 0);
+        assert_eq!(String::from_utf8_lossy(&line), "SPAWNCRIU /bin/true /tmp 0");
+        let (payload, got) = recv_fds(&b2, 2).unwrap();
+        assert_eq!(payload, "INHERITFDS");
+        assert_eq!(got.len(), 2, "guardian must receive both inherit fds");
+        // Guardian side: send RPC fd back.
+        let rpc = mkpipe();
+        send_fds(&b2, b"RPCFD\n", &[rpc.as_raw_fd()]).unwrap();
+        // Agent side: receive it (this is the production failure point).
+        let (payload2, got2) = recv_fds(&a2, 1).unwrap();
+        assert_eq!(payload2, "RPCFD");
+        assert_eq!(got2.len(), 1, "agent must receive the RPC fd");
     }
 
     #[test]

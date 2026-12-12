@@ -58,6 +58,10 @@ pub struct RestoreRequestParams {
     /// the descriptor number the CRIU child inherited (11/12), the
     /// key is `pipe:[<original inode>]`.
     pub inherit_fd: Vec<(i32, String)>,
+    /// AppArmor profile name for CRIU `lsm_profile` (field 53),
+    /// derived by the agent from the recorded label; `None` for
+    /// proven-none. CRIU applies it during restore.
+    pub lsm_profile: Option<String>,
     /// `file_locks=true` iff the artifact proves locks present
     /// (the initial eligible subset is `absent_proven`, where the
     /// option is still passed — harmless, M2.17 — and required
@@ -151,6 +155,9 @@ pub fn encode_restore_request(p: &RestoreRequestParams) -> Result<Vec<u8>, RpcEr
     put_int32(&mut opts, 34, CG_IGNORE as i32); // manage_cgroups_mode
     for ext in &p.external {
         put_str(&mut opts, 37, ext);
+    }
+    if let Some(profile) = &p.lsm_profile {
+        put_str(&mut opts, 53, profile);
     }
     put_str(&mut opts, 68, &p.images_dir);
     if opts.len() > MAX_RPC_REQUEST {
@@ -511,6 +518,7 @@ mod tests {
                 "mnt[resolvconf]:/run/kiri/c1/resolv.conf".into(),
             ],
             inherit_fd: vec![(11, "pipe:[31277]".into()), (12, "pipe:[31278]".into())],
+            lsm_profile: None,
             file_locks: true,
         }
     }
