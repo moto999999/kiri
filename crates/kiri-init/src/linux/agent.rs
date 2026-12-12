@@ -77,7 +77,37 @@ impl HostDns {
     }
 }
 
+/// The checkpoint ownership view for one container, from the agent's
+/// own `procs` map: the live root (container entry, never an exec),
+/// the live exec count for the container, and every live container
+/// root pid (namespace-sharing evidence). See
+/// `checkpoint::ContainerView`.
+fn checkpoint_view(
+    procs: &HashMap<libc::pid_t, Proc>,
+    engine_id: &str,
+) -> super::checkpoint::ContainerView {
+    let root = procs
+        .values()
+        .find(|p| p.run.id == engine_id && p.run.container.is_none() && p.exited.is_none());
+    super::checkpoint::ContainerView {
+        root_pid: root.map(|p| p.run.pid),
+        exec_count: procs
+            .values()
+            .filter(|p| p.run.container.as_deref() == Some(engine_id) && p.exited.is_none())
+            .count() as u32,
+        root_tty: root.is_some_and(|p| p.run.tty),
+        all_roots: procs
+            .values()
+            .filter(|p| p.run.container.is_none() && p.exited.is_none())
+            .map(|p| p.run.pid)
+            .collect(),
+    }
+}
+
 pub fn serve(conn: File, paths: &Paths) -> io::Result<()> {
+    // A previous agent's capture staging is dead with it (its containers
+    // were swept); never let it accumulate across restarts.
+    super::checkpoint::cleanup_stale(paths);
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
     let served = serve_loop(conn, paths, &mut procs);
     leave(&mut procs, super::transport::is_host_process());
@@ -508,8 +538,67 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     let report = super::criu::probe();
                     kiri_proto::encode_criu_probe_report(&mut out, &report)
                 }
+                // Checkpoint preflight (read-only) and capture (bounded
+                // by the host's timeout) run inline like the probe: the
+                // host gates admission first, and the capture resumes
+                // the tree before it replies. See `linux/checkpoint.rs`.
+                Ok(Msg::CheckpointFactsQuery { container_id }) => {
+                    let view = checkpoint_view(procs, container_id);
+                    let report = super::checkpoint::preflight(
+                        paths,
+                        container_id,
+                        &view,
+                        std::path::Path::new("/run/kiri"),
+                    );
+                    kiri_proto::encode_checkpoint_facts_report(&mut out, &report)
+                }
+                Ok(Msg::CheckpointCaptureQuery {
+                    checkpoint_id,
+                    container_id,
+                    root_pid,
+                    root_starttime,
+                    timeout_secs,
+                }) => {
+                    let view = checkpoint_view(procs, container_id);
+                    let report = super::checkpoint::capture(
+                        paths,
+                        container_id,
+                        &view,
+                        std::path::Path::new("/run/kiri"),
+                        checkpoint_id,
+                        root_pid as i32,
+                        root_starttime,
+                        timeout_secs,
+                        &super::criu::SystemProbeRunner,
+                        super::criu::resolve_trusted(),
+                        super::criu::resolve_trusted_tar(),
+                    );
+                    kiri_proto::encode_checkpoint_capture_report(&mut out, &report)
+                }
+                Ok(Msg::CheckpointFileQuery {
+                    checkpoint_id,
+                    path,
+                    offset,
+                    len,
+                }) => match super::checkpoint::read_file_chunk(
+                    paths,
+                    checkpoint_id,
+                    path,
+                    offset,
+                    len,
+                ) {
+                    Ok(bytes) => Msg::CheckpointFileData(&bytes).encode(&mut out),
+                    Err(e) => Msg::Error(&e).encode(&mut out),
+                },
+                Ok(Msg::CheckpointDiscard { checkpoint_id }) => {
+                    match super::checkpoint::discard(paths, checkpoint_id) {
+                        Ok(()) => Msg::Ack.encode(&mut out),
+                        Err(e) => Msg::Error(&e).encode(&mut out),
+                    }
+                }
                 Ok(Msg::StatsRequest) => {
-                    let (mem_total_kib, mem_available_kib, mem_balloon_kib, mem_committed_kib) = meminfo_full();
+                    let (mem_total_kib, mem_available_kib, mem_balloon_kib, mem_committed_kib) =
+                        meminfo_full();
                     let agent_rss_kib = self_rss_kib();
                     let (mem_stall, oom_kills) = super::cgroup::memory_trouble();
                     Msg::Stats(Stats {

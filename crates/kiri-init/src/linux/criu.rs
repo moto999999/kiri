@@ -299,6 +299,17 @@ pub fn resolve_trusted() -> Option<PathBuf> {
     TRUSTED_PATHS.iter().find_map(|p| trusted_at(Path::new(p)))
 }
 
+/// Trusted GNU tar locations for the checkpoint upperdir snapshot
+/// (same root-owned-directory rule as CRIU; the snapshot tool is part
+/// of the capture trusted computing base).
+const TRUSTED_TAR_PATHS: &[&str] = &["/bin/tar", "/usr/bin/tar", "/usr/local/bin/tar"];
+
+pub fn resolve_trusted_tar() -> Option<PathBuf> {
+    TRUSTED_TAR_PATHS
+        .iter()
+        .find_map(|p| trusted_at(Path::new(p)))
+}
+
 fn trusted_at(candidate: &Path) -> Option<PathBuf> {
     let resolved = fs_canonical(candidate)?;
     let md = std::fs::metadata(&resolved).ok()?;

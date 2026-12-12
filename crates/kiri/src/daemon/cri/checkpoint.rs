@@ -1654,7 +1654,7 @@ mod tests {
             runtime: RuntimeIdentity {
                 kiri_version: "0.3.0".to_string(),
                 build_id: "test-build-1".to_string(),
-                proto_protocol: 16,
+                proto_protocol: 17,
             },
             criu: CriuIdentity {
                 version: "4.3.1".to_string(),
@@ -1776,7 +1776,7 @@ mod tests {
                 patch: 1,
             },
             criu_check_passed: true,
-            proto_protocol: 16,
+            proto_protocol: 17,
             origin_instance_id: "instance-0123456789abcdef".to_string(),
         }
     }
@@ -2363,7 +2363,7 @@ mod tests {
         ));
 
         let mut host = host_fixture();
-        host.proto_protocol = 17;
+        host.proto_protocol = 18;
         assert!(matches!(
             manifest.validate_compatibility(&host),
             Err(CompatibilityError::ProtocolMismatch { .. })

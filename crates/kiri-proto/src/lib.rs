@@ -96,8 +96,14 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// answered by the agent running the bounded prober in its own
 /// kernel (the one that owns the container processes); an older
 /// agent's "unexpected" error would be taken as the next request's
-/// reply, hence the bump.
-pub const PROTOCOL: u16 = 16;
+/// reply, hence the bump. 17 added the checkpoint capture exchange
+/// (`CheckpointFactsQuery`/`Report`, `CheckpointCaptureQuery`/`Report`,
+/// `CheckpointFileQuery`/`Data`, `CheckpointDiscard`): bounded facts and
+/// a capture report from the agent that owns the processes, with
+/// checkpoint payload bytes moving only as ≤60 KiB pull chunks — never
+/// inside a report frame; an older agent's "unexpected" error would be
+/// taken as the next reply.
+pub const PROTOCOL: u16 = 17;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -105,6 +111,13 @@ pub const MAX_CRIU_PROBE_WARNINGS: usize = 8;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
+
+/// Most inventory lines a `CheckpointCaptureReport` may carry (`path␉size`
+/// per staged file; decoding enforces the same bound).
+pub const MAX_CHECKPOINT_FILES: usize = 4096;
+
+/// Largest reply payload of one `CheckpointFileData` chunk.
+pub const MAX_CHECKPOINT_CHUNK: usize = 256 * 1024;
 
 /// The host's check of the agent's `Hello`: the same version or nothing.
 /// Every older version misreads something a newer host sends (see
@@ -460,10 +473,51 @@ pub enum Msg<'a> {
     /// [`CriuProbeReport`]). Facts only — the host applies the CRIU
     /// version floor and required-capability policy.
     CriuProbeReport(CriuProbeReport<'a>),
+    /// Host → guest: read-only checkpoint preflight facts for one running
+    /// container (process identity, namespace ownership by inode, mount
+    /// classification, upperdir pre-scan). Answered by
+    /// `CheckpointFactsReport` or `Error`. Stops nothing.
+    CheckpointFactsQuery {
+        container_id: &'a str,
+    },
+    /// Guest → host: the preflight facts (see [`CheckpointFactsReport`]).
+    CheckpointFactsReport(CheckpointFactsReport<'a>),
+    /// Host → guest: run the agent-side CRIU capture for one container
+    /// into agent-local staging under `checkpoint_id`, resuming the
+    /// original tree before replying. `timeout_secs` bounds the agent's
+    /// dump+snapshot work. Answered by `CheckpointCaptureReport` or
+    /// `Error` (link loss is the fatal case: resumption unconfirmable).
+    CheckpointCaptureQuery {
+        checkpoint_id: &'a str,
+        container_id: &'a str,
+        root_pid: u32,
+        root_starttime: u64,
+        timeout_secs: u32,
+    },
+    /// Guest → host: the capture outcome + staged-file inventory (see
+    /// [`CheckpointCaptureReport`]). Payload bytes never ride this frame.
+    CheckpointCaptureReport(CheckpointCaptureReport<'a>),
+    /// Host → guest: pull one staged file's bytes at `offset` (≤60 KiB
+    /// expected). Answered by `CheckpointFileData` or `Error`.
+    CheckpointFileQuery {
+        checkpoint_id: &'a str,
+        path: &'a str,
+        offset: u64,
+        len: u32,
+    },
+    /// Guest → host: one chunk of a staged checkpoint file.
+    CheckpointFileData(&'a [u8]),
+    /// Host → guest: remove one agent-local capture staging tree.
+    /// Answered by `Ack` or `Error`.
+    CheckpointDiscard {
+        checkpoint_id: &'a str,
+    },
     /// Host → guest: release a container started with [`run_flags::HOLD_EXEC`]
     /// to exec its program once secondary networks are attached. Answered by
     /// `Ack` or `Error`.
-    StartExec { id: &'a str },
+    StartExec {
+        id: &'a str,
+    },
     /// Success, for requests with nothing else to say.
     Ack,
 }
@@ -795,6 +849,219 @@ pub struct CriuProbeReportOwned {
     pub architecture: String,
     pub warnings: Vec<String>,
     pub detail: String,
+}
+
+/// Checkpoint preflight/capture outcome codes (the `state` fields of
+/// [`CheckpointFactsReport`]/[`CheckpointCaptureReport`]).
+pub mod checkpoint_state {
+    /// Facts gathered / capture completed and original tree verified resumed.
+    pub const OK: u8 = 0;
+    /// The container root is not the process the caller pinned (identity
+    /// changed, exited, or not agent-owned): nothing was stopped.
+    pub const IDENTITY_CHANGED: u8 = 1;
+    /// No such live container process in the agent.
+    pub const NOT_FOUND: u8 = 2;
+    /// CRIU dump failed, timed out, or was killed (tree resumed if stopped).
+    pub const CRIU_FAILED: u8 = 3;
+    /// Writable-layer snapshot or etc-payload copy failed (tree resumed).
+    pub const SNAPSHOT_FAILED: u8 = 4;
+    /// The original tree could not be verified running afterwards. Fatal:
+    /// the host must never report success or health for this container.
+    pub const RESUME_FAILED: u8 = 5;
+    /// The capture exceeded its agent-side timeout (tree resumed).
+    pub const TIMED_OUT: u8 = 6;
+    /// Any other agent-side failure (missing binaries, I/O).
+    pub const INTERNAL: u8 = 7;
+}
+
+/// Per-namespace ownership codes in checkpoint facts (order: pid, net,
+/// ipc, mnt, uts, cgroup, user), proven by inode comparison in the agent.
+pub mod checkpoint_ns {
+    pub const OWN: u8 = 0;
+    /// Shares the inode with another container's root process.
+    pub const SHARED: u8 = 1;
+    /// Same inode as the agent's own namespace (the host's).
+    pub const HOST: u8 = 2;
+    /// Not established.
+    pub const UNKNOWN: u8 = 3;
+}
+
+/// Checkpoint facts mount-classification flags (the `mount_flags` of a
+/// [`CheckpointFactsReport`]).
+pub mod checkpoint_mounts {
+    /// A mount that is neither the root overlay, a runtime mount
+    /// (proc/sysfs/tmpfs/devpts/cgroup), nor a Kiri-managed `/etc` file.
+    pub const BIND: u32 = 1 << 0;
+    /// Runtime-created tmpfs mounts (`/dev/shm`, `/run`) are present.
+    pub const RUNTIME_TMPFS: u32 = 1 << 1;
+    /// A mount the classifier could not place.
+    pub const UNKNOWN: u32 = 1 << 2;
+    /// `/etc/hostname` is bound from the Kiri runtime dir.
+    pub const ETC_HOSTNAME: u32 = 1 << 3;
+    /// `/etc/hosts` is bound from the Kiri runtime dir.
+    pub const ETC_HOSTS: u32 = 1 << 4;
+    /// `/etc/resolv.conf` is bound from the Kiri runtime dir.
+    pub const ETC_RESOLV: u32 = 1 << 5;
+    /// The upperdir pre-scan found a socket (tar cannot represent it).
+    pub const UPPER_SOCKET: u32 = 1 << 6;
+    /// The container has no upperdir (read-only rootfs shape).
+    pub const UPPER_MISSING: u32 = 1 << 7;
+}
+
+/// Stdio kinds in checkpoint facts (`stdin_kind`/`stdout_kind`/`stderr_kind`).
+pub mod checkpoint_stdio {
+    pub const DEV_NULL: u8 = 0;
+    pub const PIPE: u8 = 1;
+    pub const TTY: u8 = 2;
+    pub const OTHER: u8 = 3;
+    /// The fd is closed/absent.
+    pub const ABSENT: u8 = 4;
+}
+
+/// One checkpoint preflight report, borrowed form (decoded frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointFactsReport<'a> {
+    /// One of [`checkpoint_state`].
+    pub state: u8,
+    /// Host-kernel pid of the container root process (agent kernel).
+    pub root_pid: u32,
+    /// `/proc` starttime (field 22) of the root: pid-reuse evidence.
+    pub root_starttime: u64,
+    /// Parent pid of the root (the agent, for a container root).
+    pub root_ppid: u32,
+    /// Processes in the root's tree right now (census).
+    pub tree_count: u32,
+    /// Agent processes owned as execs of this container, still live.
+    pub exec_count: u32,
+    /// `/proc` state char of the root (`R`, `S`, `T`, …) as a byte.
+    pub root_state: u8,
+    /// The container runs on a TTY.
+    pub tty: bool,
+    /// Per-namespace ownership codes, [`checkpoint_ns`], in pid, net,
+    /// ipc, mnt, uts, cgroup, user order.
+    pub ns_codes: [u8; 7],
+    /// Mount classification, [`checkpoint_mounts`].
+    pub mount_flags: u32,
+    /// Apparent bytes of regular files in the upperdir pre-scan.
+    pub upper_size: u64,
+    /// Entries in the upperdir pre-scan.
+    pub upper_files: u32,
+    /// Sizes of the Kiri-managed etc payloads (hostname, hosts,
+    /// resolv.conf); 0 when missing.
+    pub etc_sizes: [u64; 3],
+    pub stdin_kind: u8,
+    pub stdout_kind: u8,
+    pub stderr_kind: u8,
+    /// Root process `comm` (bounded).
+    pub comm: &'a str,
+    /// Bounded human-readable detail (never secrets in v1: counts/paths
+    /// inside the agent only).
+    pub detail: &'a str,
+}
+
+/// Owned [`CheckpointFactsReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointFactsReportOwned {
+    pub state: u8,
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    pub root_ppid: u32,
+    pub tree_count: u32,
+    pub exec_count: u32,
+    pub root_state: u8,
+    pub tty: bool,
+    pub ns_codes: [u8; 7],
+    pub mount_flags: u32,
+    pub upper_size: u64,
+    pub upper_files: u32,
+    pub etc_sizes: [u64; 3],
+    pub stdin_kind: u8,
+    pub stdout_kind: u8,
+    pub stderr_kind: u8,
+    pub comm: String,
+    pub detail: String,
+}
+
+impl CheckpointFactsReport<'_> {
+    pub fn to_owned(&self) -> CheckpointFactsReportOwned {
+        CheckpointFactsReportOwned {
+            state: self.state,
+            root_pid: self.root_pid,
+            root_starttime: self.root_starttime,
+            root_ppid: self.root_ppid,
+            tree_count: self.tree_count,
+            exec_count: self.exec_count,
+            root_state: self.root_state,
+            tty: self.tty,
+            ns_codes: self.ns_codes,
+            mount_flags: self.mount_flags,
+            upper_size: self.upper_size,
+            upper_files: self.upper_files,
+            etc_sizes: self.etc_sizes,
+            stdin_kind: self.stdin_kind,
+            stdout_kind: self.stdout_kind,
+            stderr_kind: self.stderr_kind,
+            comm: String::from(self.comm),
+            detail: String::from(self.detail),
+        }
+    }
+}
+
+/// One checkpoint capture report, borrowed form (decoded frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointCaptureReport<'a> {
+    /// One of [`checkpoint_state`].
+    pub state: u8,
+    /// The original tree was verified running again (root identity +
+    /// no stopped tasks). False is fatal host-side.
+    pub resumed: bool,
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    /// Tree census count at dump time.
+    pub tree_count: u32,
+    pub criu_file_count: u32,
+    pub criu_total_bytes: u64,
+    pub upper_size: u64,
+    pub upper_files: u32,
+    /// Staged inventory: `path␉size` lines, artifact-relative
+    /// (`criu/…`, `rootfs/upper.tar`, `external/…`).
+    pub inventory: StrList<'a>,
+    pub detail: &'a str,
+}
+
+/// Owned [`CheckpointCaptureReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointCaptureReportOwned {
+    pub state: u8,
+    pub resumed: bool,
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    pub tree_count: u32,
+    pub criu_file_count: u32,
+    pub criu_total_bytes: u64,
+    pub upper_size: u64,
+    pub upper_files: u32,
+    /// Decoded inventory lines (`path␉size`).
+    pub inventory: Vec<String>,
+    pub detail: String,
+}
+
+impl CheckpointCaptureReport<'_> {
+    pub fn to_owned(&self) -> CheckpointCaptureReportOwned {
+        CheckpointCaptureReportOwned {
+            state: self.state,
+            resumed: self.resumed,
+            root_pid: self.root_pid,
+            root_starttime: self.root_starttime,
+            tree_count: self.tree_count,
+            criu_file_count: self.criu_file_count,
+            criu_total_bytes: self.criu_total_bytes,
+            upper_size: self.upper_size,
+            upper_files: self.upper_files,
+            inventory: self.inventory.iter().map(String::from).collect(),
+            detail: String::from(self.detail),
+        }
+    }
 }
 
 /// Live guest resource use.
@@ -1412,6 +1679,13 @@ pub mod kind {
     pub const START_EXEC: u16 = 89;
     pub const CRIU_PROBE_QUERY: u16 = 90;
     pub const CRIU_PROBE_REPORT: u16 = 91;
+    pub const CHECKPOINT_FACTS_QUERY: u16 = 92;
+    pub const CHECKPOINT_FACTS_REPORT: u16 = 93;
+    pub const CHECKPOINT_CAPTURE_QUERY: u16 = 94;
+    pub const CHECKPOINT_CAPTURE_REPORT: u16 = 95;
+    pub const CHECKPOINT_FILE_QUERY: u16 = 96;
+    pub const CHECKPOINT_FILE_DATA: u16 = 97;
+    pub const CHECKPOINT_DISCARD: u16 = 98;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1576,28 +1850,97 @@ pub fn encode_criu_probe_report(out: &mut Vec<u8>, report: &CriuProbeReportOwned
     });
 }
 
+fn put_checkpoint_facts_report(out: &mut Vec<u8>, r: &CheckpointFactsReportOwned) {
+    out.push(r.state);
+    put_u32(out, r.root_pid);
+    put_u64(out, r.root_starttime);
+    put_u32(out, r.root_ppid);
+    put_u32(out, r.tree_count);
+    put_u32(out, r.exec_count);
+    out.push(r.root_state);
+    out.push(u8::from(r.tty));
+    out.extend_from_slice(&r.ns_codes);
+    put_u32(out, r.mount_flags);
+    put_u64(out, r.upper_size);
+    put_u32(out, r.upper_files);
+    for size in r.etc_sizes {
+        put_u64(out, size);
+    }
+    out.push(r.stdin_kind);
+    out.push(r.stdout_kind);
+    out.push(r.stderr_kind);
+    put_str(out, &r.comm[..r.comm.floor_char_boundary(64)]);
+    put_str(out, &r.detail[..r.detail.floor_char_boundary(512)]);
+}
+
+/// Encodes an owned [`CheckpointFactsReportOwned`] as one frame.
+pub fn encode_checkpoint_facts_report(out: &mut Vec<u8>, report: &CheckpointFactsReportOwned) {
+    frame(out, kind::CHECKPOINT_FACTS_REPORT, |o| {
+        put_checkpoint_facts_report(o, report)
+    });
+}
+
+fn put_checkpoint_capture_report(
+    out: &mut Vec<u8>,
+    r: &CheckpointCaptureReportOwned,
+    inventory_count: u32,
+    inventory_raw: &[u8],
+) {
+    out.push(r.state);
+    out.push(u8::from(r.resumed));
+    put_u32(out, r.root_pid);
+    put_u64(out, r.root_starttime);
+    put_u32(out, r.tree_count);
+    put_u32(out, r.criu_file_count);
+    put_u64(out, r.criu_total_bytes);
+    put_u64(out, r.upper_size);
+    put_u32(out, r.upper_files);
+    put_u32(out, inventory_count);
+    out.extend_from_slice(inventory_raw);
+    put_str(out, &r.detail[..r.detail.floor_char_boundary(512)]);
+}
+
+/// Encodes an owned [`CheckpointCaptureReportOwned`] as one frame.
+pub fn encode_checkpoint_capture_report(out: &mut Vec<u8>, report: &CheckpointCaptureReportOwned) {
+    let mut raw = Vec::new();
+    StrList::put(&mut raw, &report.inventory);
+    frame(out, kind::CHECKPOINT_CAPTURE_REPORT, |o| {
+        put_checkpoint_capture_report(o, report, report.inventory.len() as u32, &raw[4..])
+    });
+}
+
 pub fn encode_usage<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
-    frame(out, kind::USAGE, |out| StrList::put_capped(out, lines, MAX_BODY));
+    frame(out, kind::USAGE, |out| {
+        StrList::put_capped(out, lines, MAX_BODY)
+    });
 }
 
 /// Encodes a `Top` reply from the sender's lines.
 pub fn encode_top<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
-    frame(out, kind::TOP, |out| StrList::put_capped(out, lines, MAX_BODY));
+    frame(out, kind::TOP, |out| {
+        StrList::put_capped(out, lines, MAX_BODY)
+    });
 }
 
 /// Encodes a `UsbNodes` reply from the sender's lines.
 pub fn encode_usb_nodes<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
-    frame(out, kind::USB_NODES, |out| StrList::put_capped(out, lines, MAX_BODY));
+    frame(out, kind::USB_NODES, |out| {
+        StrList::put_capped(out, lines, MAX_BODY)
+    });
 }
 
 /// Encodes an `FsEvents` frame from the sender's `OP\tPATH` lines.
 pub fn encode_fs_events<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
-    frame(out, kind::FS_EVENTS, |out| StrList::put_capped(out, lines, MAX_BODY));
+    frame(out, kind::FS_EVENTS, |out| {
+        StrList::put_capped(out, lines, MAX_BODY)
+    });
 }
 
 /// Encodes a `Listening` reply from the sender's lines.
 pub fn encode_listening<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
-    frame(out, kind::LISTENING, |out| StrList::put_capped(out, lines, MAX_BODY));
+    frame(out, kind::LISTENING, |out| {
+        StrList::put_capped(out, lines, MAX_BODY)
+    });
 }
 
 /// Encodes a `Retain` frame from the sender's ids.
@@ -1912,6 +2255,69 @@ impl Msg<'_> {
                     r.detail,
                 )
             }),
+            Msg::CheckpointFactsQuery { container_id } => {
+                frame(out, kind::CHECKPOINT_FACTS_QUERY, |o| {
+                    put_str(o, container_id)
+                })
+            }
+            Msg::CheckpointFactsReport(r) => frame(out, kind::CHECKPOINT_FACTS_REPORT, |o| {
+                put_checkpoint_facts_report(
+                    o,
+                    &CheckpointFactsReportOwned {
+                        state: r.state,
+                        root_pid: r.root_pid,
+                        root_starttime: r.root_starttime,
+                        root_ppid: r.root_ppid,
+                        tree_count: r.tree_count,
+                        exec_count: r.exec_count,
+                        root_state: r.root_state,
+                        tty: r.tty,
+                        ns_codes: r.ns_codes,
+                        mount_flags: r.mount_flags,
+                        upper_size: r.upper_size,
+                        upper_files: r.upper_files,
+                        etc_sizes: r.etc_sizes,
+                        stdin_kind: r.stdin_kind,
+                        stdout_kind: r.stdout_kind,
+                        stderr_kind: r.stderr_kind,
+                        comm: String::from(r.comm),
+                        detail: String::from(r.detail),
+                    },
+                )
+            }),
+            Msg::CheckpointCaptureQuery {
+                checkpoint_id,
+                container_id,
+                root_pid,
+                root_starttime,
+                timeout_secs,
+            } => frame(out, kind::CHECKPOINT_CAPTURE_QUERY, |o| {
+                put_str(o, checkpoint_id);
+                put_str(o, container_id);
+                put_u32(o, root_pid);
+                put_u64(o, root_starttime);
+                put_u32(o, timeout_secs);
+            }),
+            Msg::CheckpointCaptureReport(r) => frame(out, kind::CHECKPOINT_CAPTURE_REPORT, |o| {
+                put_checkpoint_capture_report(o, &r.to_owned(), r.inventory.count, r.inventory.raw)
+            }),
+            Msg::CheckpointFileQuery {
+                checkpoint_id,
+                path,
+                offset,
+                len,
+            } => frame(out, kind::CHECKPOINT_FILE_QUERY, |o| {
+                put_str(o, checkpoint_id);
+                put_str(o, path);
+                put_u64(o, offset);
+                put_u32(o, len);
+            }),
+            Msg::CheckpointFileData(data) => {
+                frame(out, kind::CHECKPOINT_FILE_DATA, |o| put_bytes(o, data))
+            }
+            Msg::CheckpointDiscard { checkpoint_id } => {
+                frame(out, kind::CHECKPOINT_DISCARD, |o| put_str(o, checkpoint_id))
+            }
             Msg::StartExec { id } => frame(out, kind::START_EXEC, |o| put_str(o, id)),
             Msg::Listening(lines) => frame(out, kind::LISTENING, |o| {
                 put_u32(o, lines.count);
@@ -2264,6 +2670,106 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 detail,
             })
         }
+        kind::CHECKPOINT_FACTS_QUERY => Msg::CheckpointFactsQuery {
+            container_id: r.str()?,
+        },
+        kind::CHECKPOINT_FACTS_REPORT => {
+            let state = r.u8()?;
+            let root_pid = r.u32()?;
+            let root_starttime = r.u64()?;
+            let root_ppid = r.u32()?;
+            let tree_count = r.u32()?;
+            let exec_count = r.u32()?;
+            let root_state = r.u8()?;
+            let tty = r.u8()? != 0;
+            let ns_raw = r.take(7)?;
+            let mut ns_codes = [0u8; 7];
+            ns_codes.copy_from_slice(ns_raw);
+            let mount_flags = r.u32()?;
+            let upper_size = r.u64()?;
+            let upper_files = r.u32()?;
+            let etc_sizes = [r.u64()?, r.u64()?, r.u64()?];
+            let stdin_kind = r.u8()?;
+            let stdout_kind = r.u8()?;
+            let stderr_kind = r.u8()?;
+            let comm = r.str()?;
+            let detail = r.str()?;
+            if comm.len() > 64 || detail.len() > 512 {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::CheckpointFactsReport(CheckpointFactsReport {
+                state,
+                root_pid,
+                root_starttime,
+                root_ppid,
+                tree_count,
+                exec_count,
+                root_state,
+                tty,
+                ns_codes,
+                mount_flags,
+                upper_size,
+                upper_files,
+                etc_sizes,
+                stdin_kind,
+                stdout_kind,
+                stderr_kind,
+                comm,
+                detail,
+            })
+        }
+        kind::CHECKPOINT_CAPTURE_QUERY => Msg::CheckpointCaptureQuery {
+            checkpoint_id: r.str()?,
+            container_id: r.str()?,
+            root_pid: r.u32()?,
+            root_starttime: r.u64()?,
+            timeout_secs: r.u32()?,
+        },
+        kind::CHECKPOINT_CAPTURE_REPORT => {
+            let state = r.u8()?;
+            let resumed = r.u8()? != 0;
+            let root_pid = r.u32()?;
+            let root_starttime = r.u64()?;
+            let tree_count = r.u32()?;
+            let criu_file_count = r.u32()?;
+            let criu_total_bytes = r.u64()?;
+            let upper_size = r.u64()?;
+            let upper_files = r.u32()?;
+            let inventory = r.list()?;
+            let detail = r.str()?;
+            if detail.len() > 512 || inventory.count as usize > MAX_CHECKPOINT_FILES {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::CheckpointCaptureReport(CheckpointCaptureReport {
+                state,
+                resumed,
+                root_pid,
+                root_starttime,
+                tree_count,
+                criu_file_count,
+                criu_total_bytes,
+                upper_size,
+                upper_files,
+                inventory,
+                detail,
+            })
+        }
+        kind::CHECKPOINT_FILE_QUERY => Msg::CheckpointFileQuery {
+            checkpoint_id: r.str()?,
+            path: r.str()?,
+            offset: r.u64()?,
+            len: r.u32()?,
+        },
+        kind::CHECKPOINT_FILE_DATA => {
+            let data = r.bytes()?;
+            if data.len() > MAX_CHECKPOINT_CHUNK {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::CheckpointFileData(data)
+        }
+        kind::CHECKPOINT_DISCARD => Msg::CheckpointDiscard {
+            checkpoint_id: r.str()?,
+        },
         kind::START_EXEC => Msg::StartExec { id: r.str()? },
         kind::NET_ATTACH => Msg::NetAttach {
             id: r.str()?,
@@ -2430,85 +2936,357 @@ mod tests {
         let mut buf = Vec::new();
         encode_criu_probe_report(&mut buf, &bad);
         assert_eq!(decode(&buf), Err(DecodeError::Truncated));
-        // Protocol 16 is current: a pre-probe (15) agent is refused at
+        // Protocol 17 is current: a pre-probe (15/16) agent is refused at
         // the handshake, and its unknown kinds never reach a caller.
-        assert_eq!(PROTOCOL, 16);
+        assert_eq!(PROTOCOL, 17);
+        assert!(check_protocol(16).is_err());
         assert!(check_protocol(15).is_err());
     }
 
     #[test]
+    fn checkpoint_exchange_round_trips_and_bounds() {
+        let facts = CheckpointFactsReportOwned {
+            state: checkpoint_state::OK,
+            root_pid: 4242,
+            root_starttime: 987_654,
+            root_ppid: 7,
+            tree_count: 3,
+            exec_count: 0,
+            root_state: b'S',
+            tty: false,
+            ns_codes: [0, 0, 0, 0, 0, 0, 2],
+            mount_flags: checkpoint_mounts::RUNTIME_TMPFS
+                | checkpoint_mounts::ETC_HOSTNAME
+                | checkpoint_mounts::ETC_HOSTS
+                | checkpoint_mounts::ETC_RESOLV,
+            upper_size: 1_234,
+            upper_files: 9,
+            etc_sizes: [11, 22, 33],
+            stdin_kind: checkpoint_stdio::DEV_NULL,
+            stdout_kind: checkpoint_stdio::PIPE,
+            stderr_kind: checkpoint_stdio::PIPE,
+            comm: "counter".to_string(),
+            detail: "ok".to_string(),
+        };
+        let mut buf = Vec::new();
+        encode_checkpoint_facts_report(&mut buf, &facts);
+        let decoded = decode(&buf).unwrap();
+        let Msg::CheckpointFactsReport(r) = decoded else {
+            panic!("expected facts report, got {decoded:?}");
+        };
+        assert_eq!(r.to_owned(), facts);
+
+        let capture = CheckpointCaptureReportOwned {
+            state: checkpoint_state::OK,
+            resumed: true,
+            root_pid: 4242,
+            root_starttime: 987_654,
+            tree_count: 3,
+            criu_file_count: 2,
+            criu_total_bytes: 300,
+            upper_size: 1_234,
+            upper_files: 9,
+            inventory: vec![
+                "criu/core-1.img\t200".to_string(),
+                "criu/pstree.img\t100".to_string(),
+                "rootfs/upper.tar\t1234".to_string(),
+            ],
+            detail: "ok".to_string(),
+        };
+        let mut buf = Vec::new();
+        encode_checkpoint_capture_report(&mut buf, &capture);
+        let decoded = decode(&buf).unwrap();
+        let Msg::CheckpointCaptureReport(r) = decoded else {
+            panic!("expected capture report, got {decoded:?}");
+        };
+        assert_eq!(r.to_owned(), capture);
+
+        round(Msg::CheckpointFactsQuery {
+            container_id: "abc",
+        });
+        round(Msg::CheckpointCaptureQuery {
+            checkpoint_id: "ckpt-1",
+            container_id: "abc",
+            root_pid: 4242,
+            root_starttime: 987_654,
+            timeout_secs: 120,
+        });
+        round(Msg::CheckpointFileQuery {
+            checkpoint_id: "ckpt-1",
+            path: "criu/core-1.img",
+            offset: 60_000,
+            len: 60_000,
+        });
+        round(Msg::CheckpointFileData(b"chunk"));
+        round(Msg::CheckpointDiscard {
+            checkpoint_id: "ckpt-1",
+        });
+
+        // Bounds re-enforced at decode: excess inventory is refused.
+        let mut bad = capture.clone();
+        bad.inventory = (0..(MAX_CHECKPOINT_FILES + 1))
+            .map(|i| format!("criu/f{i}.img\t1"))
+            .collect();
+        let mut buf = Vec::new();
+        encode_checkpoint_capture_report(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        // An over-long detail is refused at decode, not truncated silently
+        // (the encoder truncates; hand-build via facts instead).
+        let mut bad = facts.clone();
+        bad.detail = "x".repeat(600);
+        let mut buf = Vec::new();
+        // Encoder truncates to 512, so this stays decodable; the bound is
+        // on the wire form. Assert the wire detail fits.
+        encode_checkpoint_facts_report(&mut buf, &bad);
+        let decoded = decode(&buf).unwrap();
+        let Msg::CheckpointFactsReport(r) = decoded else {
+            panic!("expected facts report, got {decoded:?}");
+        };
+        assert!(r.detail.len() <= 512);
+    }
+
+    #[test]
     fn round_trip() {
-        round(Msg::Hello(Hello { protocol: PROTOCOL, init_start_ns: 1, ready_ns: 2, mem_total_kib: 3, mem_available_kib: 4 }));
+        round(Msg::Hello(Hello {
+            protocol: PROTOCOL,
+            init_start_ns: 1,
+            ready_ns: 2,
+            mem_total_kib: 3,
+            mem_available_kib: 4,
+        }));
         round(Msg::Ping(7));
         round(Msg::Pong(7));
         round(Msg::Shutdown);
         round(Msg::Error("boom"));
         round(Msg::StatsRequest);
-        let full = Stats { uptime_ns: 5, mem_total_kib: 6, mem_available_kib: 7, agent_rss_kib: 8, mem_used_kib: 9, mem_stall: 9173, oom_kills: 2, mem_balloon_kib: Some(4096), mem_committed_kib: Some(2_097_152) };
+        let full = Stats {
+            uptime_ns: 5,
+            mem_total_kib: 6,
+            mem_available_kib: 7,
+            agent_rss_kib: 8,
+            mem_used_kib: 9,
+            mem_stall: 9173,
+            oom_kills: 2,
+            mem_balloon_kib: Some(4096),
+            mem_committed_kib: Some(2_097_152),
+        };
         round(Msg::Stats(full));
-        round(Msg::Stats(Stats { mem_balloon_kib: Some(0), mem_committed_kib: Some(0), ..full }));
-        round(Msg::Stats(Stats { mem_balloon_kib: None, ..full }));
-        round(Msg::Stats(Stats { mem_committed_kib: None, ..full }));
-        round(Msg::Stats(Stats { mem_balloon_kib: None, mem_committed_kib: None, ..full }));
+        round(Msg::Stats(Stats {
+            mem_balloon_kib: Some(0),
+            mem_committed_kib: Some(0),
+            ..full
+        }));
+        round(Msg::Stats(Stats {
+            mem_balloon_kib: None,
+            ..full
+        }));
+        round(Msg::Stats(Stats {
+            mem_committed_kib: None,
+            ..full
+        }));
+        round(Msg::Stats(Stats {
+            mem_balloon_kib: None,
+            mem_committed_kib: None,
+            ..full
+        }));
         round(Msg::DiskUsageQuery);
-        round(Msg::DiskUsage { in_use: 17_300_000_000, capacity: 68_719_476_736 });
+        round(Msg::DiskUsage {
+            in_use: 17_300_000_000,
+            capacity: 68_719_476_736,
+        });
         round(Msg::TrimDisk);
-        round(Msg::DiskTrimmed { trimmed: 12_100_000_000, in_use: 17_300_000_000, capacity: 68_719_476_736 });
+        round(Msg::DiskTrimmed {
+            trimmed: 12_100_000_000,
+            in_use: 17_300_000_000,
+            capacity: 68_719_476_736,
+        });
         // Older agents' Stats, without the later words, still decode.
         let mut buf = Vec::new();
         Msg::Stats(full).encode(&mut buf);
-        let no_committed = Stats { mem_committed_kib: None, ..full };
-        assert_eq!(decode(&buf[..buf.len() - 8]).unwrap(), Msg::Stats(no_committed));
-        let no_balloon = Stats { mem_balloon_kib: None, ..no_committed };
-        assert_eq!(decode(&buf[..buf.len() - 16]).unwrap(), Msg::Stats(no_balloon));
-        let no_memory_words = Stats { mem_stall: 0, oom_kills: 0, ..no_balloon };
-        assert_eq!(decode(&buf[..buf.len() - 32]).unwrap(), Msg::Stats(no_memory_words));
-        assert_eq!(decode(&buf[..buf.len() - 40]).unwrap(), Msg::Stats(Stats { mem_used_kib: 0, ..no_memory_words }));
+        let no_committed = Stats {
+            mem_committed_kib: None,
+            ..full
+        };
+        assert_eq!(
+            decode(&buf[..buf.len() - 8]).unwrap(),
+            Msg::Stats(no_committed)
+        );
+        let no_balloon = Stats {
+            mem_balloon_kib: None,
+            ..no_committed
+        };
+        assert_eq!(
+            decode(&buf[..buf.len() - 16]).unwrap(),
+            Msg::Stats(no_balloon)
+        );
+        let no_memory_words = Stats {
+            mem_stall: 0,
+            oom_kills: 0,
+            ..no_balloon
+        };
+        assert_eq!(
+            decode(&buf[..buf.len() - 32]).unwrap(),
+            Msg::Stats(no_memory_words)
+        );
+        assert_eq!(
+            decode(&buf[..buf.len() - 40]).unwrap(),
+            Msg::Stats(Stats {
+                mem_used_kib: 0,
+                ..no_memory_words
+            })
+        );
         round(Msg::LayerQuery("sha256:ab"));
         round(Msg::StartExec { id: "ctr-123" });
-        round(Msg::LayerStatus { present: false, diff_id: "" });
-        round(Msg::LayerStatus { present: true, diff_id: "sha256:cd" });
-        round(Msg::LayerBegin(LayerBegin { digest: "sha256:ab", size: 9 }));
-        round(Msg::LayerStored(LayerStored { unpacked_bytes: 1, elapsed_ns: 2, diff_id: "sha256:cd" }));
-        round(Msg::Started { id: "c1", pid: 42, starting: false });
-        round(Msg::Started { id: "c1", pid: 42, starting: true });
+        round(Msg::LayerStatus {
+            present: false,
+            diff_id: "",
+        });
+        round(Msg::LayerStatus {
+            present: true,
+            diff_id: "sha256:cd",
+        });
+        round(Msg::LayerBegin(LayerBegin {
+            digest: "sha256:ab",
+            size: 9,
+        }));
+        round(Msg::LayerStored(LayerStored {
+            unpacked_bytes: 1,
+            elapsed_ns: 2,
+            diff_id: "sha256:cd",
+        }));
+        round(Msg::Started {
+            id: "c1",
+            pid: 42,
+            starting: false,
+        });
+        round(Msg::Started {
+            id: "c1",
+            pid: 42,
+            starting: true,
+        });
         // A normal start's frame is the one older agents send; and an older
         // agent's Started, without the flag, reads as root in place.
         let mut buf = Vec::new();
-        Msg::Started { id: "c1", pid: 42, starting: true }.encode(&mut buf);
+        Msg::Started {
+            id: "c1",
+            pid: 42,
+            starting: true,
+        }
+        .encode(&mut buf);
         let mut old = buf[..buf.len() - 1].to_vec();
         let len = (old.len() - 4) as u32;
         old[..4].copy_from_slice(&len.to_le_bytes());
-        assert_eq!(decode(&old).unwrap(), Msg::Started { id: "c1", pid: 42, starting: false });
+        assert_eq!(
+            decode(&old).unwrap(),
+            Msg::Started {
+                id: "c1",
+                pid: 42,
+                starting: false
+            }
+        );
         let mut normal = Vec::new();
-        Msg::Started { id: "c1", pid: 42, starting: false }.encode(&mut normal);
+        Msg::Started {
+            id: "c1",
+            pid: 42,
+            starting: false,
+        }
+        .encode(&mut normal);
         assert_eq!(normal, old, "a normal start's frame is unchanged");
         round(Msg::AwaitStart { id: "c1" });
         round(Msg::CancelStart { id: "c1" });
-        round(Msg::Output { id: "c1", stream: Stream::Stderr, data: b"hi\n" });
-        round(Msg::Exited(Exited { id: "c1", code: -1, setup_ns: 3, run_ns: 4, oom_killed: false }));
-        round(Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }));
+        round(Msg::Output {
+            id: "c1",
+            stream: Stream::Stderr,
+            data: b"hi\n",
+        });
+        round(Msg::Exited(Exited {
+            id: "c1",
+            code: -1,
+            setup_ns: 3,
+            run_ns: 4,
+            oom_killed: false,
+        }));
+        round(Msg::Exited(Exited {
+            id: "c1",
+            code: 137,
+            setup_ns: 3,
+            run_ns: 4,
+            oom_killed: true,
+        }));
         // An older agent's Exited, without the flag, reads as not killed for memory.
         let mut buf = Vec::new();
-        Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: true }).encode(&mut buf);
-        assert_eq!(decode(&buf[..buf.len() - 1]).unwrap(), Msg::Exited(Exited { id: "c1", code: 137, setup_ns: 3, run_ns: 4, oom_killed: false }));
-        round(Msg::Kill { id: "c1", signal: 15 });
+        Msg::Exited(Exited {
+            id: "c1",
+            code: 137,
+            setup_ns: 3,
+            run_ns: 4,
+            oom_killed: true,
+        })
+        .encode(&mut buf);
+        assert_eq!(
+            decode(&buf[..buf.len() - 1]).unwrap(),
+            Msg::Exited(Exited {
+                id: "c1",
+                code: 137,
+                setup_ns: 3,
+                run_ns: 4,
+                oom_killed: false
+            })
+        );
+        round(Msg::Kill {
+            id: "c1",
+            signal: 15,
+        });
         round(Msg::Remove { id: "c1" });
         round(Msg::SetTime(1_792_800_000_000_000_000));
-        round(Msg::Input { id: "c1", data: b"ls\n" });
+        round(Msg::Input {
+            id: "c1",
+            data: b"ls\n",
+        });
         round(Msg::CloseStdin { id: "c1" });
-        round(Msg::Resize { id: "c1", rows: 40, cols: 120 });
-        round(Msg::InputConsumed { id: "c1", bytes: 65_536 });
-        round(Msg::Publish(Publish { id: "c1", udp: true, host_ip: [0, 0, 0, 0], host_port: 8080, to_ip: [172, 17, 0, 2], to_port: 80 }));
+        round(Msg::Resize {
+            id: "c1",
+            rows: 40,
+            cols: 120,
+        });
+        round(Msg::InputConsumed {
+            id: "c1",
+            bytes: 65_536,
+        });
+        round(Msg::Publish(Publish {
+            id: "c1",
+            udp: true,
+            host_ip: [0, 0, 0, 0],
+            host_port: 8080,
+            to_ip: [172, 17, 0, 2],
+            to_port: 80,
+        }));
         round(Msg::Unpublish { id: "c1" });
     }
 
     #[test]
     fn stats_none_balloon_keeps_wire_offset() {
-        let base = Stats { uptime_ns: 5, mem_total_kib: 6, mem_available_kib: 7, agent_rss_kib: 8, mem_used_kib: 9, mem_stall: 10, oom_kills: 1, mem_balloon_kib: Some(4096), mem_committed_kib: Some(8192) };
-        let no_balloon_with_commit = Stats { mem_balloon_kib: None, ..base };
+        let base = Stats {
+            uptime_ns: 5,
+            mem_total_kib: 6,
+            mem_available_kib: 7,
+            agent_rss_kib: 8,
+            mem_used_kib: 9,
+            mem_stall: 10,
+            oom_kills: 1,
+            mem_balloon_kib: Some(4096),
+            mem_committed_kib: Some(8192),
+        };
+        let no_balloon_with_commit = Stats {
+            mem_balloon_kib: None,
+            ..base
+        };
         round(Msg::Stats(no_balloon_with_commit));
-        let absent = Stats { mem_balloon_kib: None, mem_committed_kib: None, ..base };
+        let absent = Stats {
+            mem_balloon_kib: None,
+            mem_committed_kib: None,
+            ..base
+        };
         let mut with_optional = Vec::new();
         let mut without_optional = Vec::new();
         Msg::Stats(base).encode(&mut with_optional);

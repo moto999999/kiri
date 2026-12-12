@@ -1,6 +1,7 @@
 mod agent;
 mod apparmor;
 mod cgroup;
+mod checkpoint;
 mod container;
 mod criu;
 mod devices;

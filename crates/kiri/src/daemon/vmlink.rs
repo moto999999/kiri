@@ -47,6 +47,9 @@ pub enum Reply {
         capacity: u64,
     },
     CriuProbe(kiri_proto::CriuProbeReportOwned),
+    CheckpointFacts(kiri_proto::CheckpointFactsReportOwned),
+    CheckpointCapture(kiri_proto::CheckpointCaptureReportOwned),
+    CheckpointFile(Vec<u8>),
     Error(String),
 }
 
@@ -507,6 +510,13 @@ impl Channel {
                             capacity,
                         },
                         Ok(Msg::CriuProbeReport(report)) => Reply::CriuProbe(report.to_owned()),
+                        Ok(Msg::CheckpointFactsReport(report)) => {
+                            Reply::CheckpointFacts(report.to_owned())
+                        }
+                        Ok(Msg::CheckpointCaptureReport(report)) => {
+                            Reply::CheckpointCapture(report.to_owned())
+                        }
+                        Ok(Msg::CheckpointFileData(data)) => Reply::CheckpointFile(data.to_vec()),
                         Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
                         Ok(other) => {
                             Reply::Error(format!("unexpected message from guest: {other:?}"))
@@ -721,6 +731,17 @@ impl VmLink {
         body: Option<(File, u64)>,
     ) -> io::Result<Reply> {
         self.rpc.call_long(encode, body)
+    }
+
+    /// Sends a request whose agent-side work is bounded by the caller's
+    /// own nearer deadline (checkpoint capture): `timeout` must exceed
+    /// the agent's internal bound so its reply precedes any disconnect.
+    fn call_timeout(
+        &self,
+        timeout: std::time::Duration,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<Reply> {
+        self.rpc.call_with(timeout, true, encode, None)
     }
 
     /// Sends a message that has no reply.
@@ -1272,6 +1293,93 @@ impl VmLink {
             Reply::CriuProbe(report) => Ok(report),
             other => Err(io::Error::other(format!(
                 "expected CriuProbeReport, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Read-only checkpoint preflight facts for one container from the
+    /// agent that owns its processes (identity, namespace ownership,
+    /// mount classification, upperdir pre-scan).
+    pub fn checkpoint_facts(
+        &self,
+        container_id: &str,
+    ) -> io::Result<kiri_proto::CheckpointFactsReportOwned> {
+        match self.call(
+            |o| Msg::CheckpointFactsQuery { container_id }.encode(o),
+            None,
+        )? {
+            Reply::CheckpointFacts(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected CheckpointFactsReport, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Runs the agent-side CRIU capture. The agent enforces
+    /// `timeout`-bounded dump+snapshot and resumes the original tree
+    /// before replying; `call_timeout` must exceed that bound (the
+    /// reply includes inventory, never payload bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn checkpoint_capture(
+        &self,
+        checkpoint_id: &str,
+        container_id: &str,
+        root_pid: u32,
+        root_starttime: u64,
+        timeout: std::time::Duration,
+        call_timeout: std::time::Duration,
+    ) -> io::Result<kiri_proto::CheckpointCaptureReportOwned> {
+        let timeout_secs = timeout.as_secs().min(u32::MAX as u64) as u32;
+        match self.call_timeout(call_timeout, |o| {
+            Msg::CheckpointCaptureQuery {
+                checkpoint_id,
+                container_id,
+                root_pid,
+                root_starttime,
+                timeout_secs,
+            }
+            .encode(o)
+        })? {
+            Reply::CheckpointCapture(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected CheckpointCaptureReport, got {other:?}"
+            ))),
+        }
+    }
+
+    /// One ≤60 KiB pull chunk of an agent-staged checkpoint file.
+    pub fn checkpoint_file(
+        &self,
+        checkpoint_id: &str,
+        path: &str,
+        offset: u64,
+        len: u32,
+    ) -> io::Result<Vec<u8>> {
+        match self.call(
+            |o| {
+                Msg::CheckpointFileQuery {
+                    checkpoint_id,
+                    path,
+                    offset,
+                    len,
+                }
+                .encode(o)
+            },
+            None,
+        )? {
+            Reply::CheckpointFile(data) => Ok(data),
+            other => Err(io::Error::other(format!(
+                "expected CheckpointFileData, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Removes one agent-local capture staging tree.
+    pub fn checkpoint_discard(&self, checkpoint_id: &str) -> io::Result<()> {
+        match self.call(|o| Msg::CheckpointDiscard { checkpoint_id }.encode(o), None)? {
+            Reply::Ack => Ok(()),
+            other => Err(io::Error::other(format!(
+                "expected Ack for checkpoint discard, got {other:?}"
             ))),
         }
     }
