@@ -1835,8 +1835,8 @@ fn handle_launch(
     // the handle. From here the watchdog owns CRIU regardless of
     // the agent's fate.
     let mut fast_exited = false;
-    match src.open_pidfd(pid) {
-        Ok(handle) => match src.process_stat(pid) {
+    if let Ok(handle) = src.open_pidfd(pid) {
+        match src.process_stat(pid) {
             Ok(now) => {
                 tracked.starttime = now.starttime;
                 tracked.handle = Some(handle);
@@ -1847,8 +1847,7 @@ fn handle_launch(
             Err(_) => {
                 tracked.handle = Some(handle);
             }
-        },
-        Err(_) => {}
+        }
     }
     rs.sup.main = Some(tracked);
     if fast_exited {
