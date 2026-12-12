@@ -29,15 +29,19 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiri_proto::{
     CheckpointCaptureReportOwned, CheckpointFactsReportOwned, checkpoint_mounts, checkpoint_ns,
-    checkpoint_state, checkpoint_stdio,
+    checkpoint_sec, checkpoint_state, checkpoint_stdio, checkpoint_tcp,
 };
 
 use super::checkpoint::{
-    ArtifactState, CaptureInfo, CaptureMode, Checksum, ChecksumAlgorithm, CollectionMechanism,
-    ConsistencyPoint, CriuIdentity, CriuImageSet, FORMAT_VERSION, ImageIdentity, LayerIdentity,
-    NamespaceInventory, NamespaceOwnership, NamespaceRef, PayloadDescriptor, ProcessTreeIdentity,
-    ResourceDescriptor, ResourceDisposition, ResourceKind, RootfsCapabilities, RootfsSnapshot,
-    RuntimeIdentity, SNAPSHOT_FORMAT_UPPER_TAR_V1,
+    ArtifactState, CaptureInfo, CaptureMode, CheckpointManifestV2, Checksum, ChecksumAlgorithm,
+    CollectionMechanism, ConsistencyPoint, CriuIdentity, CriuImageFile, CriuImageSetV2,
+    DestinationLimits, DestinationSpec, EstablishedTcp, FileLockState, FORMAT_VERSION_V2,
+    ImageIdentity, LayerIdentity, LogConfigSpec, NamespaceInventory, NamespaceOwnership,
+    NamespaceRef, NetworkFacts, NetworkMode, NetworkShape, ParsedManifest, PayloadDescriptor,
+    ProcessTreeIdentity, REQUIRED_CRIU_RESTORE_CAPABILITIES, ResourceDescriptor,
+    ResourceDisposition, ResourceKind, RestartPolicySpec, RootfsCapabilities, RootfsSnapshot,
+    RuntimeIdentityV2, SNAPSHOT_FORMAT_UPPER_TAR_V1, SeccompMode, SecurityContext, StdinIdentity,
+    StdinKind, StreamIdentity, StreamKind, StdioIdentity,
 };
 use super::checkpoint_eligibility::{
     EligibilityFacts, FactBool, LifecycleFact, MountFact, NsOwnershipFact, ProcessOwnershipFact,
@@ -239,6 +243,51 @@ fn host_opts_have_devices(spec: &Spec) -> bool {
             .is_some_and(|a| !a.is_empty())
     };
     has_entries("Devices") || has_entries("DeviceRequests")
+}
+
+/// Explicit network mode as configured in the Engine spec (G12 fix):
+/// the daemon's configured mode is authoritative for the mode fact;
+/// the agent's namespace-shape facts are recorded separately and must
+/// agree for restore eligibility.
+fn network_mode_of(spec: &Spec) -> NetworkMode {
+    match spec.network_mode.as_str() {
+        "none" => NetworkMode::None,
+        "host" => NetworkMode::Host,
+        "" | "default" | "bridge" => NetworkMode::Bridge,
+        other => match other.strip_prefix("container:") {
+            Some(target) => NetworkMode::Container(target.to_string()),
+            None => NetworkMode::Custom(other.to_string()),
+        },
+    }
+}
+
+fn sampled_stream(kind: u8, inode: u64) -> StreamIdentity {
+    let kind = match kind {
+        checkpoint_stdio::PIPE => StreamKind::Pipe,
+        checkpoint_stdio::DEV_NULL => StreamKind::DevNull,
+        checkpoint_stdio::TTY => StreamKind::Tty,
+        checkpoint_stdio::ABSENT => StreamKind::Closed,
+        checkpoint_stdio::OTHER => StreamKind::Other,
+        _ => StreamKind::Unknown,
+    };
+    StreamIdentity {
+        kind,
+        pipe_inode: (kind == StreamKind::Pipe && inode != 0).then_some(inode),
+    }
+}
+
+fn sampled_stdin(kind: u8, inode: u64) -> StdinIdentity {
+    let kind = match kind {
+        checkpoint_stdio::DEV_NULL => StdinKind::DevNull,
+        checkpoint_stdio::ABSENT => StdinKind::Closed,
+        checkpoint_stdio::PIPE => StdinKind::Pipe,
+        checkpoint_stdio::OTHER => StdinKind::Unsupported,
+        _ => StdinKind::Unknown,
+    };
+    StdinIdentity {
+        kind,
+        pipe_inode: (kind == StdinKind::Pipe && inode != 0).then_some(inode),
+    }
 }
 
 /// Builds the eligibility facts from the gated snapshot (sessions,
@@ -770,8 +819,46 @@ pub fn capture_checkpoint(
             return Err(e);
         }
     };
-    let manifest = super::checkpoint::CheckpointManifest {
-        format_version: FORMAT_VERSION,
+    // V2 facts. Stdio/security/network-shape/TCP facts come from the
+    // agent's stopped-window sample in the capture report (never raw
+    // env/argv values in any log or error here); the destination spec
+    // and network mode come from the daemon-held Engine spec sampled
+    // under the admission gate.
+    let sampled_tty = report.sampled_stdin_kind == checkpoint_stdio::TTY
+        || report.sampled_stdout_kind == checkpoint_stdio::TTY
+        || report.sampled_stderr_kind == checkpoint_stdio::TTY;
+    let tty = spec.tty || facts.tty || sampled_tty;
+    let mut criu_files: Vec<CriuImageFile> = digests
+        .iter()
+        .filter(|(path, _)| path.starts_with("criu/"))
+        .map(|(path, (size, digest))| CriuImageFile {
+            path: path.clone(),
+            size_bytes: *size,
+            sha256: digest.clone(),
+        })
+        .collect();
+    criu_files.sort_by(|a, b| a.path.cmp(&b.path));
+    // File-lock evidence (§9): a captured filelocks.img proves
+    // presence; its absence proves nothing (OFD locks and locks
+    // without a visible holder are invisible to a /proc snapshot),
+    // so M2.18 records `unknown` and never claims absent_proven.
+    let file_locks = if digests.contains_key("criu/filelocks.img") {
+        FileLockState::Present
+    } else {
+        FileLockState::Unknown
+    };
+    let mut argv: Vec<String> = spec.entrypoint.clone();
+    argv.extend(spec.cmd.iter().cloned());
+    let resources = match build_resources(&digests, &facts) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = registry.discard_staging(&checkpoint_id);
+            let _ = agent.discard(&checkpoint_id);
+            return Err(e);
+        }
+    };
+    let mut manifest = CheckpointManifestV2 {
+        format_version: FORMAT_VERSION_V2,
         checkpoint_id: checkpoint_id.clone(),
         origin_instance_id,
         container_id: request
@@ -781,14 +868,14 @@ pub fn capture_checkpoint(
         engine_container_id: Some(engine_id.clone()),
         cri_container_id: request.cri_container_id.clone(),
         created_at_unix_ns: unix_ns_now(),
-        runtime: RuntimeIdentity {
+        runtime: RuntimeIdentityV2 {
             kiri_version: env!("CARGO_PKG_VERSION").to_string(),
             build_id: format!(
                 "kiri-{}-proto{}",
                 env!("CARGO_PKG_VERSION"),
                 kiri_proto::PROTOCOL
             ),
-            proto_protocol: kiri_proto::PROTOCOL,
+            capture_agent_protocol: kiri_proto::PROTOCOL,
         },
         criu: CriuIdentity {
             version: version.to_string(),
@@ -839,23 +926,105 @@ pub fn capture_checkpoint(
                 numeric_owners: true,
             },
         },
-        criu_images: CriuImageSet {
+        criu_images: CriuImageSetV2 {
             path: super::checkpoint::CRIU_DIR.to_string(),
             total_size_bytes: criu_total,
             file_count: criu_count,
+            files: criu_files,
         },
-        resources: match build_resources(&digests, &facts) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = registry.discard_staging(&checkpoint_id);
-                let _ = agent.discard(&checkpoint_id);
-                return Err(e);
-            }
+        resources,
+        stdio: StdioIdentity {
+            stdin: sampled_stdin(report.sampled_stdin_kind, report.stdin_inode),
+            stdout: sampled_stream(report.sampled_stdout_kind, report.stdout_inode),
+            stderr: sampled_stream(report.sampled_stderr_kind, report.stderr_inode),
+            tty,
+        },
+        destination_spec: DestinationSpec {
+            argv,
+            env: spec.env.clone(),
+            cwd: spec.cwd.clone(),
+            user: spec.user.clone(),
+            hostname: spec.hostname.clone(),
+            domainname: spec.domainname.clone(),
+            limits: DestinationLimits {
+                memory_max_bytes: spec.limits.memory_max,
+                cpu_quota: spec.limits.cpu_quota,
+                cpu_period: spec.limits.cpu_period,
+                cpu_weight: spec.limits.cpu_weight,
+                pids_max: spec.limits.pids_max,
+                shm_size: spec.limits.shm_size,
+                memory_swap: spec.limits.memory_swap,
+                nano_cpus: spec.limits.nano_cpus,
+                cpu_shares: spec.limits.cpu_shares,
+            },
+            restart_policy: RestartPolicySpec {
+                name: spec.restart.name.clone(),
+                max_retries: spec.restart.max_retries,
+            },
+            tty,
+            open_stdin: spec.open_stdin,
+            privileged: spec.privileged,
+            caps: spec.caps,
+            cap_add: spec.cap_add.clone(),
+            cap_drop: spec.cap_drop.clone(),
+            security_opt: spec.security_opt.clone(),
+            log_config: LogConfigSpec {
+                kind: spec.log_config.kind.clone(),
+                config: spec.log_config.config.clone(),
+            },
+            stop_signal: spec.stop_signal,
+            stop_timeout_s: spec.stop_timeout,
+            readonly_rootfs: spec.readonly_rootfs,
+            pid_mode: spec.pid_mode.clone(),
+            init: spec.init,
+        },
+        security: SecurityContext {
+            uid: report.sec_uid,
+            gid: report.sec_gid,
+            supplementary_gids: report.sec_groups.clone(),
+            cap_effective: report.sec_cap_eff,
+            cap_permitted: report.sec_cap_prm,
+            cap_inheritable: report.sec_cap_inh,
+            cap_bounding: report.sec_cap_bnd,
+            cap_ambient: report.sec_cap_amb,
+            no_new_privs: report.sec_no_new_privs,
+            seccomp_mode: report.sec_seccomp_mode.map(|mode| match mode {
+                checkpoint_sec::SECCOMP_DISABLED => SeccompMode::Disabled,
+                checkpoint_sec::SECCOMP_STRICT => SeccompMode::Strict,
+                _ => SeccompMode::Filter,
+            }),
+            seccomp_filter_count: report.sec_seccomp_filters,
+            apparmor_label: report.apparmor_label.clone(),
+            selinux_label: report.selinux_label.clone(),
+        },
+        network: NetworkFacts {
+            mode: network_mode_of(&spec),
+            shape: NetworkShape {
+                netns_ownership: manifest_ns(facts.ns_codes[1]),
+                interface_count: report.net_interface_count,
+                loopback_only: report.net_loopback_only,
+                established_tcp: match report.established_tcp {
+                    checkpoint_tcp::PRESENT => EstablishedTcp::Present,
+                    checkpoint_tcp::ABSENT_PROVEN => EstablishedTcp::AbsentProven,
+                    _ => EstablishedTcp::Unknown,
+                },
+            },
+        },
+        file_locks,
+        required_criu_restore_capabilities: REQUIRED_CRIU_RESTORE_CAPABILITIES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        eligibility: super::checkpoint::RestoreEligibility {
+            policy_version: super::checkpoint::RESTORE_POLICY_VERSION,
+            eligible: true,
+            reasons: Vec::new(),
         },
         state: ArtifactState::Complete,
     };
+    manifest.eligibility = manifest.restore_eligibility();
 
-    let receipt = match staged.commit(manifest) {
+    let receipt = match staged.commit(ParsedManifest::V2(manifest)) {
         Ok(receipt) => receipt,
         Err(e) => {
             // Commit errors before the rename leave staging intact;
@@ -1742,7 +1911,9 @@ mod tests {
         assert_eq!(outcome.engine_container_id, id);
         assert_eq!(outcome.criu_file_count, 2);
         let entry = registry.read(&outcome.checkpoint_id).unwrap();
-        let m = &entry.manifest;
+        let ParsedManifest::V2(m) = &entry.manifest else {
+            panic!("new captures must be format v2: {:?}", entry.manifest.format_version());
+        };
         assert_eq!(m.engine_container_id.as_deref(), Some(id.as_str()));
         assert_eq!(m.cri_container_id, None);
         assert_eq!(m.capture.mode, CaptureMode::LeaveStopped);
@@ -1758,12 +1929,45 @@ mod tests {
                 .iter()
                 .any(|r| r.kind == ResourceKind::EtcHosts && r.payload.is_some())
         );
+        // V2 self-description: sampled stdio inodes, spec, honest
+        // file-lock state, and a complete per-file CRIU inventory.
+        assert_eq!(m.stdio.stdout.pipe_inode, Some(42_001));
+        assert_eq!(m.stdio.stderr.pipe_inode, Some(42_002));
+        assert_eq!(m.destination_spec.argv, vec!["/counter".to_string()]);
+        assert_eq!(m.file_locks, FileLockState::Unknown);
+        assert_eq!(m.network.mode, NetworkMode::None);
+        assert_eq!(m.criu_images.files.len(), 2);
+        assert!(!m.eligibility.reasons.is_empty(), "unknown file locks alone must keep a real capture restore-ineligible");
+        assert!(m.eligibility.reasons.contains(&crate::daemon::cri::checkpoint::RestoreRejectReason::FileLocksUnknown));
         // Gate released after publication.
         let snap = engine.checkpoint_snapshot(&id).unwrap();
         assert_eq!(snap.gate_generation, None, "gate must drop after publish");
         assert!(agent.called("discard"));
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn network_mode_mapping_is_explicit() {
+        // G12: mode comes from the configured spec, never inferred
+        // from namespace ownership or interface shape.
+        let mut spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": "sha256:test", "entrypoint": [], "cmd": ["/x"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        assert_eq!(network_mode_of(&spec), NetworkMode::None);
+        for (raw, expected) in [
+            ("bridge", NetworkMode::Bridge),
+            ("default", NetworkMode::Bridge),
+            ("", NetworkMode::Bridge),
+            ("host", NetworkMode::Host),
+            ("container:abc123", NetworkMode::Container("abc123".to_string())),
+            ("mynet", NetworkMode::Custom("mynet".to_string())),
+        ] {
+            spec.network_mode = raw.to_string();
+            assert_eq!(network_mode_of(&spec), expected, "mode {raw:?}");
+        }
     }
 
     #[test]

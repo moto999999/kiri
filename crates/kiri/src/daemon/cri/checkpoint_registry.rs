@@ -70,8 +70,9 @@ use std::sync::{Arc, Mutex};
 use sha2::{Digest as _, Sha256};
 
 use super::checkpoint::{
-    ArtifactState, CheckpointManifest, CriuImageSet, EXTERNAL_PREFIX, FORMAT_VERSION,
-    MAX_MANIFEST_BYTES, PayloadDescriptor, ROOTFS_PREFIX, RegistryRecord, validate_checkpoint_id,
+    ArtifactState, Checksum, ChecksumAlgorithm, CriuImageSet, EXTERNAL_PREFIX,
+    MAX_MANIFEST_BYTES, ParsedManifest, PayloadDescriptor, ROOTFS_PREFIX, RegistryRecord,
+    validate_checkpoint_id,
 };
 
 /// Directory name of the registry root inside the Kiri Store root.
@@ -246,7 +247,7 @@ pub struct CheckpointEntry {
     /// Scan-derived record: identity + `complete` state + SHA-256 over
     /// the exact `manifest.json` bytes (spec §5.1/§7.1).
     pub record: RegistryRecord,
-    pub manifest: CheckpointManifest,
+    pub manifest: ParsedManifest,
     /// The committed artifact directory (`<root>/<checkpoint-id>`).
     pub path: PathBuf,
 }
@@ -825,19 +826,19 @@ impl StagedPublication {
     /// caller to inspect/discard; after a successful rename the
     /// artifact is committed and this never deletes or overwrites
     /// it — a parent-sync failure is reported in the receipt.
-    pub fn commit(self, manifest: CheckpointManifest) -> Result<CommitReceipt, RegistryError> {
+    pub fn commit(self, manifest: ParsedManifest) -> Result<CommitReceipt, RegistryError> {
         let registry = self.registry.clone();
         // Identity + state gates, before any filesystem trust.
-        if manifest.checkpoint_id != self.checkpoint_id {
+        if manifest.checkpoint_id() != self.checkpoint_id {
             return Err(RegistryError::InvalidState(format!(
                 "manifest checkpoint_id {:?} != staged id {:?}",
-                manifest.checkpoint_id, self.checkpoint_id
+                manifest.checkpoint_id(), self.checkpoint_id
             )));
         }
-        if manifest.state != ArtifactState::Complete {
+        if manifest.state() != ArtifactState::Complete {
             return Err(RegistryError::InvalidState(format!(
                 "committed manifest must record state=complete, found {:?}",
-                manifest.state
+                manifest.state()
             )));
         }
         manifest.validate()?;
@@ -850,7 +851,7 @@ impl StagedPublication {
 
         // Durability order, steps 1–4 (spec §7.2 / module docs):
         // sync payload files, sync directories bottom-up.
-        for payload in all_payloads(&manifest) {
+        for payload in manifest.all_payloads() {
             registry.ops.sync_file(&self.path.join(&payload.path))?;
         }
         let mut dirs = Vec::new();
@@ -1030,33 +1031,27 @@ fn validate_committed_dir(
     let bytes =
         read_bounded_no_follow(&manifest_path).map_err(|e| format!("manifest.json: {e}"))?;
     let manifest =
-        CheckpointManifest::from_bytes(&bytes).map_err(|e| format!("manifest.json: {e}"))?;
+        ParsedManifest::from_bytes(&bytes).map_err(|e| format!("manifest.json: {e}"))?;
     manifest
         .validate()
         .map_err(|e| format!("manifest.json: {e}"))?;
-    if manifest.format_version != FORMAT_VERSION {
-        return Err(format!(
-            "manifest format_version {} is not supported (this build reads {FORMAT_VERSION})",
-            manifest.format_version
-        ));
-    }
-    if manifest.checkpoint_id != expected_id {
+    if manifest.checkpoint_id() != expected_id {
         return Err(format!(
             "manifest checkpoint_id {:?} does not match directory {expected_id:?}",
-            manifest.checkpoint_id
+            manifest.checkpoint_id()
         ));
     }
-    if manifest.state != ArtifactState::Complete {
+    if manifest.state() != ArtifactState::Complete {
         return Err(format!(
             "committed manifest records state {:?}, not complete",
-            manifest.state
+            manifest.state()
         ));
     }
     verify_payloads(path, &manifest)?;
     Ok(CheckpointEntry {
         record: RegistryRecord {
-            checkpoint_id: manifest.checkpoint_id.clone(),
-            state: manifest.state,
+            checkpoint_id: manifest.checkpoint_id().to_string(),
+            state: manifest.state(),
             manifest_sha256_hex: super::checkpoint::sha256_hex(&bytes),
         },
         manifest,
@@ -1064,24 +1059,96 @@ fn validate_committed_dir(
     })
 }
 
-/// Every payload the manifest names: rootfs archive + captured resources.
-fn all_payloads(manifest: &CheckpointManifest) -> Vec<&PayloadDescriptor> {
-    let mut out = vec![&manifest.rootfs.upper_archive];
-    for resource in &manifest.resources {
-        if let Some(payload) = &resource.payload {
-            out.push(payload);
-        }
-    }
-    out
-}
-
 /// Verifies payload presence/size/SHA-256 (streaming, no-follow) and
-/// the CRIU directory census (count + total size, no symlinks).
-fn verify_payloads(root: &Path, manifest: &CheckpointManifest) -> Result<(), String> {
-    for payload in all_payloads(manifest) {
+/// the CRIU image set: v1 by aggregate census only (its unchanged
+/// contract), v2 by complete per-file inventory (exact set equality
+/// plus per-file streaming SHA-256 — added/removed/modified images
+/// all fail, never a silently partial set).
+fn verify_payloads(root: &Path, manifest: &ParsedManifest) -> Result<(), String> {
+    for payload in manifest.all_payloads() {
         verify_payload(root, payload)?;
     }
-    verify_criu_census(root, &manifest.criu_images)
+    match manifest {
+        ParsedManifest::V1(m) => verify_criu_census(root, &m.criu_images),
+        ParsedManifest::V2(m) => verify_criu_files(root, m),
+    }
+}
+
+/// V2 CRIU verification: enumerate the directory no-follow and require
+/// exact equality with the recorded inventory (no extra, missing,
+/// duplicate, or symlinked entries; bounded count/size), then stream-
+/// hash every recorded file. Path components come only from the
+/// validated manifest and directory enumeration, never from callers.
+fn verify_criu_files(
+    root: &Path,
+    manifest: &super::checkpoint::CheckpointManifestV2,
+) -> Result<(), String> {
+    let images = &manifest.criu_images;
+    let dir = walk_plain_path(root, &images.path)?;
+    // Enumerate regular files under criu/ as artifact-relative paths.
+    let mut found: Vec<String> = Vec::new();
+    let mut stack = vec![dir.clone()];
+    while let Some(current) = stack.pop() {
+        let entries =
+            read_dir_sorted(&current).map_err(|e| format!("{}: {e}", current.display()))?;
+        for (_name, path) in entries {
+            let md = path
+                .symlink_metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let ft = md.file_type();
+            if ft.is_symlink() {
+                return Err(format!("{} is a symlink", path.display()));
+            } else if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() {
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(|_| format!("{} escapes the artifact root", path.display()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+                    return Err(format!("{rel:?} is not a plain artifact path"));
+                }
+                found.push(rel);
+                if found.len() > super::checkpoint::MAX_CRIU_FILES {
+                    return Err(format!(
+                        "criu/ holds more than {} files",
+                        super::checkpoint::MAX_CRIU_FILES
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "{} is not a regular file or directory",
+                    path.display()
+                ));
+            }
+        }
+    }
+    found.sort();
+    let recorded: Vec<&str> = images.files.iter().map(|f| f.path.as_str()).collect();
+    if found.iter().map(|s| s.as_str()).collect::<Vec<_>>() != recorded {
+        return Err(format!(
+            "criu/ file set mismatch: manifest records {} file(s) {:?}, directory holds {} file(s) {:?}",
+            recorded.len(),
+            recorded,
+            found.len(),
+            found
+        ));
+    }
+    for file in &images.files {
+        verify_payload(
+            root,
+            &PayloadDescriptor {
+                path: file.path.clone(),
+                size_bytes: file.size_bytes,
+                checksum: Checksum {
+                    algorithm: ChecksumAlgorithm::Sha256,
+                    digest_hex: file.sha256.clone(),
+                },
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Verifies one payload file under `root` against its descriptor.
@@ -1393,6 +1460,7 @@ mod tests {
         RootfsCapabilities, RootfsSnapshot, RuntimeIdentity, SNAPSHOT_FORMAT_UPPER_TAR_V1,
     };
     use super::*;
+    use crate::daemon::cri::checkpoint as ckpt_types;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // ---- fixtures ---------------------------------------------------------
@@ -1442,10 +1510,10 @@ mod tests {
 
     /// A manifest matching the fixture payloads exactly (CRIU census:
     /// one file of `CRIU_IMG` bytes).
-    fn test_manifest(id: &str) -> CheckpointManifest {
+    fn test_manifest(id: &str) -> ckpt_types::CheckpointManifest {
         let layer = format!("sha256:{}", "d".repeat(64));
-        CheckpointManifest {
-            format_version: super::super::checkpoint::FORMAT_VERSION,
+        ckpt_types::CheckpointManifest {
+            format_version: ckpt_types::FORMAT_VERSION_V1,
             checkpoint_id: id.to_string(),
             origin_instance_id: "instance-test-1".to_string(),
             container_id: "cri-container-1".to_string(),
@@ -1573,11 +1641,172 @@ mod tests {
     fn publish(registry: &Arc<CheckpointRegistry>, id: &str) -> CommitReceipt {
         let staged = registry.begin_publication(id).unwrap();
         fill(&staged);
-        staged.commit(test_manifest(id)).unwrap()
+        staged.commit(ckpt_types::ParsedManifest::V1(test_manifest(id))).unwrap()
     }
 
     fn cleanup(root: &Path) {
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Builds the v2 twin of `test_manifest`: same shared fields, plus
+    /// complete v2 facts whose per-file inventory matches `fill`.
+    fn test_manifest_v2(id: &str) -> ckpt_types::CheckpointManifestV2 {
+        let v1 = test_manifest(id);
+        let mut m = ckpt_types::CheckpointManifestV2 {
+            format_version: ckpt_types::FORMAT_VERSION_V2,
+            checkpoint_id: v1.checkpoint_id.clone(),
+            origin_instance_id: v1.origin_instance_id.clone(),
+            container_id: v1.container_id.clone(),
+            engine_container_id: v1.engine_container_id.clone(),
+            cri_container_id: v1.cri_container_id.clone(),
+            created_at_unix_ns: v1.created_at_unix_ns,
+            runtime: ckpt_types::RuntimeIdentityV2 {
+                kiri_version: v1.runtime.kiri_version.clone(),
+                build_id: v1.runtime.build_id.clone(),
+                capture_agent_protocol: v1.runtime.proto_protocol,
+            },
+            criu: v1.criu.clone(),
+            kernel_release: v1.kernel_release.clone(),
+            architecture: v1.architecture.clone(),
+            cgroup_mode: v1.cgroup_mode,
+            process_tree: v1.process_tree.clone(),
+            namespaces: v1.namespaces.clone(),
+            capture: v1.capture.clone(),
+            image: v1.image.clone(),
+            rootfs: v1.rootfs.clone(),
+            criu_images: ckpt_types::CriuImageSetV2 {
+                path: ckpt_types::CRIU_DIR.to_string(),
+                total_size_bytes: CRIU_IMG.len() as u64,
+                file_count: 1,
+                files: vec![ckpt_types::CriuImageFile {
+                    path: "criu/core-1.img".to_string(),
+                    size_bytes: CRIU_IMG.len() as u64,
+                    sha256: ckpt_types::sha256_hex(CRIU_IMG),
+                }],
+            },
+            resources: v1.resources.clone(),
+            stdio: ckpt_types::StdioIdentity {
+                stdin: ckpt_types::StdinIdentity {
+                    kind: ckpt_types::StdinKind::DevNull,
+                    pipe_inode: None,
+                },
+                stdout: ckpt_types::StreamIdentity {
+                    kind: ckpt_types::StreamKind::Pipe,
+                    pipe_inode: Some(101),
+                },
+                stderr: ckpt_types::StreamIdentity {
+                    kind: ckpt_types::StreamKind::Pipe,
+                    pipe_inode: Some(102),
+                },
+                tty: false,
+            },
+            destination_spec: ckpt_types::DestinationSpec {
+                argv: vec!["/bin/true".to_string()],
+                env: Vec::new(),
+                cwd: "/".to_string(),
+                user: String::new(),
+                hostname: String::new(),
+                domainname: String::new(),
+                limits: ckpt_types::DestinationLimits {
+                    memory_max_bytes: 0,
+                    cpu_quota: 0,
+                    cpu_period: 0,
+                    cpu_weight: 0,
+                    pids_max: 0,
+                    shm_size: 0,
+                    memory_swap: 0,
+                    nano_cpus: 0,
+                    cpu_shares: 0,
+                },
+                restart_policy: ckpt_types::RestartPolicySpec {
+                    name: "no".to_string(),
+                    max_retries: 0,
+                },
+                tty: false,
+                open_stdin: false,
+                privileged: false,
+                caps: 0,
+                cap_add: Vec::new(),
+                cap_drop: Vec::new(),
+                security_opt: Vec::new(),
+                log_config: ckpt_types::LogConfigSpec {
+                    kind: "json-file".to_string(),
+                    config: Default::default(),
+                },
+                stop_signal: None,
+                stop_timeout_s: None,
+                readonly_rootfs: false,
+                pid_mode: String::new(),
+                init: None,
+            },
+            security: ckpt_types::SecurityContext {
+                uid: Some(0),
+                gid: Some(0),
+                supplementary_gids: Some(vec![0]),
+                cap_effective: Some(0),
+                cap_permitted: Some(0),
+                cap_inheritable: Some(0),
+                cap_bounding: Some(0),
+                cap_ambient: Some(0),
+                no_new_privs: Some(false),
+                seccomp_mode: Some(ckpt_types::SeccompMode::Disabled),
+                seccomp_filter_count: Some(0),
+                apparmor_label: Some(String::new()),
+                selinux_label: Some(String::new()),
+            },
+            network: ckpt_types::NetworkFacts {
+                mode: ckpt_types::NetworkMode::None,
+                shape: ckpt_types::NetworkShape {
+                    netns_ownership: ckpt_types::NamespaceOwnership::Own,
+                    interface_count: Some(1),
+                    loopback_only: Some(true),
+                    established_tcp: ckpt_types::EstablishedTcp::AbsentProven,
+                },
+            },
+            file_locks: ckpt_types::FileLockState::AbsentProven,
+            required_criu_restore_capabilities: ckpt_types::REQUIRED_CRIU_RESTORE_CAPABILITIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            eligibility: ckpt_types::RestoreEligibility {
+                policy_version: ckpt_types::RESTORE_POLICY_VERSION,
+                eligible: true,
+                reasons: Vec::new(),
+            },
+            state: ckpt_types::ArtifactState::Complete,
+        };
+        m.eligibility = m.restore_eligibility();
+        m
+    }
+
+    #[test]
+    fn v2_publication_verifies_per_file_criu_hashes() {
+        let (root, registry) = open_registry("v2-criu-verify");
+        let staged = registry.begin_publication("ckpt-v2").unwrap();
+        fill(&staged);
+        staged
+            .commit(ckpt_types::ParsedManifest::V2(test_manifest_v2("ckpt-v2")))
+            .unwrap();
+        let report = registry.list().unwrap();
+        assert_eq!(report.valid_ids(), vec!["ckpt-v2"]);
+        assert!(report.invalid.is_empty(), "{:?}", report.invalid);
+        // Corrupt one CRIU image byte: per-file hash must catch it
+        // (size and count still agree — the aggregate cannot).
+        let img = registry.root().join("ckpt-v2/criu/core-1.img");
+        let mut bytes = fs::read(&img).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&img, &bytes).unwrap();
+        let report = registry.list().unwrap();
+        assert!(report.valid.is_empty());
+        assert_eq!(report.invalid.len(), 1);
+        assert!(report.invalid[0].reason.contains("sha256"), "{}", report.invalid[0].reason);
+        // Restore the bytes; an extra unrecorded file must also fail
+        // exact-set verification.
+        fs::write(&img, CRIU_IMG).unwrap();
+        fs::write(registry.root().join("ckpt-v2/criu/extra.img"), b"sneaky").unwrap();
+        let report = registry.list().unwrap();
+        assert!(report.valid.is_empty(), "extra CRIU file must be detected: {report:?}");
+        cleanup(&root);
     }
 
     // ---- failure-injection seam -------------------------------------------
@@ -1684,7 +1913,7 @@ mod tests {
         assert!(report.invalid.is_empty(), "{:?}", report.invalid);
         assert_eq!(report.valid_ids(), ["ckpt-alpha", "ckpt-bravo"]);
         let entry = registry.read("ckpt-bravo").unwrap();
-        assert_eq!(entry.manifest.checkpoint_id, "ckpt-bravo");
+        assert_eq!(entry.manifest.checkpoint_id(), "ckpt-bravo");
         assert_eq!(entry.record, receipt.record);
         assert_eq!(entry.path, registry.root().join("ckpt-bravo"));
         // Reopening the same root derives the same registry (no index).
@@ -1782,7 +2011,7 @@ mod tests {
             );
             let staged = registry.begin_publication("ckpt-fail").unwrap();
             fill(&staged);
-            let err = staged.commit(test_manifest("ckpt-fail")).unwrap_err();
+            let err = staged.commit(ckpt_types::ParsedManifest::V1(test_manifest("ckpt-fail"))).unwrap_err();
             assert!(
                 matches!(err, RegistryError::Io(_) | RegistryError::AlreadyExists(_)),
                 "{fail:?}: {err:?}"
@@ -1815,7 +2044,7 @@ mod tests {
         );
         let staged = registry.begin_publication("ckpt-uncertain").unwrap();
         fill(&staged);
-        let receipt = staged.commit(test_manifest("ckpt-uncertain")).unwrap();
+        let receipt = staged.commit(ckpt_types::ParsedManifest::V1(test_manifest("ckpt-uncertain"))).unwrap();
         assert!(
             !receipt.is_durable(),
             "parent sync failed: receipt must say uncertain"
@@ -1895,9 +2124,11 @@ mod tests {
             "{}",
             report.invalid[0].reason
         );
-        // Unsupported future format version.
+        // Unsupported future format version. (Version 2 is now a real
+        // schema: a v1-shaped body stamped 2 is malformed-v2, tested in
+        // checkpoint.rs; 99 exercises the version gate itself.)
         let mut value = serde_json::to_value(test_manifest("ckpt-victim")).unwrap();
-        value["format_version"] = serde_json::json!(2);
+        value["format_version"] = serde_json::json!(99);
         fs::write(
             ckpt.join(MANIFEST_FILE),
             serde_json::to_vec(&value).unwrap(),
@@ -2076,7 +2307,7 @@ mod tests {
         let staged = registry.begin_publication("ckpt-a").unwrap();
         fill(&staged);
         assert!(matches!(
-            staged.commit(test_manifest("ckpt-b")),
+            staged.commit(ckpt_types::ParsedManifest::V1(test_manifest("ckpt-b"))),
             Err(RegistryError::InvalidState(_))
         ));
         // Preparing-state manifest cannot commit.
@@ -2085,13 +2316,13 @@ mod tests {
         let mut preparing = test_manifest("ckpt-c");
         preparing.state = ArtifactState::Preparing;
         assert!(matches!(
-            staged.commit(preparing),
+            staged.commit(ckpt_types::ParsedManifest::V1(preparing)),
             Err(RegistryError::InvalidState(_))
         ));
         // Missing payload: verification refuses before any rename.
         let staged = registry.begin_publication("ckpt-d").unwrap();
         staged.write_payload("rootfs/upper.tar", UPPER).unwrap();
-        assert!(staged.commit(test_manifest("ckpt-d")).is_err());
+        assert!(staged.commit(ckpt_types::ParsedManifest::V1(test_manifest("ckpt-d"))).is_err());
         assert!(registry.list().unwrap().valid.is_empty());
         // Discard every leftover staging tree explicitly.
         for id in ["ckpt-a", "ckpt-c", "ckpt-d"] {
