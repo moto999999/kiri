@@ -67,8 +67,8 @@ echo "=== install scripts/binaries into guest ==="
 "${SCP_CMD[@]}" "$M_ROOT/scripts/guest-01-criu-build.sh" "$M_ROOT/scripts/guest-02-m217.sh" \
   "$M_ROOT/scripts/m217_harness.py" "$M_ROOT/scripts/clone_parent_poc.py" \
   "$M_ROOT/scripts/synth_dump.py" "$M_ROOT/scripts/m217_launcher.c" \
-  "$M_ROOT/scripts/workload2.c" "$SSH_USER@127.0.0.1:/tmp/" || exit 4
-"${SSH_CMD[@]}" "sudo install -m 0755 /tmp/guest-01-criu-build.sh /tmp/guest-02-m217.sh /tmp/m217/scripts/ && sudo install -m 0644 /tmp/m217_harness.py /tmp/clone_parent_poc.py /tmp/synth_dump.py /tmp/m217_launcher.c /tmp/workload2.c /tmp/m217/scripts/" || exit 4
+  "$M_ROOT/scripts/workload2.c" "$M_ROOT/scripts/umount_helper.c" "$M_ROOT/scripts/set_sid_exec.c" "$M_ROOT/scripts/fast_stop.c" "$SSH_USER@127.0.0.1:/tmp/" || exit 4
+"${SSH_CMD[@]}" "sudo install -m 0755 /tmp/guest-01-criu-build.sh /tmp/guest-02-m217.sh /tmp/m217/scripts/ && sudo install -m 0644 /tmp/m217_harness.py /tmp/clone_parent_poc.py /tmp/synth_dump.py /tmp/m217_launcher.c /tmp/workload2.c /tmp/umount_helper.c /tmp/set_sid_exec.c /tmp/fast_stop.c /tmp/m217/scripts/" || exit 4
 
 if [ "$NEED_KIRI" = "1" ]; then
   CLIENT_BIN=$(grep -o 'target/debug/deps/kiri-[a-z0-9]*' "$M_ROOT/logs/client-build.log" 2>/dev/null | tail -1)

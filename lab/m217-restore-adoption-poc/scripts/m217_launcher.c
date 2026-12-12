@@ -133,6 +133,7 @@ int main(int argc, char **argv) {
     ssize_t r = write(logfd, b, (size_t)n); (void)r;
     return 3;
   }
+  { char pre[64]; int pn = snprintf(pre, sizeof(pre), "LAUNCHER_PREGATE pid=%ld\n", (long)getpid()); ssize_t r = write(logfd, pre, (size_t)pn); (void)r; }
   /* Gate: block until the guardian releases us (pidfd already stored). */
   char g;
   ssize_t gr = read(gatefd, &g, 1);

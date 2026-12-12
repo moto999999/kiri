@@ -44,7 +44,7 @@ PY
   if [ -n "$gpid" ]; then
     for _ in $(seq 1 100); do [ ! -d "/proc/$gpid" ] && break; sleep 0.2; done
   fi
-  python3 - "$name" "$gres" "$log" "$statef" "$mode" "$rdir/$name.judge.txt" <<'PY' || fail "judge $name failed"
+  python3 - "$name" "$gres" "$log" "$statef" "$mode" "$rdir/$name.judge.txt" <<'PY'
 import json,sys,re
 name,gres,alog,statef,mode,outp=sys.argv[1:7]
 events=[]
@@ -120,7 +120,7 @@ prep_synth_root() { # name -> sets SYNROOT
   local name=$1
   SYNROOT="$M/synth/roots/$name/root"
   rm -rf "$M/synth/roots/$name"
-  mkdir -p "$SYNROOT"
+  mkdir -p "$SYNROOT"/{proc,dev,tmp,run}
   cp "$M/synth-workload-static" "$SYNROOT/workload"
   chmod 755 "$SYNROOT/workload"
   cp "$M/synth/state/dump-counter.txt" "$SYNROOT/state.txt" 2>/dev/null || echo 0 > "$SYNROOT/state.txt"

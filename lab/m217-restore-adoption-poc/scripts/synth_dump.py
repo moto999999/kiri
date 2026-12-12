@@ -71,21 +71,33 @@ def main():
     os.makedirs(ROOT, exist_ok=True)
     # prepared root: /workload (static), /state.txt seeded 0
     subprocess.run(["cp", WORKLOAD_HOST, os.path.join(ROOT, "workload")], check=True)
+    subprocess.run(["cp", "/opt/m217/bin/umount-helper", os.path.join(ROOT, "umount-helper")], check=False)
+    subprocess.run(["cp", "/opt/m217/bin/set-sid-exec", os.path.join(ROOT, "set-sid-exec")], check=False)
     with open(os.path.join(ROOT, "state.txt"), "w") as f:
         f.write("0\n")
     with open(os.path.join(ROOT, "child.txt"), "w") as f:
         f.write("0\n")
+    # pivot_root into the prepared root (a bind over / silently no-ops
+    # in this guest's mount setup - observed 2026-12-12).
+    os.makedirs(os.path.join(ROOT, ".oldroot"), exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "proc"), exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "dev"), exist_ok=True)
+    os.makedirs(os.path.join(ROOT, "tmp"), exist_ok=True)
     launcher = (
         "mount --make-rprivate /; "
-        f"mount --bind {ROOT} /; "
-        "cd /; exec /workload"
+        f"mount --bind {ROOT} {ROOT}; "
+        f"mount -t proc proc {ROOT}/proc; "
+        f"mount -t tmpfs tmpfs {ROOT}/dev; mknod {ROOT}/dev/null c 1 3; chmod 666 {ROOT}/dev/null; "
+        f"cd {ROOT}; pivot_root . .oldroot; "
+        "/umount-helper /.oldroot; "
+        "cd /; exec /set-sid-exec /workload </dev/null"
     )
     log("starting workload in private ns")
     proc = subprocess.Popen(
         ["unshare", "--mount", "--pid", "--fork", "--uts", "--ipc", "--net",
          "bash", "-c", launcher],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        start_new_session=True)
+        start_new_session=False)  # workload must not be a session leader created outside its pid ns (CRIU refuses)
     pid = find_workload_pid(proc.pid)
     if pid is None:
         log("FAIL workload pid not found")

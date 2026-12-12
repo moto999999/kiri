@@ -54,6 +54,9 @@ fi
 
 echo "=== build launcher + workloads ==="
 gcc -O2 -Wall -o /opt/m217/bin/m217_launcher /tmp/m217/scripts/m217_launcher.c && echo LAUNCHER_OK
+gcc -static -O2 -o /opt/m217/bin/umount-helper /tmp/m217/scripts/umount_helper.c && echo UMOUNT_HELPER_OK
+gcc -static -O2 -o /opt/m217/bin/set-sid-exec /tmp/m217/scripts/set_sid_exec.c && echo SETSID_OK
+gcc -O2 -Wall -o /opt/m217/bin/fast_stop /tmp/m217/scripts/fast_stop.c && echo FASTSTOP_OK
 gcc -static -O2 -o /tmp/m217/synth-workload-static /tmp/m217/scripts/workload2.c 2>&1 | tail -3; echo "static workload rc=$?"
 ls -lh /opt/m217/bin/m217_launcher /tmp/m217/synth-workload-static 2>/dev/null
 echo "=== criu restore --help (relevant, recorded verbatim) ==="

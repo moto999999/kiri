@@ -281,6 +281,9 @@ class Guardian:
         self.dest_rel = cfg["dest_rel"]
         self.result_path = cfg["guardian_result"]
         self.role = "guardian"
+        self.fast_chan = None
+        self.fast_pid = None
+        self.fast_reaped = False
 
     def ev(self, obj):
         obj.setdefault("who", "guardian")
@@ -296,16 +299,70 @@ class Guardian:
         except Exception as e:
             self.ev({"event": "ctrl_send_fail", "err": str(e)})
 
+    def spawn_fast_stop(self):
+        path = self.cfg.get("fast_stop", "/opt/m217/bin/fast_stop")
+        if not os.path.exists(path):
+            self.ev({"event": "FASTSTOP_MISSING", "path": path})
+            return
+        chan_g, chan_s = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        resfd = os.open(self.result_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.dup2(self.ctrl.fileno(), 50)
+                os.dup2(chan_s.fileno(), 51)
+                os.dup2(resfd, 52)
+                for fd in (50, 51, 52):
+                    os.set_inheritable(fd, True)
+                os.execv(path, [path, "50", "51", "52"])
+            except BaseException:
+                os._exit(127)
+            os._exit(127)
+        chan_s.close()
+        os.close(resfd)
+        self.fast_chan = chan_g
+        self.fast_pid = pid
+        self.ev({"event": "FASTSTOP_SPAWNED", "fast_pid": pid})
+
+    def fast_send_pidfd(self):
+        if self.fast_chan is None or self.criu_pidfd is None or self.criu_pidfd < 0:
+            return
+        try:
+            import array as _arr
+            data = f"PIDFD {self.dest}\n".encode()
+            self.fast_chan.sendmsg([data], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                             _arr.array("i", [self.criu_pidfd]).tobytes())])
+            self.ev({"event": "FASTSTOP_PIDFD_SENT", "criu_pidfd": self.criu_pidfd})
+        except Exception as e:
+            self.ev({"event": "FASTSTOP_SEND_FAIL", "err": str(e)})
+
+    def fast_disarm(self):
+        if self.fast_chan is not None:
+            try:
+                self.fast_chan.sendall(b"DISARM")
+            except Exception:
+                pass
+
     def do_recovery(self, reason):
         t0 = wall()
-        self.ev({"event": "RECOVERY_START", "reason": reason,
+        # 1) SIGSTOP CRIU through its pidfd FIRST (single syscall, before
+        #    any logging/fsync): on
+        #    agent death CRIU's RPC socket EOFs and 4.3.1 proceeds to
+        #    resume tasks (pre-resume fail-open), so stopping the master
+        #    before anything else closes that window tightest. Then
+        #    freeze the cgroup, then SIGKILL.
+        stop_res = None
+        if self.criu_pidfd is not None and not self.criu_exited:
+            stop_res = pidfd_send_signal(self.criu_pidfd, signal.SIGSTOP)
+        self.ev({"event": "RECOVERY_START", "reason": reason, "criu_pidfd_sigstop_res": stop_res,
                  "criu_pid": self.criu_pid, "criu_pidfd": self.criu_pidfd,
                  "criu_exited": self.criu_exited})
-        # 1) freeze first: close the execution window before killing.
+        self.ev({"event": "CRIU_PIDFD_SIGSTOP", "res": stop_res})
+        # 2) freeze the destination cgroup.
         frozen = False
         if os.path.isdir(self.dest):
             frozen = freeze_cgroup(self.dest, True, timeout=3.0, where="guardian")
-        # 2) SIGKILL CRIU through retained pidfd (if not already exited).
+        # 3) SIGKILL CRIU through retained pidfd (if not already exited).
         kill_res = None
         if self.criu_pidfd is not None and not self.criu_exited:
             kill_res = pidfd_send_signal(self.criu_pidfd, signal.SIGKILL)
@@ -343,7 +400,7 @@ class Guardian:
                 reap_attempt = f"OSError errno={e.errno}"
         res = proof_empty(self.dest, self.dest_rel, "guardian")
         out = {"event": "RECOVERY_DONE", "reason": reason, "elapsed_ms": (wall() - t0) * 1000,
-               "frozen_first": frozen, "criu_pidfd_sigkill_res": kill_res,
+               "frozen_first": frozen, "criu_pidfd_sigstop_res": stop_res, "criu_pidfd_sigkill_res": kill_res,
                "criu_pidfd_exited": self.criu_exited, "guardian_reap_attempt": reap_attempt,
                "empty_proof": res}
         self.ev(out)
@@ -357,8 +414,12 @@ def guardian_main(ctrl, cfg):
         r = _libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER=36
     except Exception:
         r = -999
-    g.ev({"event": "HELLO_GUARDIAN", "ppid": os.getppid(),
-          "cgroup": read_cgroup_rel(os.getpid()), "subreaper_prctl_res": r})
+    g.spawn_fast_stop()
+    hello = {"event": "HELLO_GUARDIAN", "ppid": os.getppid(),
+             "guardian_pid": os.getpid(),
+             "cgroup": read_cgroup_rel(os.getpid()), "subreaper_prctl_res": r}
+    g.ev(dict(hello))
+    g.send(dict(hello))
     # Spawn path: _guardian_spawn (assigned as handle_spawn_real below).
     g.main_loop()
 
@@ -377,6 +438,7 @@ def _guardian_spawn(self, req, fds):
     log_r, log_w = os.pipe()
     client, server = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     os.dup2(server.fileno(), 45)
+    server.close()  # fd 45 is now the only server copy in this process
     os.dup2(log_w, 46)
     os.dup2(gate_r, 47)
     lf = os.open(stdio_log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
@@ -385,16 +447,25 @@ def _guardian_spawn(self, req, fds):
     os.dup2(dn, 49)
     for fd in (45, 46, 47, 48, 49):
         os.set_inheritable(fd, True)
+    # RPC client end -> agent (SCM_RIGHTS), before CRIU exists AND before
+    # any dup2 onto low fixed numbers (11/12 below can collide with the
+    # client/server socket numbers in this process - observed bug).
+    # Guardian closes its own copy so agent death EOFs the RPC socket.
+    send_msg(self.ctrl, {"event": "RPC_FD"}, fds=[client.fileno()])
+    self.ev({"event": "RPC_FD_SENT_TO_AGENT", "guardian_client_fd": client.fileno()})
+    client.close()
+    # Received inherit fds -> CRIU fd 11/12 via high temp numbers first
+    # (direct dup2 onto 11 can clobber the source of the second dup2 when
+    # the received fds are themselves low numbers).
     for i, fd in enumerate(fds[:2]):
-        os.dup2(fd, 11 + i)
-        os.set_inheritable(11 + i, True)
+        os.dup2(fd, 70 + i)
     for fd in fds:
         try: os.close(fd)
         except OSError: pass
-    # RPC client end -> agent (SCM_RIGHTS), before CRIU exists. Guardian
-    # closes its own copy so agent death EOFs the RPC socket.
-    send_msg(self.ctrl, {"event": "RPC_FD"}, fds=[client.fileno()])
-    client.close()
+    for i in range(min(2, len(fds))):
+        os.dup2(70 + i, 11 + i)
+        os.set_inheritable(11 + i, True)
+        os.close(70 + i)
     # Wait for agent ACK (agent holds the fd before we clone).
     obj, _ = recv_msg(self.ctrl, timeout=30)
     if obj is None:
@@ -423,8 +494,13 @@ def _guardian_spawn(self, req, fds):
     if r == 0:
         # Child (copy of guardian): exec the launcher immediately.
         try:
+            os.write(46, f"PYCHILD_PREEXEC pid={os.getpid()} ppid={os.getppid()} launcher={launcher_path} argv={child_argv}\n".encode())
             os.execv(launcher_path, child_argv)
-        except BaseException:
+        except BaseException as _e:
+            try:
+                os.write(46, f"PYCHILD_EXEC_FAIL {_e!r}\n".encode())
+            except BaseException:
+                pass
             os._exit(127)
         os._exit(127)
     # Parent (guardian): pidfd is ours NOW, before gate release.
@@ -445,14 +521,18 @@ def _guardian_spawn(self, req, fds):
              "criu_ppid_at_acquire": ppid, "criu_cgroup_at_acquire": cgroup_now,
              "agent_pid": os.getppid(), "t_before_clone": t_before,
              "delta_ms": (self.t_pidfd - t_before) * 1000})
+    self.fast_send_pidfd()
     # Release the launcher gate only now.
     os.write(gate_w, b"G")
     self.ev({"event": "GATE_RELEASED"})
+    for _fd in (log_w, 46):
+        try: os.close(_fd)
+        except OSError: pass
     self.log_r = log_r
     # Read the launcher-started line (proof ordered after pidfd acquire).
     buf = b""
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and b"\n" not in buf:
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline and buf.count(b"\n") < 2:
         rl, _, _ = select.select([log_r], [], [], 1.0)
         if rl:
             chunk = os.read(log_r, 4096)
@@ -478,6 +558,16 @@ def _guardian_spawn(self, req, fds):
 
 def _guardian_main_loop(self):
     while True:
+        if self.fast_pid and not self.fast_reaped:
+            try:
+                _p, _st = os.waitpid(self.fast_pid, os.WNOHANG)
+                if _p == self.fast_pid:
+                    self.fast_reaped = True
+                    self.ev({"event": "FASTSTOP_REAPED", "status": _st})
+            except ChildProcessError:
+                self.fast_reaped = True
+            except OSError:
+                pass
         fds = [self.ctrl.fileno()]
         pollmap = {self.ctrl.fileno(): "ctrl"}
         p = select.poll()
@@ -548,6 +638,7 @@ def _guardian_main_loop(self):
                         self.criu_pidfd is not None and pidfd_exited(self.criu_pidfd))
                     if self.criu_pid is None or exited:
                         self.armed = False
+                        self.fast_disarm()
                         self.ev({"event": "DISARMED", "criu_exited": exited})
                         self.send({"event": "DISARMED"})
                     else:
@@ -958,13 +1049,28 @@ class Agent:
         cfg = self.cfg
         sc = self.scenario
         os.makedirs(os.path.dirname(self.dest), exist_ok=True)
+        # Never reuse a dest cgroup object: on this kernel a cgroup that
+        # has been through freeze+cgroup.kill cycles SIGKILLs a child
+        # cloned into it instantly (observed, even after thaw; fresh
+        # rmdir+mkdir of the same path works). Remove and recreate.
+        if os.path.isdir(self.dest):
+            try:
+                os.rmdir(self.dest)
+                self.ev({"event": "DEST_CGROUP_RECREATED_RMDIR_OK"})
+            except OSError as e:
+                self.ev({"event": "DEST_CGROUP_RMDIR_FAIL", "errno": e.errno, "err": str(e)})
         os.makedirs(self.dest, exist_ok=True)
+        try:
+            with open(os.path.join(self.dest, "cgroup.freeze"), "w") as _f:
+                _f.write("0")
+        except Exception:
+            pass
         self.ev({"event": "AGENT_START", "scenario": sc, "dest": self.dest,
                  "dest_rel": self.dest_rel, "images": cfg["images"],
                  "root": cfg["root"], "state_file_start": self.state_file_value(),
                  "cgroup_self": read_cgroup_rel(self.pid)})
         # guardian fork
-        ctrl_a, ctrl_g = socket.socketpair(socket.AF_UNIX, socket.SEQPACKET)
+        ctrl_a, ctrl_g = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         gpid = os.fork()
         if gpid == 0:
             try:
@@ -973,6 +1079,7 @@ class Agent:
                     "dest_cgroup": self.dest, "dest_rel": self.dest_rel,
                     "guardian_result": cfg["guardian_result"],
                     "launcher": cfg["launcher"], "criu": cfg["criu"],
+                    "fast_stop": cfg.get("fast_stop", "/opt/m217/bin/fast_stop"),
                 })
             except BaseException as e:
                 try:
@@ -1000,7 +1107,8 @@ class Agent:
         self.ctrl_send(spawn_req, fds=[out_w, err_w])
         os.close(out_w)
         os.close(err_w)
-        self.ev({"event": "SPAWN_SENT_FDS_CLOSED_AGENT_SIDE"})
+        self.ev({"event": "SPAWN_SENT_FDS_CLOSED_AGENT_SIDE",
+                 "out_w_was": out_w, "err_w_was": err_w})
         # RPC_FD with attached client fd (guardian sends before clone)
         rpc_fd = None
         t0 = time.monotonic()
@@ -1015,7 +1123,15 @@ class Agent:
             self.guardian_events.append(obj)
             if obj.get("event") == "RPC_FD" and fds:
                 rpc_fd = fds[0]
-                self.ev({"event": "RPC_FD_RECEIVED_BEFORE_CLONE", "fd": rpc_fd})
+                try:
+                    _st = os.fstat(rpc_fd)
+                    _mode = oct(_st.st_mode)
+                    _link = os.readlink(f"/proc/self/fd/{rpc_fd}")
+                except Exception as _e:
+                    _mode, _link = f"err:{_e}", "?"
+                self.ev({"event": "RPC_FD_RECEIVED_BEFORE_CLONE", "fd": rpc_fd,
+                         "fds_all": fds, "fd_mode": _mode, "fd_link": _link,
+                         "out_r": self.out_r, "err_r": self.err_r})
             elif fds:
                 for fd in fds:
                     try: os.close(fd)
@@ -1023,7 +1139,7 @@ class Agent:
         if rpc_fd is None:
             self.ev({"event": "RPC_FD_TIMEOUT"})
             return 3
-        self.rpc = socket.fromfd(rpc_fd, socket.AF_UNIX, socket.SEQPACKET)
+        self.rpc = socket.fromfd(rpc_fd, socket.AF_UNIX, socket.SOCK_SEQPACKET)
         os.close(rpc_fd)
         self.ctrl_send({"event": "RPC_ACK"})
         self.ev({"event": "RPC_ACK_SENT_AGENT_HOLDS_RPC_CLIENT"})
@@ -1046,15 +1162,16 @@ class Agent:
     def rpc_loop(self):
         sys.path.insert(0, self.cfg["pylib"])
         import rpc_pb2
-        req = rpc_pb2.CriuReq()
-        req.type = rpc_pb2.CRIU_REQ_TYPE__RESTORE
+        req = rpc_pb2.criu_req()
+        req.type = getattr(rpc_pb2, "RESTORE", 2)  # CRIU_REQ_TYPE__RESTORE
         o = req.opts
+        o.images_dir_fd = -1  # required proto2 field; string path used below
         o.images_dir = self.cfg["images"]
         o.log_level = 4
         o.log_file = "restore.log"
         o.notify_scripts = True
         o.rst_sibling = True
-        o.manage_cgroups_mode = rpc_pb2.CRIU_CG_MODE__IGNORE
+        o.manage_cgroups_mode = getattr(rpc_pb2, "IGNORE", 0)  # CRIU_CG_MODE__IGNORE
         o.root = self.cfg["root"]
         o.file_locks = True
         exts = []
@@ -1109,11 +1226,11 @@ class Agent:
                 self.ev({"event": "RPC_EOF", "killed_locally": killed_locally,
                          "criu_reaped_so_far": dict(self.criu_reaped)})
                 break
-            resp = rpc_pb2.CriuResp()
+            resp = rpc_pb2.criu_resp()
             resp.ParseFromString(data)
             rtype = resp.type
             self.ev({"event": "RPC_RESP", "type": int(rtype),
-                     "type_name": rpc_pb2.CriuReqType.Name(rtype) if hasattr(rpc_pb2.CriuReqType, "Name") else str(rtype),
+                     "type_name": {0:"EMPTY",1:"DUMP",2:"RESTORE",3:"CHECK",4:"PRE_DUMP",5:"PAGE_SERVER",6:"NOTIFY"}.get(int(rtype), str(rtype)),
                      "success": bool(resp.success),
                      "cr_errno": int(resp.cr_errno) if resp.HasField("cr_errno") else None,
                      "cr_errmsg": resp.cr_errmsg if resp.HasField("cr_errmsg") else None})
@@ -1121,8 +1238,8 @@ class Agent:
                 script = resp.notify.script if resp.HasField("notify") else ""
                 npid = resp.notify.pid if (resp.HasField("notify") and resp.notify.HasField("pid")) else None
                 success = self.decide_notify(script, npid)
-                nreq = rpc_pb2.CriuReq()
-                nreq.type = rpc_pb2.CRIU_REQ_TYPE__NOTIFY
+                nreq = rpc_pb2.criu_req()
+                nreq.type = getattr(rpc_pb2, "NOTIFY", 6)  # CRIU_REQ_TYPE__NOTIFY
                 nreq.notify_success = bool(success)
                 try:
                     self.rpc.sendall(nreq.SerializeToString())
@@ -1415,6 +1532,7 @@ def main():
     p.add_argument("--orig-fd2", default="")
     p.add_argument("--state-file", default="")
     p.add_argument("--launcher", default="/opt/m217/bin/m217_launcher")
+    p.add_argument("--fast-stop", default="/opt/m217/bin/fast_stop")
     p.add_argument("--criu", default="/usr/local/sbin/criu")
     p.add_argument("--pylib", default="/opt/m217/pylib")
     p.add_argument("--result-dir", required=True)
@@ -1435,6 +1553,7 @@ def main():
         "ext_resolvconf": a.ext_resolvconf,
         "orig_fd1": a.orig_fd1, "orig_fd2": a.orig_fd2,
         "state_file": a.state_file, "launcher": a.launcher, "criu": a.criu,
+        "fast_stop": a.fast_stop,
         "pylib": a.pylib,
         "agent_result": os.path.join(a.result_dir, label + ".agent.jsonl"),
         "guardian_result": os.path.join(a.result_dir, label + ".guardian.jsonl"),
