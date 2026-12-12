@@ -108,8 +108,14 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// `RestorePrepareDiscard`/`Report`, kinds 99–102): a bounded,
 /// daemon-validated preparation descriptor (facts only, never payload
 /// bytes or secrets) bound to the exact manifest by SHA-256, answered
-/// by a structured report with stable error codes.
-pub const PROTOCOL: u16 = 19;
+/// by a structured report with stable error codes. 20 (M2.20)
+/// appended the recorded security-context *values* and the three
+/// `/etc` CRIU external labels plus the artifact's required CRIU
+/// restore capabilities to the preparation descriptor (adoption
+/// verification needs the values, not only their presence mask),
+/// and added the agent-internal restore-execution exchange
+/// (`RestoreExecuteQuery`/`Report`, kinds 103–104).
+pub const PROTOCOL: u16 = 20;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -535,6 +541,18 @@ pub enum Msg<'a> {
     },
     /// Guest → host: the discard outcome.
     RestorePrepareDiscardReport(RestorePrepareDiscardReport<'a>),
+    /// Host → guest (M2.20, agent-internal only — no public/daemon
+    /// restore API): execute the CRIU restore of one *prepared*
+    /// attempt and adopt the restored root as a normal agent
+    /// process. Answered by `RestoreExecuteReport` when the
+    /// restore transaction finishes (the agent stays responsive
+    /// meanwhile; see `linux/restore_exec.rs`).
+    RestoreExecuteQuery {
+        attempt_id: &'a str,
+        timeout_secs: u32,
+    },
+    /// Guest → host: the restore-execution outcome.
+    RestoreExecuteReport(RestoreExecuteReport<'a>),
     /// Host → guest: release a container started with [`run_flags::HOLD_EXEC`]
     /// to exec its program once secondary networks are attached. Answered by
     /// `Ack` or `Error`.
@@ -1038,6 +1056,14 @@ pub mod restore_prep {
     pub const STAGE_GUARDIAN: u8 = 10;
     pub const STAGE_COMMIT: u8 = 11;
     pub const STAGE_MAX: u8 = 11;
+    // Restore-execution stages (M2.20, protocol 20).
+    pub const STAGE_EXEC_SPAWN: u8 = 12;
+    pub const STAGE_EXEC_RPC: u8 = 13;
+    pub const STAGE_EXEC_POST_RESTORE: u8 = 14;
+    pub const STAGE_EXEC_PRE_RESUME: u8 = 15;
+    pub const STAGE_EXEC_CRIU_EXIT: u8 = 16;
+    pub const STAGE_EXEC_COMMIT: u8 = 17;
+    pub const STAGE_EXEC_MAX: u8 = 17;
     // Stable structured error codes (report `error_code`; "" = ok).
     pub const ERR_FORMAT_UNSUPPORTED: &str = "restore_format_unsupported";
     pub const ERR_ARTIFACT_MISSING: &str = "restore_artifact_missing";
@@ -1047,6 +1073,11 @@ pub mod restore_prep {
     pub const ERR_IMAGE_MISMATCH: &str = "restore_image_mismatch";
     pub const ERR_UNSUPPORTED_HOST: &str = "restore_unsupported_host";
     pub const ERR_PREPARATION_FAILED: &str = "restore_preparation_failed";
+    /// CRIU restore execution failed (M2.20): the stage field says
+    /// where; the workload was terminated and proven gone before
+    /// this outcome (or `degraded` says cleanup is incomplete).
+    pub const ERR_EXECUTION_FAILED: &str = "restore_execution_failed";
+    pub const ERR_EXECUTION_TIMEOUT: &str = "restore_timeout";
     // Descriptor bounds (decoding enforces them).
     pub const MAX_FILES: usize = 4096;
     pub const MAX_LAYERS: usize = 64;
@@ -1384,6 +1415,36 @@ pub struct RestorePrepareRequestOwned {
     pub etc: [RestorePreparePayloadOwned; 3],
     /// Ordered lower-layer digests (`sha256:<hex>` or bare hex).
     pub layer_digests: Vec<String>,
+    // ---- appended in protocol 20 (M2.20) ---------------------------
+    // Recorded security-context *values* (the `sec_present` mask
+    // above says which are proven). Adoption verifies the restored
+    // process against these exactly; `None` = unproven at capture.
+    pub sec_uid: Option<u32>,
+    pub sec_gid: Option<u32>,
+    pub sec_groups: Option<Vec<u32>>,
+    pub sec_cap_eff: Option<u64>,
+    pub sec_cap_prm: Option<u64>,
+    pub sec_cap_inh: Option<u64>,
+    pub sec_cap_bnd: Option<u64>,
+    pub sec_cap_amb: Option<u64>,
+    pub sec_no_new_privs: Option<bool>,
+    /// `checkpoint_sec::SECCOMP_*` code when proven.
+    pub sec_seccomp_mode: Option<u8>,
+    pub sec_seccomp_filters: Option<u32>,
+    /// `None` = unknown; `Some("")` = proven none (protocol-19 LSM
+    /// semantics: proven unconfined or proven not-enabled).
+    pub apparmor_label: Option<String>,
+    pub selinux_label: Option<String>,
+    /// CRIU external-mount labels of the three managed `/etc`
+    /// resources, in [hostname, hosts, resolv.conf] order, exactly
+    /// as recorded at capture. These are identifiers for the CRIU
+    /// `mnt[<label>]:<path>` mapping only — never host paths; the
+    /// paths are agent-chosen staged payloads.
+    pub ext_labels: [String; 3],
+    /// Artifact-required CRIU restore capability tokens (capture
+    /// facts). Restore validates the *live host probe* against
+    /// these; they are never treated as the host's capabilities.
+    pub required_criu_caps: Vec<String>,
 }
 
 /// Borrowed restore-preparation request (decoded frames). The file
@@ -1439,6 +1500,26 @@ pub struct RestorePrepareRequest<'a> {
     pub etc_sizes: [u64; 3],
     pub etc_sha256_hex: [&'a str; 3],
     pub layer_digests: StrList<'a>,
+    // ---- appended in protocol 20 (M2.20) ---------------------------
+    // Security values in `sec_present` bit order (zero/absent when
+    // the bit is clear); `sec_groups` rides as decimal strings.
+    pub sec_uid: u32,
+    pub sec_gid: u32,
+    pub sec_groups: StrList<'a>,
+    pub sec_cap_eff: u64,
+    pub sec_cap_prm: u64,
+    pub sec_cap_inh: u64,
+    pub sec_cap_bnd: u64,
+    pub sec_cap_amb: u64,
+    pub sec_no_new_privs: bool,
+    pub sec_seccomp_mode: u8,
+    pub sec_seccomp_filters: u32,
+    pub apparmor_label: &'a str,
+    pub selinux_label: &'a str,
+    /// CRIU external labels [hostname, hosts, resolv.conf].
+    pub ext_labels: [&'a str; 3],
+    /// Artifact-required CRIU restore capability tokens.
+    pub required_criu_caps: StrList<'a>,
 }
 
 /// One parsed `path␉size␉sha256hex` inventory line; `None` when
@@ -1536,6 +1617,35 @@ impl RestorePrepareRequest<'_> {
                 },
             ],
             layer_digests: self.layer_digests.iter().map(String::from).collect(),
+            sec_uid: (self.sec_present & checkpoint_sec::UID != 0).then_some(self.sec_uid),
+            sec_gid: (self.sec_present & checkpoint_sec::GID != 0).then_some(self.sec_gid),
+            sec_groups: (self.sec_present & checkpoint_sec::GROUPS != 0).then(|| {
+                self.sec_groups
+                    .iter()
+                    .filter_map(|g| g.parse().ok())
+                    .collect()
+            }),
+            sec_cap_eff: (self.sec_present & checkpoint_sec::CAP_EFF != 0).then_some(self.sec_cap_eff),
+            sec_cap_prm: (self.sec_present & checkpoint_sec::CAP_PRM != 0).then_some(self.sec_cap_prm),
+            sec_cap_inh: (self.sec_present & checkpoint_sec::CAP_INH != 0).then_some(self.sec_cap_inh),
+            sec_cap_bnd: (self.sec_present & checkpoint_sec::CAP_BND != 0).then_some(self.sec_cap_bnd),
+            sec_cap_amb: (self.sec_present & checkpoint_sec::CAP_AMB != 0).then_some(self.sec_cap_amb),
+            sec_no_new_privs: (self.sec_present & checkpoint_sec::NO_NEW_PRIVS != 0)
+                .then_some(self.sec_no_new_privs),
+            sec_seccomp_mode: (self.sec_present & checkpoint_sec::SECCOMP_MODE != 0)
+                .then_some(self.sec_seccomp_mode),
+            sec_seccomp_filters: (self.sec_present & checkpoint_sec::SECCOMP_FILTERS != 0)
+                .then_some(self.sec_seccomp_filters),
+            apparmor_label: (self.sec_present & checkpoint_sec::APPARMOR != 0)
+                .then(|| String::from(self.apparmor_label)),
+            selinux_label: (self.sec_present & checkpoint_sec::SELINUX != 0)
+                .then(|| String::from(self.selinux_label)),
+            ext_labels: [
+                String::from(self.ext_labels[0]),
+                String::from(self.ext_labels[1]),
+                String::from(self.ext_labels[2]),
+            ],
+            required_criu_caps: self.required_criu_caps.iter().map(String::from).collect(),
         }
     }
 }
@@ -1641,6 +1751,75 @@ impl RestorePrepareDiscardReport<'_> {
             detail: String::from(self.detail),
             degraded: self.degraded,
             attempt_id: String::from(self.attempt_id),
+        }
+    }
+}
+
+/// Restore-execution outcome (owned form, M2.20).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreExecuteReportOwned {
+    pub ok: bool,
+    /// `restore_prep::ERR_*` code; "" when `ok`.
+    pub error_code: String,
+    /// `restore_prep::STAGE_EXEC_*` code (failure stage).
+    pub stage: u8,
+    /// Bounded human-readable detail (codes/ids only, never values).
+    pub detail: String,
+    /// Cleanup did not complete to proof; leftovers may remain and
+    /// are reported, never hidden.
+    pub degraded: bool,
+    pub attempt_id: String,
+    pub checkpoint_id: String,
+    pub new_container_id: String,
+    /// Adopted root identity (0 until post-restore registration).
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    /// CRIU process identity (0 until spawned).
+    pub criu_pid: u32,
+    pub criu_exit_code: i32,
+    /// CRIU helpers tracked and killed during cleanup/commit.
+    pub helpers_killed: u32,
+    /// The final CRIU RPC `success` flag as observed. Informational
+    /// only: never authoritative after a pre-resume safety failure.
+    pub criu_success: bool,
+}
+
+/// Restore-execution outcome (borrowed form, M2.20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreExecuteReport<'a> {
+    pub ok: bool,
+    pub error_code: &'a str,
+    pub stage: u8,
+    pub detail: &'a str,
+    pub degraded: bool,
+    pub attempt_id: &'a str,
+    pub checkpoint_id: &'a str,
+    pub new_container_id: &'a str,
+    pub root_pid: u32,
+    pub root_starttime: u64,
+    pub criu_pid: u32,
+    pub criu_exit_code: i32,
+    pub helpers_killed: u32,
+    pub criu_success: bool,
+}
+
+impl RestoreExecuteReport<'_> {
+    pub fn to_owned(&self) -> RestoreExecuteReportOwned {
+        RestoreExecuteReportOwned {
+            ok: self.ok,
+            error_code: String::from(self.error_code),
+            stage: self.stage,
+            detail: String::from(self.detail),
+            degraded: self.degraded,
+            attempt_id: String::from(self.attempt_id),
+            checkpoint_id: String::from(self.checkpoint_id),
+            new_container_id: String::from(self.new_container_id),
+            root_pid: self.root_pid,
+            root_starttime: self.root_starttime,
+            criu_pid: self.criu_pid,
+            criu_exit_code: self.criu_exit_code,
+            helpers_killed: self.helpers_killed,
+            criu_success: self.criu_success,
         }
     }
 }
@@ -2271,6 +2450,10 @@ pub mod kind {
     pub const RESTORE_PREPARE_REPORT: u16 = 100;
     pub const RESTORE_PREPARE_DISCARD: u16 = 101;
     pub const RESTORE_PREPARE_DISCARD_REPORT: u16 = 102;
+    /// M2.20: agent-internal restore execution for one prepared
+    /// attempt. Host -> guest query, guest -> host report (103/104).
+    pub const RESTORE_EXECUTE_QUERY: u16 = 103;
+    pub const RESTORE_EXECUTE_REPORT: u16 = 104;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2616,6 +2799,41 @@ fn put_restore_prepare_request(out: &mut Vec<u8>, r: &RestorePrepareRequestOwned
     let mut raw = Vec::new();
     StrList::put(&mut raw, &r.layer_digests);
     out.extend_from_slice(&raw[4..]);
+    // ---- appended in protocol 20: security values for the bits
+    // set in `sec_present`, fixed order; absent bits carry neutral
+    // placeholders the decoder ignores beyond the mask.
+    let has = |bit: u32| r.sec_present & bit != 0;
+    put_u32(out, r.sec_uid.unwrap_or(0));
+    put_u32(out, r.sec_gid.unwrap_or(0));
+    if has(checkpoint_sec::GROUPS) {
+        let groups: Vec<String> = match &r.sec_groups {
+            Some(gs) => gs.iter().map(|g| alloc::format!("{g}")).collect(),
+            None => Vec::new(),
+        };
+        put_u32(out, groups.len() as u32);
+        let mut raw = Vec::new();
+        StrList::put(&mut raw, &groups);
+        out.extend_from_slice(&raw[4..]);
+    } else {
+        put_u32(out, 0);
+    }
+    put_u64(out, r.sec_cap_eff.unwrap_or(0));
+    put_u64(out, r.sec_cap_prm.unwrap_or(0));
+    put_u64(out, r.sec_cap_inh.unwrap_or(0));
+    put_u64(out, r.sec_cap_bnd.unwrap_or(0));
+    put_u64(out, r.sec_cap_amb.unwrap_or(0));
+    out.push(u8::from(r.sec_no_new_privs.unwrap_or(false)));
+    out.push(r.sec_seccomp_mode.unwrap_or(0));
+    put_u32(out, r.sec_seccomp_filters.unwrap_or(0));
+    put_str(out, r.apparmor_label.as_deref().unwrap_or(""));
+    put_str(out, r.selinux_label.as_deref().unwrap_or(""));
+    for label in &r.ext_labels {
+        put_str(out, label);
+    }
+    put_u32(out, r.required_criu_caps.len() as u32);
+    let mut raw = Vec::new();
+    StrList::put(&mut raw, &r.required_criu_caps);
+    out.extend_from_slice(&raw[4..]);
 }
 
 /// Encodes an owned [`RestorePrepareRequestOwned`] as one frame.
@@ -2671,6 +2889,30 @@ pub fn encode_restore_prepare_discard_report(
 ) {
     frame(out, kind::RESTORE_PREPARE_DISCARD_REPORT, |o| {
         put_restore_prepare_discard_report(o, report)
+    });
+}
+
+fn put_restore_execute_report(out: &mut Vec<u8>, r: &RestoreExecuteReportOwned) {
+    out.push(u8::from(r.ok));
+    put_str(out, &r.error_code);
+    out.push(r.stage);
+    put_str(out, capped_str(&r.detail, restore_prep::MAX_DETAIL_LEN));
+    out.push(u8::from(r.degraded));
+    put_str(out, &r.attempt_id);
+    put_str(out, &r.checkpoint_id);
+    put_str(out, &r.new_container_id);
+    put_u32(out, r.root_pid);
+    put_u64(out, r.root_starttime);
+    put_u32(out, r.criu_pid);
+    put_u32(out, r.criu_exit_code as u32);
+    put_u32(out, r.helpers_killed);
+    out.push(u8::from(r.criu_success));
+}
+
+/// Encodes an owned [`RestoreExecuteReportOwned`] as one frame.
+pub fn encode_restore_execute_report(out: &mut Vec<u8>, report: &RestoreExecuteReportOwned) {
+    frame(out, kind::RESTORE_EXECUTE_REPORT, |o| {
+        put_restore_execute_report(o, report)
     });
 }
 
@@ -3097,6 +3339,18 @@ impl Msg<'_> {
             Msg::RestorePrepareDiscardReport(r) => {
                 frame(out, kind::RESTORE_PREPARE_DISCARD_REPORT, |o| {
                     put_restore_prepare_discard_report(o, &r.to_owned())
+                })
+            }
+            Msg::RestoreExecuteQuery {
+                attempt_id,
+                timeout_secs,
+            } => frame(out, kind::RESTORE_EXECUTE_QUERY, |o| {
+                put_str(o, attempt_id);
+                put_u32(o, timeout_secs);
+            }),
+            Msg::RestoreExecuteReport(r) => {
+                frame(out, kind::RESTORE_EXECUTE_REPORT, |o| {
+                    put_restore_execute_report(o, &r.to_owned())
                 })
             }
             Msg::StartExec { id } => frame(out, kind::START_EXEC, |o| put_str(o, id)),
@@ -3703,6 +3957,23 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 etc_sha256_hex[i] = r.str()?;
             }
             let layer_digests = r.list()?;
+            // Protocol 20 appends: security values (fixed order),
+            // the three `/etc` CRIU labels, required-cap tokens.
+            let sec_uid = r.u32()?;
+            let sec_gid = r.u32()?;
+            let sec_groups = r.list()?;
+            let sec_cap_eff = r.u64()?;
+            let sec_cap_prm = r.u64()?;
+            let sec_cap_inh = r.u64()?;
+            let sec_cap_bnd = r.u64()?;
+            let sec_cap_amb = r.u64()?;
+            let sec_no_new_privs = r.u8()? != 0;
+            let sec_seccomp_mode = r.u8()?;
+            let sec_seccomp_filters = r.u32()?;
+            let apparmor_label = r.str()?;
+            let selinux_label = r.str()?;
+            let ext_labels = [r.str()?, r.str()?, r.str()?];
+            let required_criu_caps = r.list()?;
             // Bounds: every string bounded, codes in range, hashes
             // well-formed, inventories within their caps.
             let ids_ok = checkpoint_id.len() <= restore_prep::MAX_ID_LEN
@@ -3740,7 +4011,17 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                     .all(|line| line.len() <= 640 && parse_prepare_file_line(line).is_some());
             let layers_ok = layer_digests.count as usize <= restore_prep::MAX_LAYERS
                 && layer_digests.iter().all(|d| !d.is_empty() && d.len() <= 128);
-            if !ids_ok || !hashes_ok || !codes_ok || !files_ok || !layers_ok {
+            let sec_ok = apparmor_label.len() <= 256
+                && selinux_label.len() <= 256
+                && sec_seccomp_mode <= checkpoint_sec::SECCOMP_FILTER
+                && sec_groups.count as usize <= 64
+                && sec_groups.iter().all(|g| !g.is_empty() && g.len() <= 10 && g.bytes().all(|b| b.is_ascii_digit()))
+                && ext_labels.iter().all(|l| l.len() <= 64)
+                && required_criu_caps.count as usize <= 32
+                && required_criu_caps
+                    .iter()
+                    .all(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+            if !ids_ok || !hashes_ok || !codes_ok || !files_ok || !layers_ok || !sec_ok {
                 return Err(DecodeError::Truncated);
             }
             Msg::RestorePrepareQuery(RestorePrepareRequest {
@@ -3791,6 +4072,21 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 etc_sizes,
                 etc_sha256_hex,
                 layer_digests,
+                sec_uid,
+                sec_gid,
+                sec_groups,
+                sec_cap_eff,
+                sec_cap_prm,
+                sec_cap_inh,
+                sec_cap_bnd,
+                sec_cap_amb,
+                sec_no_new_privs,
+                sec_seccomp_mode,
+                sec_seccomp_filters,
+                apparmor_label,
+                selinux_label,
+                ext_labels,
+                required_criu_caps,
             })
         }
         kind::RESTORE_PREPARE_REPORT => {
@@ -3860,6 +4156,58 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 detail,
                 degraded,
                 attempt_id,
+            })
+        }
+        kind::RESTORE_EXECUTE_QUERY => {
+            let attempt_id = r.str()?;
+            let timeout_secs = r.u32()?;
+            if attempt_id.len() > restore_prep::MAX_ID_LEN {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::RestoreExecuteQuery {
+                attempt_id,
+                timeout_secs,
+            }
+        }
+        kind::RESTORE_EXECUTE_REPORT => {
+            let ok = r.u8()? != 0;
+            let error_code = r.str()?;
+            let stage = r.u8()?;
+            let detail = r.str()?;
+            let degraded = r.u8()? != 0;
+            let attempt_id = r.str()?;
+            let checkpoint_id = r.str()?;
+            let new_container_id = r.str()?;
+            let root_pid = r.u32()?;
+            let root_starttime = r.u64()?;
+            let criu_pid = r.u32()?;
+            let criu_exit_code = r.u32()? as i32;
+            let helpers_killed = r.u32()?;
+            let criu_success = r.u8()? != 0;
+            if stage > restore_prep::STAGE_EXEC_MAX
+                || detail.len() > restore_prep::MAX_DETAIL_LEN
+                || error_code.len() > 64
+                || attempt_id.len() > restore_prep::MAX_ID_LEN
+                || checkpoint_id.len() > restore_prep::MAX_ID_LEN
+                || new_container_id.len() > restore_prep::MAX_ID_LEN
+            {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::RestoreExecuteReport(RestoreExecuteReport {
+                ok,
+                error_code,
+                stage,
+                detail,
+                degraded,
+                attempt_id,
+                checkpoint_id,
+                new_container_id,
+                root_pid,
+                root_starttime,
+                criu_pid,
+                criu_exit_code,
+                helpers_killed,
+                criu_success,
             })
         }
         kind::START_EXEC => Msg::StartExec { id: r.str()? },
@@ -4031,7 +4379,7 @@ mod tests {
         // Protocol 19 is current (restore preparation + lock fact): a
         // pre-19 agent is refused at the handshake, and its unknown
         // kinds never reach a caller.
-        assert_eq!(PROTOCOL, 19);
+        assert_eq!(PROTOCOL, 20);
         assert!(check_protocol(18).is_err());
         assert!(check_protocol(17).is_err());
         assert!(check_protocol(16).is_err());
@@ -4235,6 +4583,25 @@ mod tests {
                 },
             ],
             layer_digests: vec![format!("sha256:{}", "b".repeat(64))],
+            sec_uid: Some(1000),
+            sec_gid: Some(1000),
+            sec_groups: Some(vec![1000, 27]),
+            sec_cap_eff: Some(0),
+            sec_cap_prm: Some(0x800001fb),
+            sec_cap_inh: Some(0x800001fb),
+            sec_cap_bnd: Some(0x800001fb),
+            sec_cap_amb: Some(0),
+            sec_no_new_privs: Some(true),
+            sec_seccomp_mode: Some(checkpoint_sec::SECCOMP_FILTER),
+            sec_seccomp_filters: Some(1),
+            apparmor_label: Some("kiri-default (enforce)".into()),
+            selinux_label: Some(String::new()),
+            ext_labels: ["hostname".into(), "hosts".into(), "resolvconf".into()],
+            required_criu_caps: vec![
+                "swrk-restore-sibling".into(),
+                "inherit-fd".into(),
+                "external-mounts".into(),
+            ],
         };
         let mut buf = Vec::new();
         encode_restore_prepare_request(&mut buf, &request);
@@ -4292,6 +4659,21 @@ mod tests {
             etc_sizes: [1, 1, 1],
             etc_sha256_hex: [&"a".repeat(64), &"a".repeat(64), &"a".repeat(64)],
             layer_digests: StrList::default(),
+            sec_uid: 0,
+            sec_gid: 0,
+            sec_groups: StrList::default(),
+            sec_cap_eff: 0,
+            sec_cap_prm: 0,
+            sec_cap_inh: 0,
+            sec_cap_bnd: 0,
+            sec_cap_amb: 0,
+            sec_no_new_privs: false,
+            sec_seccomp_mode: 0,
+            sec_seccomp_filters: 0,
+            apparmor_label: "",
+            selinux_label: "",
+            ext_labels: ["hostname", "hosts", "resolvconf"],
+            required_criu_caps: StrList::default(),
         }));
 
         let report = RestorePrepareReportOwned {
@@ -4334,6 +4716,34 @@ mod tests {
             panic!("expected discard report");
         };
         assert_eq!(r.to_owned(), discard);
+
+        // M2.20 execute exchange round-trips.
+        round(Msg::RestoreExecuteQuery {
+            attempt_id: "attempt-1",
+            timeout_secs: 120,
+        });
+        let exec_report = RestoreExecuteReportOwned {
+            ok: true,
+            error_code: String::new(),
+            stage: restore_prep::STAGE_EXEC_COMMIT,
+            detail: "adopted".into(),
+            degraded: false,
+            attempt_id: "attempt-1".into(),
+            checkpoint_id: "ckpt-1".into(),
+            new_container_id: "new-1".into(),
+            root_pid: 4242,
+            root_starttime: 99,
+            criu_pid: 4241,
+            criu_exit_code: 0,
+            helpers_killed: 0,
+            criu_success: true,
+        };
+        let mut buf = Vec::new();
+        encode_restore_execute_report(&mut buf, &exec_report);
+        let Msg::RestoreExecuteReport(r) = decode(&buf).unwrap() else {
+            panic!("expected execute report");
+        };
+        assert_eq!(r.to_owned(), exec_report);
 
         // Bounds: excess files, malformed hashes and bad codes are
         // refused at decode.

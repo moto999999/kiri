@@ -144,6 +144,53 @@ impl RestorePrepareAgent for VmRestorePrepareAgent {
     }
 }
 
+/// Agent operation for executing one prepared restore (M2.20).
+/// This is the thin daemon→agent call only: no Engine identity
+/// publication, persistence, HTTP/CLI/CRI surface is created here
+/// (all M2.21). Production wraps [`VmLink`]; tests inject fakes.
+pub trait RestoreExecuteAgent: Send + Sync {
+    fn execute(
+        &self,
+        attempt_id: &str,
+        timeout_secs: u32,
+        call_timeout: Duration,
+    ) -> io::Result<kiri_proto::RestoreExecuteReportOwned>;
+}
+
+/// Production agent for restore execution: the VM/host link.
+pub struct VmRestoreExecuteAgent(pub Arc<VmLink>);
+
+impl RestoreExecuteAgent for VmRestoreExecuteAgent {
+    fn execute(
+        &self,
+        attempt_id: &str,
+        timeout_secs: u32,
+        call_timeout: Duration,
+    ) -> io::Result<kiri_proto::RestoreExecuteReportOwned> {
+        self.0.restore_execute(attempt_id, timeout_secs, call_timeout)
+    }
+}
+
+/// Executes one already-prepared restore attempt in the agent.
+/// The attempt must have been produced by
+/// [`prepare_checkpoint_restore`] (which held the artifact lease
+/// until its staged copies were verified); execution re-verifies
+/// nothing about the artifact — it drives the agent's CRIU
+/// transaction to adoption or proven cleanup. Bounded by the
+/// caller's timeout plus a reply grace.
+pub fn execute_prepared_restore(
+    agent: &dyn RestoreExecuteAgent,
+    attempt_id: &str,
+    timeout: Duration,
+) -> io::Result<kiri_proto::RestoreExecuteReportOwned> {
+    let timeout_secs = timeout.as_secs().clamp(1, 3600) as u32;
+    agent.execute(
+        attempt_id,
+        timeout_secs,
+        Duration::from_secs(u64::from(timeout_secs)) + CALL_GRACE,
+    )
+}
+
 fn ns_code(ownership: NamespaceOwnership) -> u8 {
     match ownership {
         NamespaceOwnership::Own => restore_prep::NS_OWN,
@@ -252,6 +299,17 @@ fn proto_limits(m: &CheckpointManifestV2) -> Limits {
     }
 }
 
+/// The recorded CRIU external label of one managed `/etc`
+/// resource ("" when the validated manifest records none; the
+/// agent's restore path rejects empty labels fail-closed).
+fn ext_label(m: &CheckpointManifestV2, kind: ResourceKind) -> String {
+    m.resources
+        .iter()
+        .find(|r| r.kind == kind)
+        .and_then(|r| r.criu_label.clone())
+        .unwrap_or_default()
+}
+
 /// Builds the bounded descriptor from a validated, eligible v2
 /// manifest. Pure: no I/O. Fails only on internal inconsistency
 /// (missing `/etc` payloads — structural validation already
@@ -357,6 +415,32 @@ fn descriptor_from_manifest(
             etc_of(ResourceKind::EtcResolvConf)?,
         ],
         layer_digests: m.image.layers.iter().map(|l| l.digest.clone()).collect(),
+        // Protocol 20 (M2.20): recorded security values + external
+        // labels + required capabilities, from the validated
+        // manifest only (never a live host fact).
+        sec_uid: m.security.uid,
+        sec_gid: m.security.gid,
+        sec_groups: m.security.supplementary_gids.clone(),
+        sec_cap_eff: m.security.cap_effective,
+        sec_cap_prm: m.security.cap_permitted,
+        sec_cap_inh: m.security.cap_inheritable,
+        sec_cap_bnd: m.security.cap_bounding,
+        sec_cap_amb: m.security.cap_ambient,
+        sec_no_new_privs: m.security.no_new_privs,
+        sec_seccomp_mode: m.security.seccomp_mode.map(|mode| match mode {
+            super::checkpoint::SeccompMode::Disabled => checkpoint_sec::SECCOMP_DISABLED,
+            super::checkpoint::SeccompMode::Strict => checkpoint_sec::SECCOMP_STRICT,
+            super::checkpoint::SeccompMode::Filter => checkpoint_sec::SECCOMP_FILTER,
+        }),
+        sec_seccomp_filters: m.security.seccomp_filter_count,
+        apparmor_label: m.security.apparmor_label.clone(),
+        selinux_label: m.security.selinux_label.clone(),
+        ext_labels: [
+            ext_label(m, ResourceKind::EtcHostname),
+            ext_label(m, ResourceKind::EtcHosts),
+            ext_label(m, ResourceKind::EtcResolvConf),
+        ],
+        required_criu_caps: m.required_criu_restore_capabilities.clone(),
     })
 }
 

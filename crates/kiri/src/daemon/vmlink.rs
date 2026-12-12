@@ -52,6 +52,7 @@ pub enum Reply {
     CheckpointFile(Vec<u8>),
     RestorePrepare(kiri_proto::RestorePrepareReportOwned),
     RestorePrepareDiscard(kiri_proto::RestorePrepareDiscardReportOwned),
+    RestoreExecute(kiri_proto::RestoreExecuteReportOwned),
     Error(String),
 }
 
@@ -524,6 +525,9 @@ impl Channel {
                         }
                         Ok(Msg::RestorePrepareDiscardReport(report)) => {
                             Reply::RestorePrepareDiscard(report.to_owned())
+                        }
+                        Ok(Msg::RestoreExecuteReport(report)) => {
+                            Reply::RestoreExecute(report.to_owned())
                         }
                         Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
                         Ok(other) => {
@@ -1416,6 +1420,32 @@ impl VmLink {
             Reply::RestorePrepareDiscard(report) => Ok(report),
             other => Err(io::Error::other(format!(
                 "expected RestorePrepareDiscardReport, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Executes one prepared restore in the agent (M2.20,
+    /// agent-internal: no Engine identity, persistence or public
+    /// API is created here — that is M2.21). The agent answers
+    /// when the restore transaction commits or fails; its output
+    /// and exit frames for the adopted container flow as usual
+    /// in the meantime.
+    pub fn restore_execute(
+        &self,
+        attempt_id: &str,
+        timeout_secs: u32,
+        call_timeout: std::time::Duration,
+    ) -> io::Result<kiri_proto::RestoreExecuteReportOwned> {
+        match self.call_timeout(call_timeout, |o| {
+            Msg::RestoreExecuteQuery {
+                attempt_id,
+                timeout_secs,
+            }
+            .encode(o)
+        })? {
+            Reply::RestoreExecute(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected RestoreExecuteReport, got {other:?}"
             ))),
         }
     }

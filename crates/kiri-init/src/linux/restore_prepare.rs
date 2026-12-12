@@ -349,6 +349,36 @@ fn validate_descriptor(r: &RestorePrepareRequestOwned) -> Result<(), PrepFail> {
             ));
         }
     }
+    // Protocol 20 (M2.20): the three `/etc` CRIU labels must be
+    // present identifier-shaped tokens (they become CRIU
+    // `mnt[<label>]:<agent-chosen path>` mappings — an empty or
+    // path-shaped label can never produce a safe request), and
+    // required-capability tokens must be identifier-shaped.
+    let label_ok = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'[' | b']'))
+    };
+    if !r.ext_labels.iter().all(|l| label_ok(l)) {
+        return Err(PrepFail::corrupt(
+            stage,
+            "an /etc CRIU external label is missing or malformed",
+        ));
+    }
+    if r.required_criu_caps.len() > 32
+        || r.required_criu_caps.iter().any(|c| {
+            c.is_empty()
+                || c.len() > 64
+                || !c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return Err(PrepFail::corrupt(
+            stage,
+            "required CRIU capability token malformed",
+        ));
+    }
     if let Some(reason) = recompute_ineligible(r) {
         let mut fail = PrepFail::new(
             restore_prep::ERR_INELIGIBLE,
@@ -540,16 +570,91 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
 }
 
 // Fields are held for ownership (closing on rollback); the writer
-// ends stay with the agent until M2.20 hands them to CRIU.
-#[allow(dead_code)]
+// ends stay with the agent until M2.20 hands them to CRIU. Read ends
+// become `Option` so adoption can move them into the restored
+// `Process` while the prepared record keeps the write ends.
 struct Pipes {
     stdin: Option<OwnedFd>,
-    stdout_read: OwnedFd,
+    stdout_read: Option<OwnedFd>,
     stdout_write: OwnedFd,
-    stderr_read: OwnedFd,
+    stderr_read: Option<OwnedFd>,
     stderr_write: OwnedFd,
     stdout_inode: u64,
     stderr_inode: u64,
+}
+
+/// Restore facts an adopted process needs (M2.20), captured from the
+/// validated descriptor at preparation time: the recorded security
+/// values adoption verifies exactly, the original pipe identities
+/// CRIU `inherit_fd` keys are built from, the `/etc` external
+/// labels, the artifact's required CRIU capabilities, and the
+/// file-lock state. No spec secrets (argv/env) travel here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreFacts {
+    pub sec_uid: Option<u32>,
+    pub sec_gid: Option<u32>,
+    pub sec_groups: Option<Vec<u32>>,
+    pub sec_cap_eff: Option<u64>,
+    pub sec_cap_prm: Option<u64>,
+    pub sec_cap_inh: Option<u64>,
+    pub sec_cap_bnd: Option<u64>,
+    pub sec_cap_amb: Option<u64>,
+    pub sec_no_new_privs: Option<bool>,
+    pub sec_seccomp_mode: Option<u8>,
+    pub sec_seccomp_filters: Option<u32>,
+    pub apparmor_label: Option<String>,
+    pub selinux_label: Option<String>,
+    pub stdout_pipe_inode: u64,
+    pub stderr_pipe_inode: u64,
+    pub stdin_kind: u8,
+    pub stdin_pipe_inode: u64,
+    pub file_locks: u8,
+    pub ext_labels: [String; 3],
+    pub required_criu_caps: Vec<String>,
+    pub limits: Limits,
+}
+
+impl RestoreFacts {
+    fn from_request(r: &RestorePrepareRequestOwned) -> Self {
+        RestoreFacts {
+            sec_uid: r.sec_uid,
+            sec_gid: r.sec_gid,
+            sec_groups: r.sec_groups.clone(),
+            sec_cap_eff: r.sec_cap_eff,
+            sec_cap_prm: r.sec_cap_prm,
+            sec_cap_inh: r.sec_cap_inh,
+            sec_cap_bnd: r.sec_cap_bnd,
+            sec_cap_amb: r.sec_cap_amb,
+            sec_no_new_privs: r.sec_no_new_privs,
+            sec_seccomp_mode: r.sec_seccomp_mode,
+            sec_seccomp_filters: r.sec_seccomp_filters,
+            apparmor_label: r.apparmor_label.clone(),
+            selinux_label: r.selinux_label.clone(),
+            stdout_pipe_inode: r.stdout_pipe_inode,
+            stderr_pipe_inode: r.stderr_pipe_inode,
+            stdin_kind: r.stdin_kind,
+            stdin_pipe_inode: r.stdin_pipe_inode,
+            file_locks: r.file_locks,
+            ext_labels: r.ext_labels.clone(),
+            required_criu_caps: r.required_criu_caps.clone(),
+            limits: r.limits,
+        }
+    }
+}
+
+/// A `/dev/null` descriptor used as a placeholder after the real
+/// pipe write ends are closed (see `close_write_ends`).
+fn null_fd() -> OwnedFd {
+    match fs::OpenOptions::new().read(true).open("/dev/null") {
+        Ok(f) => f.into(),
+        Err(_) => {
+            // SAFETY: dup of stdin/stdout whatever it is; only used
+            // as a never-written placeholder.
+            let raw = unsafe { libc::dup(0) };
+            // SAFETY: fresh dup (or fd 0 fallback).
+            unsafe { OwnedFd::from_raw_fd(if raw >= 0 { raw } else { 0 }) }
+        }
+    }
 }
 
 fn make_pipe() -> io::Result<(OwnedFd, OwnedFd, u64)> {
@@ -574,11 +679,15 @@ fn make_pipe() -> io::Result<(OwnedFd, OwnedFd, u64)> {
 /// A prepared (unstarted) restore attempt owned by the agent.
 /// Identity fields are provenance for the daemon/M2.20 adoption;
 /// the owned resources below are released by rollback/Drop.
-#[allow(dead_code)]
 pub struct PreparedRestore {
     pub attempt_id: String,
     pub checkpoint_id: String,
     pub new_container_id: String,
+    /// Descriptor facts for restore execution/adoption (M2.20).
+    pub facts: RestoreFacts,
+    /// Set once the restored process has been adopted: rollback
+    /// becomes a no-op (the `Process` teardown owns base/cgroup/etc).
+    committed: bool,
     staging_dir: PathBuf,
     base_dir: PathBuf,
     etc_dir: Option<PathBuf>,
@@ -623,10 +732,137 @@ impl Default for Tx {
 }
 
 impl PreparedRestore {
+    pub fn staging_dir(&self) -> &Path {
+        &self.staging_dir
+    }
+
+    /// Staged CRIU image directory (CRIU `images_dir`).
+    pub fn criu_images_dir(&self) -> PathBuf {
+        self.staging_dir.join("criu")
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    /// Prepared overlay rootfs (CRIU `root`).
+    pub fn rootfs_path(&self) -> PathBuf {
+        self.base_dir.join("rootfs")
+    }
+
+    pub fn cgroup_path(&self) -> Option<&Path> {
+        self.cgroup_path.as_deref()
+    }
+
+    pub fn cgroup_root(&self) -> &Path {
+        &self.cgroup_root
+    }
+
+    pub fn cgroup_name(&self) -> &str {
+        &self.cgroup_name
+    }
+
+    pub fn etc_dir(&self) -> Option<&Path> {
+        self.etc_dir.as_deref()
+    }
+
+    /// The staged `/etc` payload for CRIU external mapping `i`
+    /// (0=hostname, 1=hosts, 2=resolv.conf), in descriptor order.
+    pub fn etc_path(&self, i: usize) -> Option<PathBuf> {
+        self.etc_dir.as_ref().map(|d| d.join(ETC_NAMES[i]))
+    }
+
+    /// Fresh pipe inodes prepared for this attempt.
+    pub fn pipe_inodes(&self) -> (u64, u64) {
+        match &self.pipes {
+            Some(p) => (p.stdout_inode, p.stderr_inode),
+            None => (0, 0),
+        }
+    }
+
+    /// Takes the pipe read ends for the adopted `Process`, leaving
+    /// the write ends (destined for CRIU `inherit_fd`) with this
+    /// record until CRIU has exited. Returns `None` if already taken.
+    pub fn take_read_ends(&mut self) -> Option<(OwnedFd, OwnedFd)> {
+        let p = self.pipes.as_mut()?;
+        Some((p.stdout_read.take()?, p.stderr_read.take()?))
+    }
+
+    /// Takes the prepared stdin descriptor (`/dev/null` for the
+    /// dev_null kind, `None` for closed).
+    pub fn take_stdin(&mut self) -> Option<OwnedFd> {
+        self.pipes.as_mut().and_then(|p| p.stdin.take())
+    }
+
+    /// Duplicates of the pipe write ends for CRIU `inherit_fd`
+    /// passing through the guardian (the originals stay here until
+    /// CRIU exits, so EOF semantics stay agent-owned).
+    pub fn dup_write_ends(&self) -> io::Result<(OwnedFd, OwnedFd)> {
+        let p = self.pipes.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "pipes already taken"))?;
+        let dup = |fd: &OwnedFd| -> io::Result<OwnedFd> {
+            // SAFETY: dup of a live descriptor.
+            let raw = unsafe { libc::dup(fd.as_raw_fd()) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fresh dup.
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        };
+        Ok((dup(&p.stdout_write)?, dup(&p.stderr_write)?))
+    }
+
+    /// Closes the agent's pipe write ends. Called only after CRIU
+    /// has exited (success commit or proven-dead failure), so the
+    /// adopted process's pipes reach EOF when it exits.
+    pub fn close_write_ends(&mut self) {
+        if let Some(p) = &mut self.pipes {
+            // Replace with /dev/null placeholders is overkill: drop
+            // by taking through a sentinel dup is avoided by simply
+            // closing via raw fd and forgetting the OwnedFds.
+            let stdout = std::mem::replace(&mut p.stdout_write, null_fd());
+            let stderr = std::mem::replace(&mut p.stderr_write, null_fd());
+            drop(stdout);
+            drop(stderr);
+        }
+    }
+
+    /// The guardian handle, as a mutable trait object for the
+    /// restore executor's spawn/abort/disarm steps.
+    pub fn guardian_mut(&mut self) -> Option<&mut (dyn GuardianHandle + 'static)> {
+        self.guardian.as_deref_mut()
+    }
+
+    /// Marks the attempt adopted: the restored `Process` now owns
+    /// base/cgroup/etc teardown, and this record's rollback must
+    /// not release them. The staging tree (images only) is removed
+    /// here; remaining fds (write ends, cgroup fd) are closed by
+    /// the caller beforehand.
+    pub fn mark_committed(mut self) {
+        self.committed = true;
+        self.guardian.take();
+        self.pipes.take();
+        self.cgroup_fd.take();
+        self.cgroup_path.take();
+        self.etc_dir.take();
+        self.mounted = false;
+        let staging = std::mem::replace(&mut self.staging_dir, PathBuf::new());
+        if !staging.as_os_str().is_empty() {
+            let _ = super::rmtree::remove_tree(&staging);
+        }
+        // Drop at scope end runs rollback, which is a no-op for a
+        // committed record (`committed` guard above).
+    }
+
     /// Rolls back in reverse dependency order. Idempotent: every
     /// field is taken, so a second call is a no-op success.
     /// Returns true when cleanup is degraded (something remains).
     fn rollback(&mut self) -> bool {
+        if self.committed {
+            // Adopted: the Process teardown owns these now.
+            self.pipes.take();
+            self.cgroup_fd.take();
+            return false;
+        }
         let mut degraded = false;
         if let Some(mut g) = self.guardian.take() {
             if g.abort().is_err() {
@@ -1218,9 +1454,9 @@ pub fn prepare(
         };
         tx.pipes = Some(Pipes {
             stdin: stdin_fd,
-            stdout_read,
+            stdout_read: Some(stdout_read),
             stdout_write,
-            stderr_read,
+            stderr_read: Some(stderr_read),
             stderr_write,
             stdout_inode,
             stderr_inode,
@@ -1263,6 +1499,8 @@ pub fn prepare(
                 attempt_id: req.attempt_id.clone(),
                 checkpoint_id: req.checkpoint_id.clone(),
                 new_container_id: req.new_container_id.clone(),
+                facts: RestoreFacts::from_request(req),
+                committed: false,
                 staging_dir: tx.staging_dir.take().expect("staging recorded"),
                 base_dir: tx.base_dir.take().expect("base recorded"),
                 etc_dir: tx.etc_dir.take(),
@@ -1668,6 +1906,25 @@ mod tests {
                 },
             ],
             layer_digests: vec![LAYER.into()],
+            sec_uid: Some(0),
+            sec_gid: Some(0),
+            sec_groups: Some(vec![]),
+            sec_cap_eff: Some(0x800001fb),
+            sec_cap_prm: Some(0x800001fb),
+            sec_cap_inh: Some(0x800001fb),
+            sec_cap_bnd: Some(0x800001fb),
+            sec_cap_amb: Some(0),
+            sec_no_new_privs: Some(true),
+            sec_seccomp_mode: Some(checkpoint_sec::SECCOMP_FILTER),
+            sec_seccomp_filters: Some(1),
+            apparmor_label: Some("kiri-default (enforce)".into()),
+            selinux_label: Some(String::new()),
+            ext_labels: ["hostname".into(), "hosts".into(), "resolvconf".into()],
+            required_criu_caps: vec![
+                "swrk-restore-sibling".into(),
+                "inherit-fd".into(),
+                "external-mounts".into(),
+            ],
         }
     }
 
@@ -1761,9 +2018,9 @@ mod tests {
             use std::os::unix::io::AsRawFd as _;
             let pipes = prepared.pipes.as_ref().expect("pipes");
             for fd in [
-                pipes.stdout_read.as_raw_fd(),
+                pipes.stdout_read.as_ref().expect("read end").as_raw_fd(),
                 pipes.stdout_write.as_raw_fd(),
-                pipes.stderr_read.as_raw_fd(),
+                pipes.stderr_read.as_ref().expect("read end").as_raw_fd(),
                 pipes.stderr_write.as_raw_fd(),
             ] {
                 // SAFETY: fcntl on our own descriptors.
