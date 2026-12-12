@@ -2,6 +2,7 @@ mod agent;
 mod apparmor;
 mod cgroup;
 mod container;
+mod criu;
 mod devices;
 mod devsync;
 mod disk;

@@ -91,8 +91,17 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// `ContainerStats` (see [`avail`]): an older agent's stat frames carry no
 /// mask, and decoding one must not be read as "every measurement available",
 /// so the mask defaults to 0 and an older agent is refused at the handshake
-/// anyway.
-pub const PROTOCOL: u16 = 15;
+/// anyway. 16 added `CriuProbeQuery`/`CriuProbeReport`: a request the
+/// host only sends when a checkpoint capability probe is asked for,
+/// answered by the agent running the bounded prober in its own
+/// kernel (the one that owns the container processes); an older
+/// agent's "unexpected" error would be taken as the next request's
+/// reply, hence the bump.
+pub const PROTOCOL: u16 = 16;
+
+/// Most warning lines a `CriuProbeReport` may carry (probe output is
+/// bounded at the source; decoding enforces the same bound).
+pub const MAX_CRIU_PROBE_WARNINGS: usize = 8;
 
 /// Most names a `DnsRename` may carry: a name, its aliases and a hostname.
 pub const MAX_DNS_NAMES: usize = 256;
@@ -441,6 +450,16 @@ pub enum Msg<'a> {
     TrimDisk,
     /// Guest → host: bytes discarded by `FITRIM`, plus updated `statvfs` usage.
     DiskTrimmed { trimmed: u64, in_use: u64, capacity: u64 },
+    /// Host → guest: run the bounded, read-only CRIU capability probe
+    /// in the agent's kernel (the kernel that owns the container
+    /// processes, in the VM guest and as a Linux host process alike).
+    /// Answered by `CriuProbeReport` or `Error`; an older agent
+    /// answers `Error` (protocol 16 refuses the handshake anyway).
+    CriuProbeQuery,
+    /// Guest → host: the probe's structured report (see
+    /// [`CriuProbeReport`]). Facts only — the host applies the CRIU
+    /// version floor and required-capability policy.
+    CriuProbeReport(CriuProbeReport<'a>),
     /// Host → guest: release a container started with [`run_flags::HOLD_EXEC`]
     /// to exec its program once secondary networks are attached. Answered by
     /// `Ack` or `Error`.
@@ -669,6 +688,113 @@ pub struct ExecSpec<'a> {
     pub caps: u64,
     /// The container's `HostOpts` lines; an exec uses `rlimit` and `group`.
     pub opts: StrList<'a>,
+}
+
+/// CRIU probe outcome codes (the `state` of a [`CriuProbeReport`]).
+/// The agent classifies what it ran; the host additionally applies
+/// the checkpoint CRIU version floor and required-capability policy
+/// when it consumes a report, so `Ready` from an agent whose version
+/// is below the floor is downgraded host-side, never trusted blindly.
+pub mod criu_probe_state {
+    /// Version parsed, `criu check` passed, advertised capabilities seen.
+    pub const READY: u8 = 1;
+    /// No trusted CRIU executable exists in the agent's kernel.
+    pub const NOT_INSTALLED: u8 = 2;
+    /// Parsed version is below the host's security floor.
+    pub const VERSION_TOO_OLD: u8 = 3;
+    /// `criu check` ran and failed (kernel prerequisites unmet).
+    pub const KERNEL_CHECK_FAILED: u8 = 4;
+    /// A required build capability could not be established.
+    pub const CAPABILITY_MISSING: u8 = 5;
+    /// The probe was refused for lack of permission.
+    pub const PERMISSION_DENIED: u8 = 6;
+    /// A probe command exceeded its bounded timeout (and was killed/reaped).
+    pub const TIMED_OUT: u8 = 7;
+    /// Probe output did not parse (e.g. no version triple).
+    pub const INVALID_OUTPUT: u8 = 8;
+    /// A probe command failed to execute or exited unexpectedly.
+    pub const EXECUTION_ERROR: u8 = 9;
+    /// CRIU cannot be probed in this agent's environment at all.
+    pub const UNSUPPORTED_PLATFORM: u8 = 10;
+}
+
+/// CRIU probe fact flags (the `flags` of a [`CriuProbeReport`]). A set
+/// flag means the agent *established* the fact in its kernel; an
+/// absent flag means not established (failed, unprobed, or unknown) —
+/// consumers must fail closed on required facts, never read absence
+/// as support.
+pub mod criu_probe_flags {
+    /// `criu check` passed.
+    pub const CHECK_PASSED: u32 = 1 << 0;
+    /// `criu dump --help` advertises `--external` mappings.
+    pub const EXTERNAL_MOUNTS: u32 = 1 << 1;
+    /// `criu restore --help` advertises `--inherit-fd`.
+    pub const INHERIT_FD: u32 = 1 << 2;
+    /// The default (ptrace-seize) dump collection exists in this build.
+    pub const PTRACE_COLLECTION: u32 = 1 << 3;
+    /// `criu dump --help` advertises `--freeze-cgroup`.
+    pub const FREEZE_CGROUP_COLLECTION: u32 = 1 << 4;
+    /// `criu check` passed, which validates the checkpoint/restore
+    /// kernel features it tests (modelled as this kernel fact).
+    pub const KERNEL_CHECKPOINT_RESTORE: u32 = 1 << 5;
+    /// A cgroup v2 hierarchy is present (`cgroup.controllers` exists).
+    pub const CGROUP_V2: u32 = 1 << 6;
+    /// The build advertises libnftables support (optional feature:
+    /// absence is a warning, never a capability proof either way).
+    pub const LIBNFTABLES: u32 = 1 << 7;
+}
+
+/// One CRIU capability probe report, borrowed form (decoded frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CriuProbeReport<'a> {
+    /// One of [`criu_probe_state`].
+    pub state: u8,
+    /// Parsed version triple; meaningful only with `has_version`.
+    pub version: [u32; 3],
+    pub has_version: bool,
+    /// Established facts, [`criu_probe_flags`].
+    pub flags: u32,
+    /// `uname -r` of the agent's kernel (bounded by the sender).
+    pub kernel_release: &'a str,
+    /// Machine architecture of the agent (`x86_64`, `aarch64`, …).
+    pub architecture: &'a str,
+    /// Bounded warning lines from the probe commands (sanitized).
+    pub warnings: StrList<'a>,
+    /// One bounded human-readable detail line (sanitized).
+    pub detail: &'a str,
+}
+
+impl CriuProbeReport<'_> {
+    /// Copies this borrowed report into owned storage (the form
+    /// long-lived consumers keep after the frame buffer is reused).
+    pub fn to_owned(&self) -> CriuProbeReportOwned {
+        CriuProbeReportOwned {
+            state: self.state,
+            version: self.version,
+            has_version: self.has_version,
+            flags: self.flags,
+            kernel_release: String::from(self.kernel_release),
+            architecture: String::from(self.architecture),
+            warnings: self.warnings.iter().map(String::from).collect(),
+            detail: String::from(self.detail),
+        }
+    }
+}
+
+/// Owned [`CriuProbeReport`]: what the agent builds and what the
+/// host keeps after decoding. Strings are bounded by construction
+/// at the producer and re-bounded at decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CriuProbeReportOwned {
+    pub state: u8,
+    /// `[major, minor, patch]` when `has_version`.
+    pub version: [u32; 3],
+    pub has_version: bool,
+    pub flags: u32,
+    pub kernel_release: String,
+    pub architecture: String,
+    pub warnings: Vec<String>,
+    pub detail: String,
 }
 
 /// Live guest resource use.
@@ -1284,6 +1410,8 @@ pub mod kind {
     pub const TRIM_DISK: u16 = 87;
     pub const DISK_TRIMMED: u16 = 88;
     pub const START_EXEC: u16 = 89;
+    pub const CRIU_PROBE_QUERY: u16 = 90;
+    pub const CRIU_PROBE_REPORT: u16 = 91;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1402,6 +1530,52 @@ pub fn encode_dns_rename<S: AsRef<str>>(out: &mut Vec<u8>, id: &str, bridge: &st
 }
 
 /// Encodes a `Usage` reply from the sender's lines.
+fn put_criu_probe_report(
+    out: &mut Vec<u8>,
+    state: u8,
+    version: [u32; 3],
+    has_version: bool,
+    flags: u32,
+    kernel_release: &str,
+    architecture: &str,
+    warnings_count: u32,
+    warnings_raw: &[u8],
+    detail: &str,
+) {
+    out.push(state);
+    out.push(u8::from(has_version));
+    for component in version {
+        put_u32(out, component);
+    }
+    put_u32(out, flags);
+    put_str(out, kernel_release);
+    put_str(out, architecture);
+    put_u32(out, warnings_count);
+    out.extend_from_slice(warnings_raw);
+    put_str(out, detail);
+}
+
+/// Encodes an owned [`CriuProbeReportOwned`] as one
+/// `CriuProbeReport` frame (the agent's side of the probe).
+pub fn encode_criu_probe_report(out: &mut Vec<u8>, report: &CriuProbeReportOwned) {
+    let mut warnings_raw = Vec::new();
+    StrList::put(&mut warnings_raw, &report.warnings);
+    frame(out, kind::CRIU_PROBE_REPORT, |o| {
+        put_criu_probe_report(
+            o,
+            report.state,
+            report.version,
+            report.has_version,
+            report.flags,
+            &report.kernel_release,
+            &report.architecture,
+            report.warnings.len() as u32,
+            &warnings_raw[4..],
+            &report.detail,
+        )
+    });
+}
+
 pub fn encode_usage<S: AsRef<str>>(out: &mut Vec<u8>, lines: &[S]) {
     frame(out, kind::USAGE, |out| StrList::put_capped(out, lines, MAX_BODY));
 }
@@ -1722,6 +1896,21 @@ impl Msg<'_> {
                 put_u64(o, trimmed);
                 put_u64(o, in_use);
                 put_u64(o, capacity);
+            }),
+            Msg::CriuProbeQuery => frame(out, kind::CRIU_PROBE_QUERY, |_| {}),
+            Msg::CriuProbeReport(r) => frame(out, kind::CRIU_PROBE_REPORT, |o| {
+                put_criu_probe_report(
+                    o,
+                    r.state,
+                    r.version,
+                    r.has_version,
+                    r.flags,
+                    r.kernel_release,
+                    r.architecture,
+                    r.warnings.count,
+                    r.warnings.raw,
+                    r.detail,
+                )
             }),
             Msg::StartExec { id } => frame(out, kind::START_EXEC, |o| put_str(o, id)),
             Msg::Listening(lines) => frame(out, kind::LISTENING, |o| {
@@ -2045,6 +2234,36 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::DISK_USAGE => Msg::DiskUsage { in_use: r.u64()?, capacity: r.u64()? },
         kind::TRIM_DISK => Msg::TrimDisk,
         kind::DISK_TRIMMED => Msg::DiskTrimmed { trimmed: r.u64()?, in_use: r.u64()?, capacity: r.u64()? },
+        kind::CRIU_PROBE_QUERY => Msg::CriuProbeQuery,
+        kind::CRIU_PROBE_REPORT => {
+            let state = r.u8()?;
+            let has_version = r.u8()? != 0;
+            let version = [r.u32()?, r.u32()?, r.u32()?];
+            let flags = r.u32()?;
+            let kernel_release = r.str()?;
+            let architecture = r.str()?;
+            let warnings = r.list()?;
+            let detail = r.str()?;
+            // Producer bounds, re-enforced: a hostile peer cannot
+            // smuggle unbounded strings through a probe report.
+            if kernel_release.len() > 128
+                || architecture.len() > 64
+                || detail.len() > 512
+                || warnings.count as usize > MAX_CRIU_PROBE_WARNINGS
+            {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::CriuProbeReport(CriuProbeReport {
+                state,
+                version,
+                has_version,
+                flags,
+                kernel_release,
+                architecture,
+                warnings,
+                detail,
+            })
+        }
         kind::START_EXEC => Msg::StartExec { id: r.str()? },
         kind::NET_ATTACH => Msg::NetAttach {
             id: r.str()?,
@@ -2169,6 +2388,52 @@ mod tests {
                 agent: PROTOCOL + 1
             })
         );
+    }
+
+    #[test]
+    fn criu_probe_report_round_trips_and_bounds() {
+        // The owned encoder (agent side) and the borrowed decoder
+        // (host side) agree field-for-field, warnings included.
+        let owned = CriuProbeReportOwned {
+            state: criu_probe_state::READY,
+            version: [4, 3, 1],
+            has_version: true,
+            flags: criu_probe_flags::CHECK_PASSED
+                | criu_probe_flags::EXTERNAL_MOUNTS
+                | criu_probe_flags::INHERIT_FD
+                | criu_probe_flags::CGROUP_V2,
+            kernel_release: "6.8.0-147-generic".to_string(),
+            architecture: "x86_64".to_string(),
+            warnings: vec!["CRIU was built without libnftables support".to_string()],
+            detail: "criu check passed".to_string(),
+        };
+        let mut buf = Vec::new();
+        encode_criu_probe_report(&mut buf, &owned);
+        let decoded = decode(&buf).unwrap();
+        let Msg::CriuProbeReport(report) = decoded else {
+            panic!("expected CriuProbeReport, got {decoded:?}");
+        };
+        assert_eq!(report.to_owned(), owned);
+        // The query is an empty frame.
+        round(Msg::CriuProbeQuery);
+        // An over-long detail is refused at decode, not truncated silently.
+        let mut bad = owned.clone();
+        bad.detail = "x".repeat(513);
+        let mut buf = Vec::new();
+        encode_criu_probe_report(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        // More warnings than the bound is refused too.
+        let mut bad = owned;
+        bad.warnings = (0..(MAX_CRIU_PROBE_WARNINGS + 1))
+            .map(|n| format!("warning {n}"))
+            .collect();
+        let mut buf = Vec::new();
+        encode_criu_probe_report(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        // Protocol 16 is current: a pre-probe (15) agent is refused at
+        // the handshake, and its unknown kinds never reach a caller.
+        assert_eq!(PROTOCOL, 16);
+        assert!(check_protocol(15).is_err());
     }
 
     #[test]

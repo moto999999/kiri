@@ -500,6 +500,14 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     }
                     return Ok(());
                 }
+                // Bounded read-only CRIU probe in this kernel (the one
+                // owning the container processes). It runs inline on
+                // the agent loop with 10s-per-command bounds — a rare,
+                // host-asked-for diagnostic, never on the hot path.
+                Ok(Msg::CriuProbeQuery) => {
+                    let report = super::criu::probe();
+                    kiri_proto::encode_criu_probe_report(&mut out, &report)
+                }
                 Ok(Msg::StatsRequest) => {
                     let (mem_total_kib, mem_available_kib, mem_balloon_kib, mem_committed_kib) = meminfo_full();
                     let agent_rss_kib = self_rss_kib();

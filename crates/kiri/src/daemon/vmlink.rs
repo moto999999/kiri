@@ -46,6 +46,7 @@ pub enum Reply {
         in_use: u64,
         capacity: u64,
     },
+    CriuProbe(kiri_proto::CriuProbeReportOwned),
     Error(String),
 }
 
@@ -505,6 +506,7 @@ impl Channel {
                             in_use,
                             capacity,
                         },
+                        Ok(Msg::CriuProbeReport(report)) => Reply::CriuProbe(report.to_owned()),
                         Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
                         Ok(other) => {
                             Reply::Error(format!("unexpected message from guest: {other:?}"))
@@ -1257,6 +1259,20 @@ impl VmLink {
         match self.call(|o| Msg::StatsRequest.encode(o), None)? {
             Reply::Stats(s) => Ok(s),
             other => Err(io::Error::other(format!("expected Stats, got {other:?}"))),
+        }
+    }
+
+    /// Asks the agent to run its bounded, read-only CRIU capability
+    /// probe in the kernel that owns the container processes (the
+    /// VM guest, or the Linux host for a host-process agent). A long
+    /// call: the probe's per-command timeouts bound it, and it is
+    /// never cached — every answer is probed afresh.
+    pub fn criu_probe(&self) -> io::Result<kiri_proto::CriuProbeReportOwned> {
+        match self.call_long(|o| Msg::CriuProbeQuery.encode(o), None)? {
+            Reply::CriuProbe(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected CriuProbeReport, got {other:?}"
+            ))),
         }
     }
 
