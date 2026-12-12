@@ -1,0 +1,1276 @@
+//! Forensic `CheckpointContainer` capture orchestration (M2.15).
+//!
+//! The daemon half of the capture transaction (the agent half is
+//! `kiri-init`'s `linux/checkpoint.rs`): probe CRIU readiness, acquire
+//! the M2.14 admission gate, prove eligibility from the gated
+//! snapshot + Engine spec + agent preflight facts, run the agent-side
+//! CRIU capture (which resumes the original tree before replying),
+//! pull the staged payloads chunk-by-chunk into registry staging,
+//! build the v1 manifest, and publish through the existing registry.
+//!
+//! Invariants enforced here:
+//! - the gate is acquired before any session fact is evaluated and
+//!   held until after publication (RAII drop on every path);
+//! - success requires an agent report with `resumed == true` — a
+//!   capture whose resumption is unconfirmed is a fatal `Internal`
+//!   error, never a reported success;
+//! - nothing is published until every staged payload is size- and
+//!   SHA-256-verified; failures before commit discard staging and
+//!   leave no discoverable artifact;
+//! - `parent_synced == false` after the rename is the registry's
+//!   committed state (M2.14 reconciliation): the artifact stands and
+//!   is never deleted by this layer.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kiri_proto::{
+    CheckpointCaptureReportOwned, CheckpointFactsReportOwned, checkpoint_mounts, checkpoint_ns,
+    checkpoint_state, checkpoint_stdio,
+};
+
+use super::checkpoint::{
+    ArtifactState, CaptureInfo, CaptureMode, Checksum, ChecksumAlgorithm, CollectionMechanism,
+    ConsistencyPoint, CriuIdentity, CriuImageSet, FORMAT_VERSION, ImageIdentity, LayerIdentity,
+    NamespaceInventory, NamespaceOwnership, NamespaceRef, PayloadDescriptor, ProcessTreeIdentity,
+    ResourceDescriptor, ResourceDisposition, ResourceKind, RootfsCapabilities, RootfsSnapshot,
+    RuntimeIdentity, SNAPSHOT_FORMAT_UPPER_TAR_V1,
+};
+use super::checkpoint_eligibility::{
+    EligibilityFacts, FactBool, LifecycleFact, MountFact, NsOwnershipFact, ProcessOwnershipFact,
+    SessionPresence, evaluate,
+};
+use super::checkpoint_prober::{CriuProbe, CriuProbeError, probe_via_agent};
+use super::checkpoint_registry::{CheckpointRegistry, RegistryError};
+use crate::daemon::engine::{CheckpointGateError, Engine, Error as EngineError, Spec, random_hex};
+use crate::daemon::vmlink::VmLink;
+use crate::diag;
+
+/// Why a capture did not produce a published artifact. The `kind`
+/// strings are the gRPC-code names the CRI layer maps from (M2.15
+/// slice 3); this module stays tonic-free so it is unit-testable with
+/// fake agents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureError {
+    InvalidArgument(String),
+    NotFound(String),
+    FailedPrecondition(String),
+    AlreadyExists(String),
+    DeadlineExceeded(String),
+    /// Agent link lost or contradictory: resumption may be unconfirmed.
+    Unavailable(String),
+    Internal(String),
+}
+
+impl CaptureError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            CaptureError::InvalidArgument(_) => "InvalidArgument",
+            CaptureError::NotFound(_) => "NotFound",
+            CaptureError::FailedPrecondition(_) => "FailedPrecondition",
+            CaptureError::AlreadyExists(_) => "AlreadyExists",
+            CaptureError::DeadlineExceeded(_) => "DeadlineExceeded",
+            CaptureError::Unavailable(_) => "Unavailable",
+            CaptureError::Internal(_) => "Internal",
+        }
+    }
+}
+
+impl std::fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            CaptureError::InvalidArgument(m)
+            | CaptureError::NotFound(m)
+            | CaptureError::FailedPrecondition(m)
+            | CaptureError::AlreadyExists(m)
+            | CaptureError::DeadlineExceeded(m)
+            | CaptureError::Unavailable(m)
+            | CaptureError::Internal(m) => m,
+        };
+        write!(f, "{message}")
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+/// The agent operations capture needs, behind a trait so tests inject
+/// fakes instead of a VM link. Production wraps [`VmLink`].
+pub trait CheckpointAgent: Send + Sync {
+    fn probe(&self) -> Result<CriuProbe, io::Error>;
+    fn facts(&self, engine_id: &str) -> Result<CheckpointFactsReportOwned, io::Error>;
+    #[allow(clippy::too_many_arguments)]
+    fn capture(
+        &self,
+        checkpoint_id: &str,
+        engine_id: &str,
+        root_pid: u32,
+        root_starttime: u64,
+        timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<CheckpointCaptureReportOwned, io::Error>;
+    fn file_chunk(
+        &self,
+        checkpoint_id: &str,
+        path: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, io::Error>;
+    fn discard(&self, checkpoint_id: &str) -> Result<(), io::Error>;
+}
+
+/// Production agent: the VM link to the agent that owns the processes.
+pub struct VmCheckpointAgent(pub Arc<VmLink>);
+
+impl CheckpointAgent for VmCheckpointAgent {
+    fn probe(&self) -> Result<CriuProbe, io::Error> {
+        probe_via_agent(&self.0).map_err(|e| match e {
+            CriuProbeError::Agent(io) => io,
+        })
+    }
+    fn facts(&self, engine_id: &str) -> Result<CheckpointFactsReportOwned, io::Error> {
+        self.0.checkpoint_facts(engine_id)
+    }
+    fn capture(
+        &self,
+        checkpoint_id: &str,
+        engine_id: &str,
+        root_pid: u32,
+        root_starttime: u64,
+        timeout: Duration,
+        call_timeout: Duration,
+    ) -> Result<CheckpointCaptureReportOwned, io::Error> {
+        self.0.checkpoint_capture(
+            checkpoint_id,
+            engine_id,
+            root_pid,
+            root_starttime,
+            timeout,
+            call_timeout,
+        )
+    }
+    fn file_chunk(
+        &self,
+        checkpoint_id: &str,
+        path: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, io::Error> {
+        self.0.checkpoint_file(checkpoint_id, path, offset, len)
+    }
+    fn discard(&self, checkpoint_id: &str) -> Result<(), io::Error> {
+        self.0.checkpoint_discard(checkpoint_id)
+    }
+}
+
+/// One resolved capture request (CRI resolution already done by the
+/// RPC layer): which container, under the admission gate, with what
+/// overall budget.
+#[derive(Debug, Clone)]
+pub struct CaptureRequest {
+    /// CRI id when the container came through CRI, else `None`
+    /// (standalone forensic capture by Engine id).
+    pub cri_container_id: Option<String>,
+    /// Engine key (id or unique prefix) as resolved by the caller;
+    /// the gate returns the canonical id.
+    pub engine_key: String,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct CaptureOutcome {
+    pub checkpoint_id: String,
+    pub engine_container_id: String,
+    /// The published artifact directory under the registry root.
+    pub artifact_root: PathBuf,
+    pub criu_file_count: u32,
+    pub criu_total_bytes: u64,
+}
+
+fn probe_not_ready(probe: &CriuProbe) -> CaptureError {
+    CaptureError::FailedPrecondition(format!(
+        "CRIU is not ready for checkpoint capture on this host (state {:?}): {}",
+        probe.state, probe.detail
+    ))
+}
+
+fn gate_error(e: CheckpointGateError) -> CaptureError {
+    match e {
+        CheckpointGateError::NotFound(id) => CaptureError::NotFound(id),
+        CheckpointGateError::NotRunning { .. }
+        | CheckpointGateError::AlreadyClosed { .. }
+        | CheckpointGateError::ActiveActivity { .. } => {
+            CaptureError::FailedPrecondition(e.to_string())
+        }
+        CheckpointGateError::GenerationsExhausted => CaptureError::Internal(e.to_string()),
+    }
+}
+
+fn ns_fact(code: u8) -> NsOwnershipFact {
+    match code {
+        checkpoint_ns::OWN => NsOwnershipFact::Own,
+        checkpoint_ns::SHARED => NsOwnershipFact::SharedPause,
+        checkpoint_ns::HOST => NsOwnershipFact::Host,
+        _ => NsOwnershipFact::Unknown,
+    }
+}
+
+fn manifest_ns(code: u8) -> NamespaceOwnership {
+    match code {
+        checkpoint_ns::OWN => NamespaceOwnership::Own,
+        checkpoint_ns::SHARED => NamespaceOwnership::Shared,
+        checkpoint_ns::HOST => NamespaceOwnership::Host,
+        _ => NamespaceOwnership::Unknown,
+    }
+}
+
+fn ns_ref(code: u8) -> NamespaceRef {
+    NamespaceRef {
+        ownership: manifest_ns(code),
+        criu_label: None,
+    }
+}
+
+fn host_opts_have_devices(spec: &Spec) -> bool {
+    let has_entries = |key: &str| {
+        spec.host_opts
+            .get(key)
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| !a.is_empty())
+    };
+    has_entries("Devices") || has_entries("DeviceRequests")
+}
+
+/// Builds the eligibility facts from the gated snapshot (sessions,
+/// lifecycle, admission), the Engine spec, the agent preflight, and
+/// the CRIU probe. Pure aside from those inputs; the evaluator does
+/// the policy.
+fn build_facts(
+    spec: &Spec,
+    facts: &CheckpointFactsReportOwned,
+    probe: &CriuProbe,
+    snapshot: &crate::daemon::engine::CheckpointAdmissionSnapshot,
+) -> EligibilityFacts {
+    let mut pid_ns = ns_fact(facts.ns_codes[0]);
+    if spec.pid_mode == "host" {
+        pid_ns = NsOwnershipFact::Host;
+    } else if spec.pid_mode.starts_with("container:") {
+        pid_ns = NsOwnershipFact::JoinedContainer;
+    }
+    let mut net_ns = ns_fact(facts.ns_codes[1]);
+    if spec.network_mode == "host" {
+        net_ns = NsOwnershipFact::Host;
+    }
+    let tty = spec.tty
+        || facts.tty
+        || facts.stdin_kind == checkpoint_stdio::TTY
+        || facts.stdout_kind == checkpoint_stdio::TTY;
+    let init_supervisor =
+        spec.init == Some(true) || facts.comm == "kiri-init" || facts.comm == "tini";
+    let has_devices = spec.privileged || host_opts_have_devices(spec);
+
+    let mut mounts = Vec::new();
+    let etc = checkpoint_mounts::ETC_HOSTNAME
+        | checkpoint_mounts::ETC_HOSTS
+        | checkpoint_mounts::ETC_RESOLV;
+    if facts.mount_flags & etc == etc {
+        mounts.push(MountFact::KiriManagedEtc);
+    }
+    if facts.mount_flags & checkpoint_mounts::RUNTIME_TMPFS != 0 {
+        mounts.push(MountFact::RuntimeTmpfs);
+    }
+    if facts.mount_flags & checkpoint_mounts::BIND != 0
+        || !spec.mounts.is_empty()
+        || !spec.volumes_from.is_empty()
+    {
+        mounts.push(MountFact::BindMount);
+    }
+    if !spec.volumes.is_empty() || !spec.anon_volumes.is_empty() {
+        mounts.push(MountFact::VolumeMount);
+    }
+    if facts.mount_flags & checkpoint_mounts::UNKNOWN != 0 {
+        mounts.push(MountFact::UnknownMount);
+    }
+    let unknown_resource = facts.mount_flags & checkpoint_mounts::UNKNOWN != 0
+        || facts.mount_flags & checkpoint_mounts::UPPER_SOCKET != 0
+        || facts.mount_flags & checkpoint_mounts::UPPER_MISSING != 0
+        || spec.readonly_rootfs;
+
+    let mut facts_eligibility = EligibilityFacts {
+        lifecycle: LifecycleFact::Unknown,
+        pid_ns,
+        net_ns,
+        ipc_ns: ns_fact(facts.ns_codes[2]),
+        tty: if tty { FactBool::Yes } else { FactBool::No },
+        init_supervisor: if init_supervisor {
+            FactBool::Yes
+        } else {
+            FactBool::No
+        },
+        has_devices: if has_devices {
+            FactBool::Yes
+        } else {
+            FactBool::No
+        },
+        exec_sessions: SessionPresence::Unknown,
+        attach_sessions: SessionPresence::Unknown,
+        process_ownership: if facts.exec_count == 0 && facts.state == checkpoint_state::OK {
+            ProcessOwnershipFact::Complete
+        } else {
+            ProcessOwnershipFact::Incomplete
+        },
+        admission_stable: FactBool::Unknown,
+        mounts,
+        has_unknown_resource: if unknown_resource {
+            FactBool::Yes
+        } else {
+            FactBool::No
+        },
+        criu: probe.to_criu_facts(),
+        kernel: probe.to_kernel_facts(),
+    };
+    facts_eligibility.apply_admission_snapshot(snapshot);
+    facts_eligibility
+}
+
+fn payload_desc(path: &str, size: u64, digest: &str) -> PayloadDescriptor {
+    PayloadDescriptor {
+        path: path.to_string(),
+        size_bytes: size,
+        checksum: Checksum {
+            algorithm: ChecksumAlgorithm::Sha256,
+            digest_hex: digest.to_string(),
+        },
+    }
+}
+
+fn etc_resource(
+    id: &str,
+    kind: ResourceKind,
+    target: &str,
+    label: &str,
+    path: &str,
+    digests: &HashMap<String, (u64, String)>,
+) -> Result<ResourceDescriptor, CaptureError> {
+    let (size, digest) = digests
+        .get(path)
+        .ok_or_else(|| CaptureError::Internal(format!("staged payload {path} missing")))?;
+    Ok(ResourceDescriptor {
+        id: id.to_string(),
+        kind,
+        required: true,
+        disposition: ResourceDisposition::CapturedInArtifact,
+        payload: Some(payload_desc(path, *size, digest)),
+        mount_target: Some(target.to_string()),
+        criu_label: Some(label.to_string()),
+    })
+}
+
+fn build_resources(
+    digests: &HashMap<String, (u64, String)>,
+    facts: &CheckpointFactsReportOwned,
+) -> Result<Vec<ResourceDescriptor>, CaptureError> {
+    let mut resources = vec![
+        etc_resource(
+            "etc-hostname",
+            ResourceKind::EtcHostname,
+            "/etc/hostname",
+            "hostname",
+            "external/etc-hostname",
+            digests,
+        )?,
+        etc_resource(
+            "etc-hosts",
+            ResourceKind::EtcHosts,
+            "/etc/hosts",
+            "hosts",
+            "external/etc-hosts",
+            digests,
+        )?,
+        etc_resource(
+            "etc-resolv-conf",
+            ResourceKind::EtcResolvConf,
+            "/etc/resolv.conf",
+            "resolvconf",
+            "external/etc-resolv.conf",
+            digests,
+        )?,
+    ];
+    let recreated = |id: &'static str, kind: ResourceKind, required: bool| ResourceDescriptor {
+        id: id.to_string(),
+        kind,
+        required,
+        disposition: ResourceDisposition::RecreatedByRuntime,
+        payload: None,
+        mount_target: None,
+        criu_label: None,
+    };
+    if facts.stdout_kind == checkpoint_stdio::PIPE {
+        resources.push(recreated("stdout-pipe", ResourceKind::StdoutPipe, true));
+    }
+    if facts.stderr_kind == checkpoint_stdio::PIPE {
+        resources.push(recreated("stderr-pipe", ResourceKind::StderrPipe, true));
+    }
+    if facts.stdin_kind == checkpoint_stdio::PIPE {
+        resources.push(recreated("stdin-pipe", ResourceKind::StdinPipe, true));
+    }
+    if facts.mount_flags & checkpoint_mounts::RUNTIME_TMPFS != 0 {
+        for (id, target) in [("tmpfs-dev-shm", "/dev/shm"), ("tmpfs-run", "/run")] {
+            resources.push(ResourceDescriptor {
+                id: id.to_string(),
+                kind: ResourceKind::Tmpfs,
+                required: false,
+                disposition: ResourceDisposition::CapturedByCriu,
+                payload: None,
+                mount_target: Some(target.to_string()),
+                criu_label: None,
+            });
+        }
+    }
+    resources.push(ResourceDescriptor {
+        id: "namespaces".to_string(),
+        kind: ResourceKind::NamespaceReference,
+        required: false,
+        disposition: ResourceDisposition::CapturedByCriu,
+        payload: None,
+        mount_target: None,
+        criu_label: None,
+    });
+    resources.push(ResourceDescriptor {
+        id: "cgroup-identity".to_string(),
+        kind: ResourceKind::CgroupIdentity,
+        required: false,
+        disposition: ResourceDisposition::RecreatedByRuntime,
+        payload: None,
+        mount_target: None,
+        criu_label: None,
+    });
+    resources.push(ResourceDescriptor {
+        id: "network-state".to_string(),
+        kind: ResourceKind::NetworkState,
+        required: false,
+        disposition: ResourceDisposition::CapturedByCriu,
+        payload: None,
+        mount_target: None,
+        criu_label: None,
+    });
+    Ok(resources)
+}
+
+/// Parses and validates the agent inventory (`path␉size` lines).
+fn parse_inventory(lines: &[String]) -> Result<Vec<(String, u64)>, CaptureError> {
+    let mut out = Vec::with_capacity(lines.len());
+    let mut seen = std::collections::HashSet::new();
+    for line in lines {
+        let Some((path, size)) = line.split_once('\t') else {
+            return Err(CaptureError::Internal(format!(
+                "agent inventory line is malformed: {line:?}"
+            )));
+        };
+        super::checkpoint::validate_artifact_relative_path("inventory path", path)
+            .map_err(|e| CaptureError::Internal(format!("agent inventory path {path:?}: {e}")))?;
+        if !(path.starts_with("criu/")
+            || path.starts_with("rootfs/")
+            || path.starts_with("external/"))
+        {
+            return Err(CaptureError::Internal(format!(
+                "agent inventory path {path:?} is outside the artifact components"
+            )));
+        }
+        if path == "dump.log" {
+            return Err(CaptureError::Internal(
+                "agent inventory contains the dump log".to_string(),
+            ));
+        }
+        let size: u64 = size.trim().parse().map_err(|_| {
+            CaptureError::Internal(format!("agent inventory size for {path:?} is not a number"))
+        })?;
+        if !seen.insert(path.to_string()) {
+            return Err(CaptureError::Internal(format!(
+                "agent inventory duplicates {path:?}"
+            )));
+        }
+        out.push((path.to_string(), size));
+    }
+    for required in [
+        "rootfs/upper.tar",
+        "external/etc-hostname",
+        "external/etc-hosts",
+        "external/etc-resolv.conf",
+    ] {
+        if !seen.contains(required) {
+            return Err(CaptureError::Internal(format!(
+                "agent inventory is missing required payload {required}"
+            )));
+        }
+    }
+    if !seen.iter().any(|p| p.starts_with("criu/")) {
+        return Err(CaptureError::Internal(
+            "agent inventory contains no CRIU images".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+fn origin_instance_id(store_root: &Path) -> Result<String, CaptureError> {
+    let path = store_root.join("checkpoint-instance-id");
+    let valid = |id: &str| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    };
+    let read_existing = |path: &Path| -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let id = text.trim();
+        valid(id).then(|| id.to_string())
+    };
+    if let Some(id) = read_existing(&path) {
+        return Ok(id);
+    }
+    let id = random_hex(32);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    match opts.open(&path) {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(id.as_bytes())
+                .and_then(|()| file.write_all(b"\n"))
+                .map_err(|e| CaptureError::Internal(format!("writing instance id: {e}")))?;
+            file.sync_all()
+                .map_err(|e| CaptureError::Internal(format!("syncing instance id: {e}")))?;
+            Ok(id)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => read_existing(&path)
+            .ok_or_else(|| CaptureError::Internal("instance id file is unreadable".to_string())),
+        Err(e) => Err(CaptureError::Internal(format!("creating instance id: {e}"))),
+    }
+}
+
+fn unix_ns_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+fn ensure_time(deadline: Instant) -> Result<(), CaptureError> {
+    if Instant::now() >= deadline {
+        Err(CaptureError::DeadlineExceeded(
+            "checkpoint timed out".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Runs the full daemon-side capture transaction. See the module
+/// docs for the invariants; the CRI RPC layer maps
+/// [`CaptureError`] to gRPC status codes.
+pub fn capture_checkpoint(
+    engine: &Engine,
+    registry: &Arc<CheckpointRegistry>,
+    agent: &dyn CheckpointAgent,
+    request: &CaptureRequest,
+) -> Result<CaptureOutcome, CaptureError> {
+    let deadline = Instant::now() + request.timeout;
+    let _awake = engine.hold_awake();
+
+    // Probe first: it describes CRIU on the agent kernel, not the
+    // container, so it must not hold the admission gate.
+    let probe = agent
+        .probe()
+        .map_err(|e| CaptureError::Unavailable(format!("CRIU probe via agent failed: {e}")))?;
+    if probe.state != super::checkpoint_prober::CriuProbeState::Ready {
+        return Err(probe_not_ready(&probe));
+    }
+
+    // Admission gate + authoritative snapshot, held across capture and
+    // publication. Session facts below come only from this snapshot.
+    let (guard, snapshot) = engine
+        .acquire_checkpoint_gate(&request.engine_key)
+        .map_err(gate_error)?;
+    let engine_id = snapshot.container_id.clone();
+
+    let (spec, layers_top_first) =
+        engine
+            .checkpoint_container_spec(&engine_id)
+            .map_err(|e| match e {
+                EngineError::NotFound(m) => CaptureError::NotFound(m),
+                other => {
+                    CaptureError::Internal(format!("reading container spec failed: {other:?}"))
+                }
+            })?;
+
+    ensure_time(deadline)?;
+    let facts = agent.facts(&engine_id).map_err(|e| {
+        CaptureError::Unavailable(format!("checkpoint preflight via agent failed: {e}"))
+    })?;
+    if facts.state == checkpoint_state::NOT_FOUND {
+        return Err(CaptureError::NotFound(format!(
+            "container {engine_id} has no live process in the agent: {}",
+            facts.detail
+        )));
+    }
+    if facts.state != checkpoint_state::OK {
+        return Err(CaptureError::Internal(format!(
+            "checkpoint preflight failed: {}",
+            facts.detail
+        )));
+    }
+
+    let eligibility = build_facts(&spec, &facts, &probe, &snapshot);
+    let outcome = evaluate(&eligibility);
+    if let Err(e) = outcome.ensure_eligible() {
+        return Err(CaptureError::FailedPrecondition(format!(
+            "container {} is not eligible for checkpoint capture: {}",
+            &engine_id[..engine_id.len().min(12)],
+            e
+        )));
+    }
+
+    // Agent capture. From here the original tree may be stopped inside
+    // the agent; the agent resumes and verifies before it replies.
+    let checkpoint_id = format!("ckpt-{}", random_hex(10));
+    let agent_timeout = deadline.saturating_duration_since(Instant::now());
+    if agent_timeout.is_zero() {
+        return Err(CaptureError::DeadlineExceeded(
+            "checkpoint timed out before capture".to_string(),
+        ));
+    }
+    // The channel wait exceeds the agent's own bound so its reply
+    // (sent after resumption) precedes any transport timeout.
+    let call_timeout = agent_timeout + Duration::from_secs(60);
+    let report = match agent.capture(
+        &checkpoint_id,
+        &engine_id,
+        facts.root_pid,
+        facts.root_starttime,
+        agent_timeout,
+        call_timeout,
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = agent.discard(&checkpoint_id);
+            return Err(CaptureError::Internal(format!(
+                "checkpoint capture via agent failed; original container \
+                 resumption is unconfirmed: {e}"
+            )));
+        }
+    };
+    if !report.resumed {
+        let _ = agent.discard(&checkpoint_id);
+        return Err(CaptureError::Internal(format!(
+            "checkpoint capture failed and original container resumption \
+             could not be confirmed (state {}): {}",
+            report.state, report.detail
+        )));
+    }
+    if report.state != checkpoint_state::OK {
+        let _ = agent.discard(&checkpoint_id);
+        return Err(match report.state {
+            checkpoint_state::TIMED_OUT => CaptureError::DeadlineExceeded(format!(
+                "checkpoint capture timed out: {}",
+                report.detail
+            )),
+            checkpoint_state::IDENTITY_CHANGED => CaptureError::FailedPrecondition(format!(
+                "container identity changed before capture: {}",
+                report.detail
+            )),
+            checkpoint_state::NOT_FOUND => CaptureError::NotFound(format!(
+                "container process not found in agent: {}",
+                report.detail
+            )),
+            checkpoint_state::CRIU_FAILED => {
+                CaptureError::Internal(format!("CRIU dump failed: {}", report.detail))
+            }
+            checkpoint_state::SNAPSHOT_FAILED => {
+                CaptureError::Internal(format!("rootfs snapshot failed: {}", report.detail))
+            }
+            _ => CaptureError::Internal(format!(
+                "checkpoint capture failed (state {}): {}",
+                report.state, report.detail
+            )),
+        });
+    }
+
+    // Pull the staged payloads into registry staging, verifying size
+    // against the inventory and hashing incrementally. Any failure
+    // discards staging; the container was already resumed agent-side.
+    let inventory = match parse_inventory(&report.inventory) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = agent.discard(&checkpoint_id);
+            return Err(e);
+        }
+    };
+    let staged = registry
+        .begin_publication(&checkpoint_id)
+        .map_err(registry_error)?;
+    let pull = pull_inventory(agent, &staged, &checkpoint_id, &inventory, deadline);
+    let digests = match pull {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = registry.discard_staging(&checkpoint_id);
+            let _ = agent.discard(&checkpoint_id);
+            return Err(e);
+        }
+    };
+    let (criu_count, criu_total) = digests
+        .iter()
+        .filter(|(path, _)| path.starts_with("criu/"))
+        .fold((0u32, 0u64), |(c, t), (_, (size, _))| (c + 1, t + size));
+
+    // Manifest from daemon-held facts + pull-verified digests. The
+    // layer order is image-manifest order: Engine `Container.layers`
+    // is top-first, so reverse it (its construction is `image.layers`
+    // reversed at create).
+    let mut layer_digests: Vec<String> = layers_top_first.clone();
+    layer_digests.reverse();
+    let diff_ids = engine.store.diff_ids();
+    let layers: Vec<LayerIdentity> = layer_digests
+        .iter()
+        .map(|digest| LayerIdentity {
+            digest: digest.clone(),
+            diff_id: diff_ids.get(digest),
+        })
+        .collect();
+    let (upper_size, upper_digest) = digests
+        .get("rootfs/upper.tar")
+        .cloned()
+        .ok_or_else(|| CaptureError::Internal("upper.tar missing after pull".to_string()))?;
+    let version = probe
+        .version
+        .ok_or_else(|| CaptureError::Internal("probe reported no CRIU version".to_string()))?;
+    let mut capabilities: Vec<String> = Vec::new();
+    if probe.external_mounts == FactBool::Yes {
+        capabilities.push("external-mounts".to_string());
+    }
+    if probe.inherit_fd_restore == FactBool::Yes {
+        capabilities.push("inherit-fd".to_string());
+    }
+    if probe.ptrace_collection == FactBool::Yes {
+        capabilities.push("ptrace-collection".to_string());
+    }
+    if probe.freeze_cgroup_collection == FactBool::Yes {
+        capabilities.push("freeze-cgroup-collection".to_string());
+    }
+    let manifest = super::checkpoint::CheckpointManifest {
+        format_version: FORMAT_VERSION,
+        checkpoint_id: checkpoint_id.clone(),
+        origin_instance_id: origin_instance_id(engine.store.root()).map_err(|e| {
+            let _ = registry.discard_staging(&checkpoint_id);
+            e
+        })?,
+        container_id: request
+            .cri_container_id
+            .clone()
+            .unwrap_or_else(|| engine_id.clone()),
+        engine_container_id: Some(engine_id.clone()),
+        cri_container_id: request.cri_container_id.clone(),
+        created_at_unix_ns: unix_ns_now(),
+        runtime: RuntimeIdentity {
+            kiri_version: env!("CARGO_PKG_VERSION").to_string(),
+            build_id: format!(
+                "kiri-{}-proto{}",
+                env!("CARGO_PKG_VERSION"),
+                kiri_proto::PROTOCOL
+            ),
+            proto_protocol: kiri_proto::PROTOCOL,
+        },
+        criu: CriuIdentity {
+            version: version.to_string(),
+            build_capabilities: capabilities,
+        },
+        kernel_release: probe.kernel_release.clone().ok_or_else(|| {
+            CaptureError::Internal("probe reported no kernel release".to_string())
+        })?,
+        architecture: probe
+            .architecture
+            .clone()
+            .ok_or_else(|| CaptureError::Internal("probe reported no architecture".to_string()))?,
+        cgroup_mode: super::checkpoint::CgroupMode::V2,
+        process_tree: ProcessTreeIdentity {
+            root_pid_in_ns: 1,
+            host_pid_at_capture: Some(facts.root_pid),
+            process_count: Some(report.tree_count),
+        },
+        namespaces: NamespaceInventory {
+            pid: ns_ref(facts.ns_codes[0]),
+            net: ns_ref(facts.ns_codes[1]),
+            ipc: ns_ref(facts.ns_codes[2]),
+            mnt: ns_ref(facts.ns_codes[3]),
+            uts: ns_ref(facts.ns_codes[4]),
+            cgroup: ns_ref(facts.ns_codes[5]),
+            user: ns_ref(facts.ns_codes[6]),
+        },
+        capture: CaptureInfo {
+            mode: CaptureMode::LeaveStopped,
+            collection: CollectionMechanism::Ptrace,
+            consistency_point: ConsistencyPoint::LeaveStopped,
+        },
+        image: ImageIdentity {
+            image_ref: spec.image.clone(),
+            image_id: spec.image_id.clone(),
+            layers,
+        },
+        rootfs: RootfsSnapshot {
+            snapshot_format: SNAPSHOT_FORMAT_UPPER_TAR_V1.to_string(),
+            upper_archive: payload_desc("rootfs/upper.tar", upper_size, &upper_digest),
+            lower_layer_digests: layer_digests,
+            capabilities: RootfsCapabilities {
+                xattrs: true,
+                hardlinks: true,
+                sparse: true,
+                symlinks: true,
+                whiteouts: true,
+                numeric_owners: true,
+            },
+        },
+        criu_images: CriuImageSet {
+            path: super::checkpoint::CRIU_DIR.to_string(),
+            total_size_bytes: criu_total,
+            file_count: criu_count,
+        },
+        resources: match build_resources(&digests, &facts) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = registry.discard_staging(&checkpoint_id);
+                let _ = agent.discard(&checkpoint_id);
+                return Err(e);
+            }
+        },
+        state: ArtifactState::Complete,
+    };
+
+    let receipt = match staged.commit(manifest) {
+        Ok(receipt) => receipt,
+        Err(e) => {
+            // Commit errors before the rename leave staging intact;
+            // discard it so no partial artifact is discoverable. (A
+            // `parent_synced == false` outcome is not an error — see
+            // the receipt handling below — and never deletes.)
+            let _ = registry.discard_staging(&checkpoint_id);
+            let _ = agent.discard(&checkpoint_id);
+            return Err(match e {
+                RegistryError::AlreadyExists(m) => CaptureError::AlreadyExists(m),
+                other => CaptureError::Internal(format!("publishing checkpoint failed: {other}")),
+            });
+        }
+    };
+    if !receipt.parent_synced {
+        diag::warn!(
+            "checkpoint published but parent sync failed; artifact is committed",
+            checkpoint_id = &checkpoint_id
+        );
+    }
+    if let Err(e) = agent.discard(&checkpoint_id) {
+        diag::warn!(
+            "agent capture staging discard failed",
+            checkpoint_id = &checkpoint_id,
+            error = format!("{e}")
+        );
+    }
+    // The gate is released only now: publication succeeded and the
+    // original container was verified resumed by the agent.
+    drop(guard);
+    Ok(CaptureOutcome {
+        artifact_root: registry.root().join(&checkpoint_id),
+        checkpoint_id,
+        engine_container_id: engine_id,
+        criu_file_count: criu_count,
+        criu_total_bytes: criu_total,
+    })
+}
+
+fn registry_error(e: RegistryError) -> CaptureError {
+    match e {
+        RegistryError::AlreadyExists(m) => CaptureError::AlreadyExists(m),
+        RegistryError::NotFound(m) => CaptureError::NotFound(m),
+        other => CaptureError::Internal(format!("checkpoint registry failed: {other}")),
+    }
+}
+
+fn pull_inventory(
+    agent: &dyn CheckpointAgent,
+    staged: &super::checkpoint_registry::StagedPublication,
+    checkpoint_id: &str,
+    inventory: &[(String, u64)],
+    deadline: Instant,
+) -> Result<HashMap<String, (u64, String)>, CaptureError> {
+    let mut digests: HashMap<String, (u64, String)> = HashMap::new();
+    for (path, expected_size) in inventory {
+        ensure_time(deadline)?;
+        let mut writer = staged.begin_payload_write(path).map_err(registry_error)?;
+        let mut offset: u64 = 0;
+        loop {
+            ensure_time(deadline)?;
+            if offset >= *expected_size {
+                break;
+            }
+            let want = (*expected_size - offset).min(60 * 1024) as u32;
+            let chunk = agent
+                .file_chunk(checkpoint_id, path, offset, want)
+                .map_err(|e| {
+                    CaptureError::Unavailable(format!("pulling checkpoint file {path}: {e}"))
+                })?;
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() as u64 > *expected_size - offset {
+                return Err(CaptureError::Internal(format!(
+                    "agent sent more than the inventory size for {path}"
+                )));
+            }
+            writer.write_chunk(&chunk).map_err(registry_error)?;
+            offset += chunk.len() as u64;
+        }
+        let (counted, digest) = writer.finish().map_err(registry_error)?;
+        if counted != *expected_size {
+            return Err(CaptureError::Internal(format!(
+                "pulled {path} is {counted} bytes, inventory records {expected_size}"
+            )));
+        }
+        digests.insert(path.clone(), (counted, digest));
+    }
+    Ok(digests)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::cri::checkpoint::CriuVersion;
+    use crate::daemon::cri::checkpoint_prober::CriuProbeState;
+    use crate::daemon::engine::Status;
+    use kiri_image::store::Image;
+    use std::sync::Mutex;
+
+    struct FakeAgent {
+        probe: CriuProbe,
+        facts: CheckpointFactsReportOwned,
+        report: CheckpointCaptureReportOwned,
+        files: HashMap<String, Vec<u8>>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeAgent {
+        fn called(&self, what: &str) -> bool {
+            self.calls.lock().unwrap().iter().any(|c| c == what)
+        }
+    }
+
+    impl CheckpointAgent for FakeAgent {
+        fn probe(&self) -> Result<CriuProbe, io::Error> {
+            self.calls.lock().unwrap().push("probe".into());
+            Ok(self.probe.clone())
+        }
+        fn facts(&self, _engine_id: &str) -> Result<CheckpointFactsReportOwned, io::Error> {
+            self.calls.lock().unwrap().push("facts".into());
+            Ok(self.facts.clone())
+        }
+        fn capture(
+            &self,
+            _checkpoint_id: &str,
+            _engine_id: &str,
+            _root_pid: u32,
+            _root_starttime: u64,
+            _timeout: Duration,
+            _call_timeout: Duration,
+        ) -> Result<CheckpointCaptureReportOwned, io::Error> {
+            self.calls.lock().unwrap().push("capture".into());
+            Ok(self.report.clone())
+        }
+        fn file_chunk(
+            &self,
+            _checkpoint_id: &str,
+            path: &str,
+            offset: u64,
+            len: u32,
+        ) -> Result<Vec<u8>, io::Error> {
+            let data = self.files.get(path).cloned().unwrap_or_default();
+            let start = (offset as usize).min(data.len());
+            let end = (start + len as usize).min(data.len());
+            Ok(data[start..end].to_vec())
+        }
+        fn discard(&self, _checkpoint_id: &str) -> Result<(), io::Error> {
+            self.calls.lock().unwrap().push("discard".into());
+            Ok(())
+        }
+    }
+
+    fn ready_probe() -> CriuProbe {
+        CriuProbe {
+            state: CriuProbeState::Ready,
+            version: Some(CriuVersion {
+                major: 4,
+                minor: 3,
+                patch: 1,
+            }),
+            check_passed: FactBool::Yes,
+            external_mounts: FactBool::Yes,
+            inherit_fd_restore: FactBool::Yes,
+            ptrace_collection: FactBool::Yes,
+            freeze_cgroup_collection: FactBool::Unknown,
+            kernel_checkpoint_restore: FactBool::Yes,
+            cgroup_v2: FactBool::Yes,
+            libnftables: FactBool::Unknown,
+            kernel_release: Some("6.8.0-147-generic".to_string()),
+            architecture: Some("x86_64".to_string()),
+            warnings: Vec::new(),
+            detail: "criu check passed".to_string(),
+        }
+    }
+
+    fn ok_facts() -> CheckpointFactsReportOwned {
+        CheckpointFactsReportOwned {
+            state: checkpoint_state::OK,
+            root_pid: 4242,
+            root_starttime: 777,
+            root_ppid: 7,
+            tree_count: 2,
+            exec_count: 0,
+            root_state: b'S',
+            tty: false,
+            ns_codes: [0, 0, 0, 0, 0, 0, 2],
+            mount_flags: checkpoint_mounts::RUNTIME_TMPFS
+                | checkpoint_mounts::ETC_HOSTNAME
+                | checkpoint_mounts::ETC_HOSTS
+                | checkpoint_mounts::ETC_RESOLV,
+            upper_size: 100,
+            upper_files: 3,
+            etc_sizes: [6, 20, 22],
+            stdin_kind: checkpoint_stdio::DEV_NULL,
+            stdout_kind: checkpoint_stdio::PIPE,
+            stderr_kind: checkpoint_stdio::PIPE,
+            comm: "counter".to_string(),
+            detail: "ok".to_string(),
+        }
+    }
+
+    fn files() -> HashMap<String, Vec<u8>> {
+        let mut m = HashMap::new();
+        m.insert("criu/core-1.img".to_string(), b"img-one".to_vec());
+        m.insert("criu/pstree.img".to_string(), b"img-two".to_vec());
+        m.insert("rootfs/upper.tar".to_string(), b"fake-upper-tar".to_vec());
+        m.insert("external/etc-hostname".to_string(), b"host1\n".to_vec());
+        m.insert(
+            "external/etc-hosts".to_string(),
+            b"127.0.0.1 localhost\n".to_vec(),
+        );
+        m.insert(
+            "external/etc-resolv.conf".to_string(),
+            b"nameserver 127.0.0.53\n".to_vec(),
+        );
+        m
+    }
+
+    fn ok_report(files: &HashMap<String, Vec<u8>>) -> CheckpointCaptureReportOwned {
+        let mut inventory: Vec<String> = files
+            .iter()
+            .map(|(p, b)| format!("{p}\t{}", b.len()))
+            .collect();
+        inventory.sort();
+        CheckpointCaptureReportOwned {
+            state: checkpoint_state::OK,
+            resumed: true,
+            root_pid: 4242,
+            root_starttime: 777,
+            tree_count: 2,
+            criu_file_count: 2,
+            criu_total_bytes: 14,
+            upper_size: 14,
+            upper_files: 3,
+            inventory,
+            detail: "ok".to_string(),
+        }
+    }
+
+    fn running_engine(name: &str) -> (Arc<Engine>, String, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("kiri-ckpt-orch-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = crate::daemon::engine::boot_without_vm(&dir);
+        let image_id = format!("sha256:{}", "a".repeat(64));
+        let image = Image {
+            mirror: None,
+            name: "test:local".into(),
+            digest: image_id.clone(),
+            index_digest: None,
+            config_digest: image_id.clone(),
+            // No layers: a non-empty list makes create() unpack blobs
+            // via the VM, which a bare test store cannot do. The
+            // manifest layer plumbing is covered by manifest unit tests.
+            layers: Vec::new(),
+            size: 10,
+            platform: "linux/amd64".into(),
+            created: String::new(),
+            pulled_at: 0,
+            config: Default::default(),
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "image": "test:local", "image_id": image_id, "entrypoint": [], "cmd": ["/counter"],
+            "env": [], "cwd": "/", "user": "", "auto_remove": false, "network_mode": "none", "labels": {},
+            "restart": {"name": "no", "max_retries": 0}
+        })).unwrap();
+        let id = engine.create(Some(name.into()), spec, &image).unwrap();
+        engine.set_status(&id, Status::Running);
+        (engine, id, dir)
+    }
+
+    fn setup(name: &str) -> (Arc<Engine>, String, PathBuf, Arc<CheckpointRegistry>) {
+        let (engine, id, dir) = running_engine(name);
+        let registry = Arc::new(CheckpointRegistry::open_at(dir.join("checkpoints")).unwrap());
+        (engine, id, dir, registry)
+    }
+
+    fn request(engine_id: &str) -> CaptureRequest {
+        CaptureRequest {
+            cri_container_id: None,
+            engine_key: engine_id.to_string(),
+            timeout: Duration::from_secs(60),
+        }
+    }
+
+    #[test]
+    fn happy_path_publishes_valid_artifact_and_releases_gate() {
+        let (engine, id, dir, registry) = setup("happy");
+        let files = files();
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts: ok_facts(),
+            report: ok_report(&files),
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let outcome = capture_checkpoint(&engine, &registry, &agent, &request(&id)).unwrap();
+        assert_eq!(outcome.engine_container_id, id);
+        assert_eq!(outcome.criu_file_count, 2);
+        let entry = registry.read(&outcome.checkpoint_id).unwrap();
+        let m = &entry.manifest;
+        assert_eq!(m.engine_container_id.as_deref(), Some(id.as_str()));
+        assert_eq!(m.cri_container_id, None);
+        assert_eq!(m.capture.mode, CaptureMode::LeaveStopped);
+        assert_eq!(m.process_tree.root_pid_in_ns, 1);
+        assert_eq!(m.process_tree.host_pid_at_capture, Some(4242));
+        assert!(
+            m.resources
+                .iter()
+                .any(|r| r.kind == ResourceKind::StdoutPipe)
+        );
+        assert!(
+            m.resources
+                .iter()
+                .any(|r| r.kind == ResourceKind::EtcHosts && r.payload.is_some())
+        );
+        // Gate released after publication.
+        let snap = engine.checkpoint_snapshot(&id).unwrap();
+        assert_eq!(snap.gate_generation, None, "gate must drop after publish");
+        assert!(agent.called("discard"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_namespace_rejects_before_capture() {
+        let (engine, id, dir, registry) = setup("sharedns");
+        let mut facts = ok_facts();
+        facts.ns_codes[1] = 1; // net shared (pause-owned)
+        let files = files();
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts,
+            report: ok_report(&files),
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = capture_checkpoint(&engine, &registry, &agent, &request(&id)).unwrap_err();
+        assert_eq!(err.kind(), "FailedPrecondition", "{err}");
+        assert!(err.to_string().contains("shared_namespace"), "{err}");
+        assert!(
+            !agent.called("capture"),
+            "ineligible container must never be dumped"
+        );
+        assert!(registry.list().unwrap().valid.is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unresumed_capture_is_fatal_and_publishes_nothing() {
+        let (engine, id, dir, registry) = setup("unresumed");
+        let files = files();
+        let mut report = ok_report(&files);
+        report.state = checkpoint_state::RESUME_FAILED;
+        report.resumed = false;
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts: ok_facts(),
+            report,
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = capture_checkpoint(&engine, &registry, &agent, &request(&id)).unwrap_err();
+        assert_eq!(err.kind(), "Internal", "{err}");
+        assert!(err.to_string().contains("resumption"), "{err}");
+        assert!(registry.list().unwrap().valid.is_empty());
+        assert!(registry.recover().unwrap().staging.is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_pull_discards_staging() {
+        let (engine, id, dir, registry) = setup("shortpull");
+        let mut files = files();
+        // Inventory will claim the full size; the agent serves less.
+        let mut report = ok_report(&files);
+        report
+            .inventory
+            .retain(|l| !l.starts_with("rootfs/upper.tar"));
+        report.inventory.push("rootfs/upper.tar\t999".to_string());
+        files.insert("rootfs/upper.tar".to_string(), b"short".to_vec());
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts: ok_facts(),
+            report,
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = capture_checkpoint(&engine, &registry, &agent, &request(&id)).unwrap_err();
+        assert_eq!(err.kind(), "Internal", "{err}");
+        assert!(registry.list().unwrap().valid.is_empty());
+        assert!(
+            registry.recover().unwrap().staging.is_empty(),
+            "staging must be discarded"
+        );
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_container_is_not_found_before_agent_capture() {
+        let (engine, _id, dir, registry) = setup("unknown");
+        let files = files();
+        let agent = FakeAgent {
+            probe: ready_probe(),
+            facts: ok_facts(),
+            report: ok_report(&files),
+            files,
+            calls: Mutex::new(Vec::new()),
+        };
+        let err = capture_checkpoint(&engine, &registry, &agent, &request("no-such-container"))
+            .unwrap_err();
+        assert_eq!(err.kind(), "NotFound", "{err}");
+        assert!(!agent.called("capture"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

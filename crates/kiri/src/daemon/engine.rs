@@ -8523,6 +8523,21 @@ impl Engine {
         Ok(snapshot_locked(&st, &id))
     }
 
+    /// The spec + layer digests of one container for checkpoint
+    /// manifest construction (M2.15): a point-in-time clone under the
+    /// `State` lock. Layers are the Engine's top-first order;
+    /// `layers` digests are valid manifest digests by construction
+    /// (image Store digests). Unknown key → `NotFound` via `resolve`.
+    pub fn checkpoint_container_spec(
+        &self,
+        key: &str,
+    ) -> Result<(Spec, Vec<String>), Error> {
+        let st = self.lock();
+        let id = resolve(&st, key)?;
+        let c = &st.containers[&id];
+        Ok((c.spec.clone(), c.layers.clone()))
+    }
+
     /// Closes checkpoint admission for one running container and
     /// returns the RAII guard together with the authoritative
     /// snapshot taken in the same `State`-lock section that closed

@@ -926,6 +926,86 @@ impl StagedPublication {
     pub fn discard(self) -> Result<(), RegistryError> {
         self.registry.discard_staging(&self.checkpoint_id)
     }
+
+    /// Opens a streaming payload writer (M2.15 capture pull): the
+    /// caller feeds bounded chunks as they arrive from the agent and
+    /// [`PayloadWriter::finish`] returns the descriptor facts
+    /// `(size, sha256_hex)` for the manifest, syncing file and parent
+    /// directory exactly like [`write_payload`](Self::write_payload).
+    /// Allowed prefixes are `rootfs/`, `external/` and `criu/` (the
+    /// image set the agent staged); the path is validated and
+    /// confined exactly as for `write_payload`. Dropping a writer
+    /// without `finish` leaves a partial staging file — the caller
+    /// discards the whole staging tree on any failure, so a partial
+    /// file can never be published.
+    pub fn begin_payload_write(
+        &self,
+        relative_path: &str,
+    ) -> Result<PayloadWriter, RegistryError> {
+        super::checkpoint::validate_artifact_relative_path("payload path", relative_path)
+            .map_err(|e| RegistryError::InvalidArtifactPath(format!("{relative_path:?}: {e}")))?;
+        if !(relative_path.starts_with(ROOTFS_PREFIX)
+            || relative_path.starts_with(EXTERNAL_PREFIX)
+            || relative_path.starts_with("criu/"))
+        {
+            return Err(RegistryError::InvalidArtifactPath(format!(
+                "{relative_path:?} is not under rootfs/, external/ or criu/"
+            )));
+        }
+        let parent_relative = relative_path
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        let parent = if parent_relative.is_empty() {
+            self.path.clone()
+        } else {
+            self.ensure_dir(&parent_relative)?
+        };
+        let full = parent.join(relative_path.rsplit('/').next().expect("validated path"));
+        Ok(PayloadWriter {
+            registry: self.registry.clone(),
+            parent,
+            file: create_private_file(&full)?,
+            hasher: Sha256::new(),
+            counted: 0,
+        })
+    }
+}
+
+/// Streaming staged-payload writer; see
+/// [`StagedPublication::begin_payload_write`].
+pub struct PayloadWriter {
+    registry: Arc<CheckpointRegistry>,
+    parent: PathBuf,
+    file: std::fs::File,
+    hasher: sha2::Sha256,
+    counted: u64,
+}
+
+impl PayloadWriter {
+    pub fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), RegistryError> {
+        use std::io::Write as _;
+        self.file.write_all(bytes)?;
+        self.hasher.update(bytes);
+        self.counted += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Syncs the file and its parent directory, returning the
+    /// descriptor-sized facts `(size, sha256_hex)`.
+    pub fn finish(mut self) -> Result<(u64, String), RegistryError> {
+        self.file.sync_all()?;
+        let digest = self
+            .hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        let counted = self.counted;
+        drop(self.file);
+        self.registry.ops.sync_dir(&self.parent)?;
+        Ok((counted, digest))
+    }
 }
 
 // ---- committed-artifact validation -------------------------------------------

@@ -94,6 +94,8 @@ pub(crate) mod checkpoint_eligibility;
 #[allow(dead_code)]
 pub(crate) mod checkpoint_prober;
 #[allow(dead_code)]
+pub(crate) mod checkpoint_capture;
+#[allow(dead_code)]
 pub(crate) mod checkpoint_registry;
 pub(crate) mod cni;
 pub(crate) mod config;
