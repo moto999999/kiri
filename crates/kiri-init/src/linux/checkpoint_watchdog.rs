@@ -305,21 +305,21 @@ impl WatchdogClient {
             // setsid, dup2, fcntl, close — on scalars and our own fd.
             unsafe {
                 cmd.pre_exec(move || {
-                    if unsafe { libc::setsid() } < 0 {
+                    if libc::setsid() < 0 {
                         return Err(io::Error::last_os_error());
                     }
                     use std::os::fd::AsRawFd as _;
                     let raw = watch_end.as_raw_fd();
                     if raw != 3 {
-                        if unsafe { libc::dup2(raw, 3) } < 0 {
+                        if libc::dup2(raw, 3) < 0 {
                             return Err(io::Error::last_os_error());
                         }
-                        unsafe { libc::close(raw) };
+                        libc::close(raw);
                     }
                     // Clear CLOEXEC so fd 3 survives exec.
-                    let flags = unsafe { libc::fcntl(3, libc::F_GETFD, 0) };
+                    let flags = libc::fcntl(3, libc::F_GETFD, 0);
                     if flags >= 0 {
-                        unsafe { libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC) };
+                        libc::fcntl(3, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
                     }
                     Ok(())
                 });
@@ -672,8 +672,8 @@ fn arm(line: &str, chan: &mut LineChan) -> Result<Armed, i32> {
 /// original tree. Returns the process exit code (0 = recovered).
 fn recover(armed: &Armed, reason: &str) -> i32 {
     eprintln!(
-        "kiri-checkpoint-watchdog: agent lost for checkpoint {} ({}); recovering root {} starttime {}",
-        armed.checkpoint_id, reason, armed.root_pid, armed.root_starttime
+        "kiri-checkpoint-watchdog: agent lost for checkpoint {} ({}); recovering root {} starttime {} (agent pid {})",
+        armed.checkpoint_id, reason, armed.root_pid, armed.root_starttime, armed.agent_pid
     );
     let src = RealProcSource;
     stop_criu(armed, &src);

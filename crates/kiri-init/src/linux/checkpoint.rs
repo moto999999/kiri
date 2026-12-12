@@ -37,7 +37,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -91,6 +91,7 @@ fn proc_stat_classified(pid: i32) -> Result<TaskInfo, ProcError> {
 /// Lossy stat shim for test helpers (any failure is `None`). Census
 /// and identity decisions use [`proc_stat_classified`] /
 /// [`census_tree`] instead (M2.15.1: no silent partial census).
+#[cfg(test)]
 fn proc_stat(pid: i32) -> Option<TaskInfo> {
     proc_stat_classified(pid).ok()
 }
