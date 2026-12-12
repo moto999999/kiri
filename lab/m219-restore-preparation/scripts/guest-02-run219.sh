@@ -385,8 +385,7 @@ wait $PREPPID; PRC=$?
 grep -q DISCARDED "$M/logs/prep-hold.log" && [ "$PRC" = "0" ] || fail "hold+discard client failed rc=$PRC"
 [ ! -e /var/lib/kiri/containers/m219-restored-1 ] || fail "base leaked after discard"
 [ ! -e /run/kiri/m219-restored-1 ] || fail "etc staging leaked after discard"
-LEFTATTEMPT=$(grep -o 'attempt=attempt-[A-Za-z0-9_-]*' "$M/logs/prep-hold.log" | head -1 | cut -d= -f2)
-CG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
+LEFTCG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
 [ -z "$LEFTCG" ] || fail "cgroup leaked after discard: $LEFTCG"
 note "PASS hold+discard clean"
 
@@ -419,8 +418,7 @@ grep -q DISCARD_OK "$M/logs/prep-after-kill.log" || fail "discard after kill fai
 [ ! -e /var/lib/kiri/containers/m219-killed-1 ] || fail "killed attempt base leaked past startup cleanup"
 LEFTOK=""; for d in /var/lib/kiri/restore-prepare/*/; do [ -e "$d" ] && LEFTOK="$LEFTOK $d"; done
 [ -z "$LEFTOK" ] || fail "stale staging leaked past startup cleanup:$LEFTOK"
-LEFTATTEMPT=$(grep -o 'attempt=attempt-[A-Za-z0-9_-]*' "$M/logs/prep-hold.log" | head -1 | cut -d= -f2)
-CG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
+LEFTCG=$(find /sys/fs/cgroup -name "restore-attempt-*" -type d 2>/dev/null | head -1)
 [ -z "$LEFTCG" ] || fail "killed attempt cgroup leaked: $LEFTCG"
 note "PASS agent-kill hold cleanup"
 
