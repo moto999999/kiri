@@ -1,0 +1,69 @@
+SCENARIO clone-poc VERDICT PASS
+M217: clone poc PASS
+synth images count=31
+M217: --- synth scenario happy mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO happy VERDICT PASS
+M217: synth happy PASS
+dest happy events after: populated 0 frozen 1  procs=
+M217: --- synth scenario happy-two-stage mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO happy-two-stage VERDICT PASS
+M217: synth happy-two-stage PASS
+dest happy-two-stage events after: populated 0 frozen 1  procs=
+M217: --- synth scenario negative-nofreeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO negative-nofreeze VERDICT EXPECTED_FAILOPEN_OBSERVED
+M217: synth negative-nofreeze FAIL-OPEN OBSERVED (expected evidence)
+dest negative-nofreeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario negative-freeze-kill mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO negative-freeze-kill VERDICT PASS
+M217: synth negative-freeze-kill PASS
+dest negative-freeze-kill events after: populated 0 frozen 1  procs=
+M217: --- synth scenario postrestore-negative mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO postrestore-negative VERDICT PASS
+M217: synth postrestore-negative PASS
+dest postrestore-negative events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-preresume-before-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-preresume-before-freeze VERDICT PASS
+M217: agent-die judge agent-die-preresume-before-freeze PASS
+dest agent-die-preresume-before-freeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-preresume-after-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-preresume-after-freeze VERDICT PASS
+M217: agent-die judge agent-die-preresume-after-freeze PASS
+dest agent-die-preresume-after-freeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-after-positive-before-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-after-positive-before-thaw VERDICT PASS
+M217: agent-die judge agent-die-after-positive-before-thaw PASS
+dest agent-die-after-positive-before-thaw events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-after-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-after-thaw VERDICT PASS
+M217: agent-die judge agent-die-after-thaw PASS
+dest agent-die-after-thaw events after: populated 0 frozen 1  procs=
+M217: --- synth scenario guardian-die-preresume mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO guardian-die-preresume VERDICT PASS
+M217: synth guardian-die-preresume PASS
+dest guardian-die-preresume events after: populated 0 frozen 1  procs=
+M217: --- synth scenario criu-kill-midrestore mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO criu-kill-midrestore VERDICT PASS
+M217: synth criu-kill-midrestore PASS
+dest criu-kill-midrestore events after: populated 0 frozen 1  procs=
+M217: --- synth scenario helper-cleanup mode=criu-helper orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO helper-cleanup VERDICT PASS
+M217: synth helper-cleanup PASS
+dest helper-cleanup events after: populated 0 frozen 1  procs=
+M217: --- synth scenario helper-escape mode=criu-helper-escape orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO helper-escape VERDICT PASS
+M217: synth helper-escape PASS
+dest helper-escape events after: populated 0 frozen 1  procs=
+real images: 36 fileslocks_present=no
+M217: --- real scenario real-happy behavior=happy mode=criu ---
+SCENARIO real-happy VERDICT PASS
+M217: real real-happy PASS
+M217: --- real scenario real-negative-freeze-kill behavior=negative-freeze-kill mode=criu ---
+SCENARIO real-negative-freeze-kill VERDICT PASS
+M217: real real-negative-freeze-kill PASS
+M217: --- real scenario real-agentdie-preresume behavior=agent-die-preresume-after-freeze mode=criu ---
+SCENARIO real-agentdie-preresume VERDICT PASS
+M217: agent-die judge real-agentdie-preresume PASS
+SCENARIO systemd-happy VERDICT PASS
+M217: systemd systemd-happy PASS
+SCENARIO systemd-agentdie VERDICT PASS
+M217: agent-die judge systemd-agentdie PASS

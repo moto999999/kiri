@@ -1,0 +1,217 @@
+{
+ "format_version": 1,
+ "checkpoint_id": "ckpt-345913669675d6d4cf56",
+ "origin_instance_id": "c3b3cb998707570d990dc0c07de3ff8b77047fdca3284ec248c5938e14655363",
+ "container_id": "24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec",
+ "engine_container_id": "24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec",
+ "cri_container_id": null,
+ "created_at_unix_ns": 1797091681005999023,
+ "runtime": {
+  "kiri_version": "0.0.0",
+  "build_id": "kiri-0.0.0-proto17",
+  "proto_protocol": 17
+ },
+ "criu": {
+  "version": "4.3.1",
+  "build_capabilities": [
+   "external-mounts",
+   "inherit-fd",
+   "ptrace-collection",
+   "freeze-cgroup-collection"
+  ]
+ },
+ "kernel_release": "6.8.0-147-generic",
+ "architecture": "x86_64",
+ "cgroup_mode": "v2",
+ "process_tree": {
+  "root_pid_in_ns": 1,
+  "host_pid_at_capture": 14748,
+  "process_count": 2
+ },
+ "namespaces": {
+  "pid": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "net": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "ipc": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "mnt": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "uts": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "cgroup": {
+   "ownership": "own",
+   "criu_label": null
+  },
+  "user": {
+   "ownership": "host",
+   "criu_label": null
+  }
+ },
+ "capture": {
+  "mode": "leave_stopped",
+  "collection": "ptrace",
+  "consistency_point": "leave_stopped"
+ },
+ "image": {
+  "image_ref": "m217counter:v1",
+  "image_id": "sha256:47c9b8ea42b39dc036cbf41bbe52cb9a8866d972ce783611ab7b3b9af0d69439",
+  "layers": [
+   {
+    "digest": "sha256:ecb30fcf850df5920e551db7906176ca3aae838ce8fc759c57e9d2d2595a8f61",
+    "diff_id": null
+   }
+  ]
+ },
+ "rootfs": {
+  "snapshot_format": "upper-tar-v1",
+  "upper_archive": {
+   "path": "rootfs/upper.tar",
+   "size_bytes": 20480,
+   "checksum": {
+    "algorithm": "sha256",
+    "digest_hex": "04baac555c5f35d87fdace79273b9ffe21998c3128e4ed48bd9af85446eee65c"
+   }
+  },
+  "lower_layer_digests": [
+   "sha256:ecb30fcf850df5920e551db7906176ca3aae838ce8fc759c57e9d2d2595a8f61"
+  ],
+  "capabilities": {
+   "xattrs": true,
+   "hardlinks": true,
+   "sparse": true,
+   "symlinks": true,
+   "whiteouts": true,
+   "numeric_owners": true
+  }
+ },
+ "criu_images": {
+  "path": "criu",
+  "total_size_bytes": 130695,
+  "file_count": 36
+ },
+ "resources": [
+  {
+   "id": "etc-hostname",
+   "kind": "etc_hostname",
+   "required": true,
+   "disposition": "captured_in_artifact",
+   "payload": {
+    "path": "external/etc-hostname",
+    "size_bytes": 13,
+    "checksum": {
+     "algorithm": "sha256",
+     "digest_hex": "066f1a243c43961baa8acb7e605fe1cd9a930bd3a80d28fa4076dc4522ab2380"
+    }
+   },
+   "mount_target": "/etc/hostname",
+   "criu_label": "hostname"
+  },
+  {
+   "id": "etc-hosts",
+   "kind": "etc_hosts",
+   "required": true,
+   "disposition": "captured_in_artifact",
+   "payload": {
+    "path": "external/etc-hosts",
+    "size_bytes": 155,
+    "checksum": {
+     "algorithm": "sha256",
+     "digest_hex": "c4dbbf62896e60395c0119a3adb896db82a00d3d0923d687bbe6cedd95a1cf4c"
+    }
+   },
+   "mount_target": "/etc/hosts",
+   "criu_label": "hosts"
+  },
+  {
+   "id": "etc-resolv-conf",
+   "kind": "etc_resolv_conf",
+   "required": true,
+   "disposition": "captured_in_artifact",
+   "payload": {
+    "path": "external/etc-resolv.conf",
+    "size_bytes": 20,
+    "checksum": {
+     "algorithm": "sha256",
+     "digest_hex": "cc002ee0eb2e8702c97d16f4ce628841cd5fe10195875a075432e92248741424"
+    }
+   },
+   "mount_target": "/etc/resolv.conf",
+   "criu_label": "resolvconf"
+  },
+  {
+   "id": "stdout-pipe",
+   "kind": "stdout_pipe",
+   "required": true,
+   "disposition": "recreated_by_runtime",
+   "payload": null,
+   "mount_target": null,
+   "criu_label": null
+  },
+  {
+   "id": "stderr-pipe",
+   "kind": "stderr_pipe",
+   "required": true,
+   "disposition": "recreated_by_runtime",
+   "payload": null,
+   "mount_target": null,
+   "criu_label": null
+  },
+  {
+   "id": "tmpfs-dev-shm",
+   "kind": "tmpfs",
+   "required": false,
+   "disposition": "captured_by_criu",
+   "payload": null,
+   "mount_target": "/dev/shm",
+   "criu_label": null
+  },
+  {
+   "id": "tmpfs-run",
+   "kind": "tmpfs",
+   "required": false,
+   "disposition": "captured_by_criu",
+   "payload": null,
+   "mount_target": "/run",
+   "criu_label": null
+  },
+  {
+   "id": "namespaces",
+   "kind": "namespace_reference",
+   "required": false,
+   "disposition": "captured_by_criu",
+   "payload": null,
+   "mount_target": null,
+   "criu_label": null
+  },
+  {
+   "id": "cgroup-identity",
+   "kind": "cgroup_identity",
+   "required": false,
+   "disposition": "recreated_by_runtime",
+   "payload": null,
+   "mount_target": null,
+   "criu_label": null
+  },
+  {
+   "id": "network-state",
+   "kind": "network_state",
+   "required": false,
+   "disposition": "captured_by_criu",
+   "payload": null,
+   "mount_target": null,
+   "criu_label": null
+  }
+ ],
+ "state": "complete"
+}

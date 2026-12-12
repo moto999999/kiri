@@ -1,0 +1,147 @@
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:pl1svqZTAxfCNSjFdD66oK/45dM2SNPVoZcd1IeNrYY.
+Please contact your system administrator.
+Add correct host key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts to get rid of this message.
+Offending ED25519 key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts:7
+Password authentication is disabled to avoid man-in-the-middle attacks.
+Keyboard-interactive authentication is disabled to avoid man-in-the-middle attacks.
+=== guest env ===
+uid=0(root) gid=0(root) groups=0(root)
+Linux kiri-netns-lab 6.8.0-147-generic #147-Ubuntu SMP PREEMPT_DYNAMIC Thu Sep 24 11:33:16 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+x86_64
+6.8.0-147-generic
+CONFIG_MEMCG=y
+CONFIG_CGROUP_FREEZER=y
+CONFIG_NAMESPACES=y
+CONFIG_UTS_NS=y
+CONFIG_IPC_NS=y
+CONFIG_USER_NS=y
+CONFIG_PID_NS=y
+CONFIG_NET_NS=y
+CONFIG_CHECKPOINT_RESTORE=y
+CONFIG_FHANDLE=y
+CONFIG_EPOLL=y
+CONFIG_EVENTFD=y
+CONFIG_SECCOMP=y
+CONFIG_SECCOMP_FILTER=y
+# CONFIG_SECCOMP_CACHE_DEBUG is not set
+CONFIG_MEM_SOFT_DIRTY=y
+CONFIG_USERFAULTFD=y
+CONFIG_PACKET_DIAG=m
+CONFIG_UNIX_DIAG=m
+CONFIG_SMC_DIAG=m
+CONFIG_XDP_SOCKETS_DIAG=m
+CONFIG_INET_DIAG=m
+CONFIG_INET_TCP_DIAG=m
+CONFIG_INET_UDP_DIAG=m
+CONFIG_INET_RAW_DIAG=m
+CONFIG_INET_DIAG_DESTROY=y
+CONFIG_INET_MPTCP_DIAG=m
+CONFIG_INET_DCCP_DIAG=m
+CONFIG_INET_SCTP_DIAG=m
+CONFIG_TIPC_DIAG=m
+CONFIG_VSOCKETS_DIAG=m
+CONFIG_NETLINK_DIAG=m
+CONFIG_NET_NSH=m
+CONFIG_OVERLAY_FS=m
+# CONFIG_OVERLAY_FS_REDIRECT_DIR is not set
+CONFIG_OVERLAY_FS_REDIRECT_ALWAYS_FOLLOW=y
+# CONFIG_OVERLAY_FS_INDEX is not set
+CONFIG_OVERLAY_FS_XINO_AUTO=y
+# CONFIG_OVERLAY_FS_METACOPY is not set
+# CONFIG_OVERLAY_FS_DEBUG is not set
+# CONFIG_NET_NS_REFCNT_TRACKER is not set
+--- cgroup ---
+cgroup2 on /sys/fs/cgroup type cgroup2 (rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot)
+cgroup2fs
+1
+--- fs ---
+ext2/ext3 /
+ext2/ext3 /var
+ext2/ext3 /tmp
+=== apt deps (guest only) ===
+User sessions running outdated binaries:
+ ubuntu @ session #9: sshd[1611]
+ ubuntu @ user manager service: systemd[1149]
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+  % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current
+                                 Dload  Upload   Total   Spent    Left  Speed
+  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0  0     0    0     0    0     0      0      0 --:--:-- --:--:-- --:--:--     0
+100 1837k  100 1837k    0     0  2174k      0 --:--:-- --:--:-- --:--:-- 2174k
+76656dc287aa2e101141052e746cb3816314d9640b973e210505fce85fb42de2  criu-4.3.1.tar.gz
+=== build criu 4.3.1 ===
+  DEP      lib/c/criu.d
+  GEN      lib/pycriu/images/magic.py
+  GEN      cuda_plugin.so
+  CC       images/rpc.pb-c.o
+  CC       lib/c/criu.o
+  LINK     lib/c/built-in.o
+  LINK     lib/c/libcriu.so
+  LINK     lib/c/libcriu.a
+build rc=0
+  INSTALL  compel plugins uapi
+make[1]: 'all' is up to date.
+make[1]: Nothing to be done for 'install'.
+make[1]: Nothing to be done for 'all'.
+  INSTALL  cuda_plugin
+/usr/local/sbin/criu
+Version: 4.3.1
+=== criu check ===
+Warn  (criu/kerndat.c:1638): CRIU was built without libnftables support
+Looks good.
+criu check exit=0
+=== protoc rpc.proto (from built source tree) ===
+b257d62a013d581831d19f67443bb919fc15a32e486157801c24977b808cc362  /opt/m217/src/criu-4.3.1/images/rpc.proto
+PROTOC_OK
+total 12K
+-rw-r--r-- 1 root root 9.1K Dec 12 16:04 rpc_pb2.py
+=== build launcher + workloads ===
+LAUNCHER_OK
+UMOUNT_HELPER_OK
+SETSID_OK
+/tmp/m217/scripts/fast_stop.c: In function ‘main’:
+/tmp/m217/scripts/fast_stop.c:113:39: warning: ‘%s’ directive output may be truncated writing up to 1017 bytes into a region of size 512 [-Wformat-truncation=]
+  113 |         snprintf(dest, sizeof(dest), "%s", buf + 6);
+      |         ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~^~~~~~~~~~~~~
+In file included from /usr/include/stdio.h:980,
+                 from /tmp/m217/scripts/fast_stop.c:25:
+In function ‘snprintf’,
+    inlined from ‘main’ at /tmp/m217/scripts/fast_stop.c:113:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin_snprintf’ output between 1 and 1018 bytes into a destination of size 512
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+FASTSTOP_OK
+static workload rc=0
+-rwxr-xr-x 1 root root  17K Dec 12 16:04 /opt/m217/bin/m217_launcher
+-rwxr-xr-x 1 root root 773K Dec 12 16:04 /tmp/m217/synth-workload-static
+=== criu restore --help (relevant, recorded verbatim) ===
+  -S|--restore-sibling  restore root task as sibling
+     --pidfile FILE     write root task, service or page-server pid to FILE
+  --unprivileged        accept limitations when running as non-root
+* External resources support:
+  --external RES        dump objects from this list as external resources:
+                            mnt[COOKIE]:ROOT
+  -r|--root PATH        change the root filesystem (when run in mount namespace)
+  --action-script FILE  add an external action script
+  -l|--file-locks       handle file locks, for safety, only used for container
+  --manage-cgroups [m]  dump/restore process' cgroups; argument can be one of
+  --cgroup-root [controller:]/newroot
+                        on dump: change the root for the controller that will
+                        on restore: change the root cgroup the controller will
+                        be installed into. No controller means that root is the
+  --inherit-fd fd[NUM]:RES
+                        Inherit file descriptors, treating fd NUM as being
+                        (assuming it will be restored by action scripts)
+                            external_net_ns, clone3_set_tid, newifindex, 
+GUEST01_DONE

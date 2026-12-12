@@ -1,0 +1,292 @@
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:pl1svqZTAxfCNSjFdD66oK/45dM2SNPVoZcd1IeNrYY.
+Please contact your system administrator.
+Add correct host key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts to get rid of this message.
+Offending ED25519 key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts:7
+Password authentication is disabled to avoid man-in-the-middle attacks.
+Keyboard-interactive authentication is disabled to avoid man-in-the-middle attacks.
+=== guest env ===
+6.8.0-147-generic
+x86_64
+Version: 4.3.1
+Looks good.
+criu_check_rc=0
+protobuf 4.21.12
+-rwxr-xr-x 1 root root  17K Dec 12 16:04 /opt/m217/bin/m217_launcher
+-rw-r--r-- 1 root root 9.1K Dec 12 16:04 /opt/m217/pylib/rpc_pb2.py
+=== PHASE clone: clone3 CLONE_PARENT|CLONE_PIDFD semantics ===
+1797091496.722881 [clonepoc] poc pid=13919 ppid=13907 launcher=/opt/m217/bin/m217_launcher
+1797091496.743241 [clonepoc] reap_generic[control] pid=13921 status=1792
+1797091496.743277 [clonepoc] CLONEPOC|sigchld-control-normal-child|PASS|signalfd=[(17, 13921)] reaped=[(13921, 1792)] child=13921
+1797091497.044900 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|ppid-is-agent|PASS|child=13923 ppid=13919 agent=13919 guardian=13922
+1797091497.044919 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|pidfd-at-clone-before-gate|PASS|pidfd=10 fds=[5]
+1797091497.044934 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|cgroup-atomic-gated|PASS|cgroup=/m217/clonepoc want=/m217/clonepoc
+1797091497.044937 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|newmnt-marker-copied|PASS|mnt_diff=True marker_in_child_mountinfo=True
+1797091497.045075 [clonepoc] after GO: {'event': 'GATE_RELEASED', 't_gate': 1797091497.0450025} {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13923\nLAUNCHER_STARTED mode=sleep pid=13923 ppid=13919 starttime=5524 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}
+1797091497.045180 [clonepoc] exit report: {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091497.0451536, 'log_extra': 'LAUNCHER_PREGATE pid=13923\nLAUNCHER_STARTED mode=sleep pid=13923 ppid=13919 starttime=5524 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}
+1797091497.245284 [clonepoc] reap_generic[basic-cleanup] pid=13922 status=9
+1797091497.245302 [clonepoc] reap_generic[basic-cleanup] pid=13923 status=9
+1797091497.245317 [clonepoc] wall reap after cleanup ECHILD 10
+1797091499.049011 [clonepoc] exit reports: [{'event': 'GATE_RELEASED', 't_gate': 1797091497.546572}, {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13925\nLAUNCHER_STARTED mode=sleep pid=13925 ppid=13919 starttime=5574 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}, {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091497.8468606, 'log_extra': 'LAUNCHER_PREGATE pid=13925\nLAUNCHER_STARTED mode=sleep pid=13925 ppid=13919 starttime=5574 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}]
+1797091499.049043 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|sigchld-for-cloneparent-observed|PASS|delivered=[(17, 13925)] all=[(17, 13923), (17, 13925)]
+1797091499.049048 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|zombie-until-agent-reap|PASS|state_after_exit_before_agent_reap={'state': 'Z', 'ppid': 13919, 'starttime': 5574}
+1797091499.049051 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|guardian-cannot-reap|PASS|guardian_waitpid=ChildProcessError errno=10
+1797091499.049069 [clonepoc] reap_generic[exit-test] pid=13925 status=1792
+1797091499.049082 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|agent-reap-exit7|PASS|generic_reaped_criu_like=True wall=None code=7 all=[(13925, 1792)]
+1797091499.249181 [clonepoc] reap_generic[exit-test-guardian] pid=13924 status=0
+1797091499.851050 [clonepoc] waitid result ints=(17, 0, 1, 0, 13927, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0) child=13927
+1797091499.851161 [clonepoc] CLONEPOC|waitid-p_pidfd|PASS|waitid_ints=(17, 0, 1, 0, 13927, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0) wall_reap=(13927, 2304, 9)
+1797091500.051288 [clonepoc] reap_generic[waitid-guardian] pid=13926 status=0
+1797091500.352176 [clonepoc] invalid combo reply: {'event': 'CLONE3_FAIL', 'errno': 22, 'err': '[Errno 22] Invalid argument'}
+1797091500.352201 [clonepoc] CLONEPOC|invalid-cloneparent-exit-signal|PASS|reply={'event': 'CLONE3_FAIL', 'errno': 22, 'err': '[Errno 22] Invalid argument'}
+1797091500.552292 [clonepoc] reap_generic[invalid] pid=13928 status=0
+1797091500.853075 [clonepoc] clone2 pipe data: 'intermediate-clone2-ok grandchild=13930\n' intermediate=13929 poc=13919
+1797091500.853113 [clonepoc] clone2 more: '13930 13919\n'
+1797091500.853185 [clonepoc] CLONEPOC|clone2-parent-no-pidfd|PASS|grandchild=13930 ppid_is_poc_agent=True no_pidfd_by_construction=True raw='intermediate-clone2-ok grandchild=13930'
+1797091500.853194 [clonepoc] reap_generic[clone2] pid=13929 status=0
+1797091502.854165 [clonepoc] reap_generic[clone2] pid=13930 status=0
+1797091503.205770 [clonepoc] grandchild=13936 ppid=13919 agent=13919 guardian=13934 child=13935 prctl=0
+1797091503.205788 [clonepoc] CLONEPOC|orphan-reparents-to-agent-subreaper|PASS|grandchild_ppid=13919 agent=13919
+1797091503.205833 [clonepoc] orphan reports [{'event': 'GATE_RELEASED', 't_gate': 1797091503.1556256}, {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13935\n'}, {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091503.1557837, 'log_extra': 'LAUNCHER_PREGATE pid=13935\n'}]
+1797091503.205854 [clonepoc] reap_generic[orphan] pid=13935 status=1280
+1797091503.255965 [clonepoc] reap_generic[orphan] pid=13936 status=9
+1797091503.255991 [clonepoc] orphan reaped=[(13935, 1280), (13936, 9)]
+1797091503.456097 [clonepoc] reap_generic[orphan-guardian] pid=13934 status=0
+1797091503.756224 [clonepoc] CLONEPOC_DONE failures=[]
+M217: clone poc PASS
+=== synth dump prep ===
+1797091503.778585 [synth-dump] starting workload in private ns
+1797091503.881157 [synth-dump] workload host pid=13945 unshare pid=13944
+1797091503.881183 [synth-dump] fds={1: 'pipe:[28994]', 2: 'pipe:[28995]'}
+1797091504.481914 [synth-dump] pre-dump state.txt=3
+1797091504.481935 [synth-dump] criu cmd: /usr/local/sbin/criu dump -t 13945 -D /tmp/m217/synth/images --leave-stopped --file-locks -W /tmp/m217/synth/state -o dump.log -v2
+1797091504.506859 [synth-dump] criu dump rc=0 out= err=
+1797091504.506948 [synth-dump] dump ok state_at_dump=3 fds={1: 'pipe:[28994]', 2: 'pipe:[28995]'}
+1797091505.008117 [synth-dump] original gone=True
+1797091505.008168 [synth-dump] SYNTH_DUMP_OK
+core-1.img
+core-10.img
+fdinfo-2.img
+fdinfo-3.img
+files.img
+fs-1.img
+fs-10.img
+ids-1.img
+ids-10.img
+ifaddr-10.img
+inventory.img
+ip6tables-10.img
+ipcns-var-11.img
+iptables-10.img
+mm-1.img
+mm-10.img
+mountpoints-13.img
+netdev-10.img
+netns-10.img
+pagemap-1.img
+pagemap-10.img
+pages-1.img
+pages-2.img
+pstree.img
+route-10.img
+route6-10.img
+rule-10.img
+seccomp.img
+timens-0.img
+tmpfs-dev-48.tar.gz.img
+utsns-12.img
+M217: --- synth scenario happy mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario happy harness rc=0
+1797091510.816833 [agent] {"event": "M217_RESULT", "scenario": "happy", "verdict": "PASS", "detail_keys": ["counters_after", "criu_reap", "disarm", "empty", "err_buf_head", "err_buf_len", "final", "freeze_proof", "gev_criu_exited", "helper", "out_buf_head", "out_buf_len", "registration", "registration_root", "root_alive_after_final", "root_ppid", "terminate"], "who": "agent", "pid": 13992, "wall": 1797091510.8157284, "mono": 69.017935059}
+M217: synth happy PASS
+M217: --- synth scenario happy-two-stage mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario happy-two-stage harness rc=0
+1797091519.171654 [agent] {"event": "M217_RESULT", "scenario": "happy-two-stage", "verdict": "PASS", "detail_keys": ["counters_after", "criu_reap", "disarm", "empty", "err_buf_head", "err_buf_len", "final", "freeze_proof", "gev_criu_exited", "helper", "out_buf_head", "out_buf_len", "registration", "registration_root", "root_alive_after_final", "root_ppid", "terminate"], "who": "agent", "pid": 14046, "wall": 1797091519.1704736, "mono": 77.372680031}
+M217: synth happy-two-stage PASS
+M217: --- synth scenario negative-nofreeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario negative-nofreeze harness rc=0
+1797091521.403097 [agent] {"event": "M217_RESULT", "scenario": "negative-nofreeze", "verdict": "EXPECTED_FAILOPEN_OBSERVED", "detail_keys": ["advanced_after_negative", "counters_at_notify", "counters_final", "empty", "final"], "who": "agent", "pid": 14103, "wall": 1797091521.4020636, "mono": 79.604270102}
+M217: synth negative-nofreeze FAIL-OPEN OBSERVED (expected evidence)
+M217: --- synth scenario negative-freeze-kill mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario negative-freeze-kill harness rc=0
+1797091524.144525 [agent] {"event": "M217_RESULT", "scenario": "negative-freeze-kill", "verdict": "PASS", "detail_keys": ["criu_reaped", "empty", "final", "freeze_proof", "state_after"], "who": "agent", "pid": 14158, "wall": 1797091524.143528, "mono": 82.345734458}
+M217: synth negative-freeze-kill PASS
+M217: --- synth scenario postrestore-negative mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario postrestore-negative harness rc=0
+1797091526.905776 [agent] {"event": "M217_RESULT", "scenario": "postrestore-negative", "verdict": "PASS", "detail_keys": ["criu_reaped", "empty", "final", "freeze_proof", "state_after"], "who": "agent", "pid": 14212, "wall": 1797091526.898165, "mono": 85.100371436}
+M217: synth postrestore-negative PASS
+M217: --- synth scenario agent-die-preresume-before-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+/tmp/m217/scripts/guest-02-m217.sh: line 134: 14259 Killed                  timeout 240 python3 "$S/m217_harness.py" agent --scenario "$name" --images "$M/synth/images" --root "$SYNROOT" --dest-cgroup "/sys/fs/cgroup/m217/$name" --orig-fd1 "$fd1" --orig-fd2 "$fd2" --state-file "$SYNROOT/state.txt" --launcher-mode "$mode" --heartbeat-file "$M/results/$name-heartbeat.log" --result-dir "$M/results" > "$M/logs/$name.log" 2>&1
+scenario agent-die-preresume-before-freeze harness rc=137
+judge agent-die-preresume-before-freeze guardian_pid=14261
+JUDGE agent-die-preresume-before-freeze ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 14261, 'wall': 1797091527.3861384, 'mono': 85.588344896}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 14261, 'wall': 1797091527.396616, 'mono': 85.598822688}], 'baseline_state': '3', 'final_state': '3', 'mode': 'eq'}
+M217: agent-die judge agent-die-preresume-before-freeze PASS
+M217: --- synth scenario agent-die-preresume-after-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario agent-die-preresume-after-freeze harness rc=137
+/tmp/m217/scripts/guest-02-m217.sh: line 134: 14314 Killed                  timeout 240 python3 "$S/m217_harness.py" agent --scenario "$name" --images "$M/synth/images" --root "$SYNROOT" --dest-cgroup "/sys/fs/cgroup/m217/$name" --orig-fd1 "$fd1" --orig-fd2 "$fd2" --state-file "$SYNROOT/state.txt" --launcher-mode "$mode" --heartbeat-file "$M/results/$name-heartbeat.log" --result-dir "$M/results" > "$M/logs/$name.log" 2>&1
+judge agent-die-preresume-after-freeze guardian_pid=14316
+JUDGE agent-die-preresume-after-freeze ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 14316, 'wall': 1797091530.6018252, 'mono': 88.804031701}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 14316, 'wall': 1797091530.6027303, 'mono': 88.804936936}], 'baseline_state': '3', 'final_state': '3', 'mode': 'eq'}
+M217: agent-die judge agent-die-preresume-after-freeze PASS
+M217: --- synth scenario agent-die-after-positive-before-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+/tmp/m217/scripts/guest-02-m217.sh: line 134: 14368 Killed                  timeout 240 python3 "$S/m217_harness.py" agent --scenario "$name" --images "$M/synth/images" --root "$SYNROOT" --dest-cgroup "/sys/fs/cgroup/m217/$name" --orig-fd1 "$fd1" --orig-fd2 "$fd2" --state-file "$SYNROOT/state.txt" --launcher-mode "$mode" --heartbeat-file "$M/results/$name-heartbeat.log" --result-dir "$M/results" > "$M/logs/$name.log" 2>&1
+scenario agent-die-after-positive-before-thaw harness rc=137
+judge agent-die-after-positive-before-thaw guardian_pid=14370
+JUDGE agent-die-after-positive-before-thaw ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 14370, 'wall': 1797091533.3308797, 'mono': 91.533086227}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 14370, 'wall': 1797091533.3333585, 'mono': 91.535565291}], 'baseline_state': '3', 'final_state': '3', 'mode': 'eq'}
+M217: agent-die judge agent-die-after-positive-before-thaw PASS
+M217: --- synth scenario agent-die-after-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+/tmp/m217/scripts/guest-02-m217.sh: line 134: 14423 Killed                  timeout 240 python3 "$S/m217_harness.py" agent --scenario "$name" --images "$M/synth/images" --root "$SYNROOT" --dest-cgroup "/sys/fs/cgroup/m217/$name" --orig-fd1 "$fd1" --orig-fd2 "$fd2" --state-file "$SYNROOT/state.txt" --launcher-mode "$mode" --heartbeat-file "$M/results/$name-heartbeat.log" --result-dir "$M/results" > "$M/logs/$name.log" 2>&1
+scenario agent-die-after-thaw harness rc=137
+judge agent-die-after-thaw guardian_pid=14425
+JUDGE agent-die-after-thaw ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 14425, 'wall': 1797091536.2906225, 'mono': 94.492828872}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 14425, 'wall': 1797091536.2927644, 'mono': 94.494970964}], 'baseline_state': '3', 'final_state': '4', 'mode': 'any'}
+M217: agent-die judge agent-die-after-thaw PASS
+M217: --- synth scenario guardian-die-preresume mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario guardian-die-preresume harness rc=0
+1797091539.763466 [agent] {"event": "M217_RESULT", "scenario": "guardian-die-preresume", "verdict": "PASS", "detail_keys": ["criu_reaped", "empty", "final", "freeze_proof", "state_after"], "who": "agent", "pid": 14479, "wall": 1797091539.7624125, "mono": 97.964619021}
+M217: synth guardian-die-preresume PASS
+M217: --- synth scenario criu-kill-midrestore mode=criu orig_fd1=28994 orig_fd2=28995 ---
+scenario criu-kill-midrestore harness rc=0
+1797091659.952347 [agent] {"event": "M217_RESULT", "scenario": "criu-kill-midrestore", "verdict": "PASS", "detail_keys": ["criu_reaped", "empty", "final", "state_after"], "who": "agent", "pid": 14533, "wall": 1797091659.9512556, "mono": 218.153462277}
+M217: synth criu-kill-midrestore PASS
+M217: --- synth scenario helper-cleanup mode=criu-helper orig_fd1=28994 orig_fd2=28995 ---
+scenario helper-cleanup harness rc=0
+1797091666.800516 [agent] {"event": "M217_RESULT", "scenario": "helper-cleanup", "verdict": "PASS", "detail_keys": ["counters_after", "criu_reap", "disarm", "empty", "err_buf_head", "err_buf_len", "final", "freeze_proof", "gev_criu_exited", "helper", "out_buf_head", "out_buf_len", "registration", "registration_root", "root_alive_after_final", "root_ppid", "terminate"], "who": "agent", "pid": 14559, "wall": 1797091666.7991257, "mono": 225.001332337}
+M217: synth helper-cleanup PASS
+M217: --- synth scenario helper-escape mode=criu-helper-escape orig_fd1=28994 orig_fd2=28995 ---
+scenario helper-escape harness rc=0
+1797091673.646510 [agent] {"event": "M217_RESULT", "scenario": "helper-escape", "verdict": "PASS", "detail_keys": ["counters_after", "criu_reap", "disarm", "empty", "err_buf_head", "err_buf_len", "final", "freeze_proof", "gev_criu_exited", "helper", "out_buf_head", "out_buf_len", "registration", "registration_root", "root_alive_after_final", "root_ppid", "terminate"], "who": "agent", "pid": 14614, "wall": 1797091673.6455505, "mono": 231.847757179}
+M217: synth helper-escape PASS
+=== PHASE real: fresh M2.15 capture + harness restore ===
+import code=200
+real container cid=24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec host_pid=14748
+src fd0 -> /dev/null
+src fd1 -> pipe:[31277]
+src fd2 -> pipe:[31278]
+Name:	workload
+State:	S (sleeping)
+PPid:	14725
+NSpid:	14748	1
+src cgroup: 0::/kiri/24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec
+271 103 0:41 / / rw,relatime - overlay overlay rw,lowerdir=ecb30fcf850df5920e551db7906176ca3aae838ce8fc759c57e9d2d2595a8f61,upperdir=/var/lib/kiri/containers/24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec/upper,workdir=/var/lib/kiri/containers/24221f62a4f66d5dec5c9e17b15e5f4c49e0758d9a67152ef34d05a220ce13ec/work,redirect_dir=nofollow,uuid=on,nouserxattr
+orig fd0=/dev/null fd1=31277 fd2=31278
+pre-capture counter=counter=23
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1448 filtered out; finished in 0.13s
+
+post-capture counter=counter=33 (original resumed)
+MANIFEST_OK ckpt-345913669675d6d4cf56 criu_files= 36
+lower=ecb30fcf850df5920e551db7906176ca3aae838ce8fc759c57e9d2d2595a8f61 layer=/var/lib/kiri/layers/ecb30fcf850df5920e551db7906176ca3aae838ce8fc759c57e9d2d2595a8f61
+prep_real real-happy upper_state=23 pre_counter=counter=23
+M217: --- real scenario real-happy behavior=happy mode=criu ---
+real real-happy rc=0 state_after=38
+M217: real real-happy PASS
+prep_real real-negative-freeze-kill upper_state=23 pre_counter=counter=23
+M217: --- real scenario real-negative-freeze-kill behavior=negative-freeze-kill mode=criu ---
+real real-negative-freeze-kill rc=0 state_after=23
+M217: real real-negative-freeze-kill PASS
+prep_real real-agentdie-preresume upper_state=23 pre_counter=counter=23
+M217: --- real scenario real-agentdie-preresume behavior=agent-die-preresume-after-freeze mode=criu ---
+/tmp/m217/scripts/guest-02-m217.sh: line 295: 14992 Killed                  timeout 240 python3 "$S/m217_harness.py" agent --scenario "$behavior" --label "$name" --images "$M/extract/criu" --root "$REALROOT" --dest-cgroup "/sys/fs/cgroup/m217/$name" --ext-hostname "$REALETC/hostname" --ext-hosts "$REALETC/hosts" --ext-resolvconf "$REALETC/resolv.conf" --orig-fd1 "$RFD1" --orig-fd2 "$RFD2" --state-file "$REALUPPER/state.txt" --launcher-mode "$mode" --heartbeat-file "$M/results/$name-heartbeat.log" --result-dir "$M/results" > "$M/logs/$name.log" 2>&1
+real real-agentdie-preresume rc=137 state_after=23
+judge real-agentdie-preresume guardian_pid=14994
+JUDGE real-agentdie-preresume ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 14994, 'wall': 1797091695.345129, 'mono': 253.547335359}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 14994, 'wall': 1797091695.3462486, 'mono': 253.54845545}], 'baseline_state': '23', 'final_state': '23', 'mode': 'eq'}
+M217: agent-die judge real-agentdie-preresume PASS
+=== PHASE systemd: KillMode=mixed supervisor->agent->guardian ===
+unit kiri-m217-happy: MainPID=15101 KillMode=mixed SubState=running 
+unit kiri-m217-happy after: MainPID=0 ActiveState=inactive SubState=dead 
+Dec 12 16:08:16 kiri-netns-lab systemd[1]: Started kiri-m217-happy.service - Kiri M2.17 PoC unit.
+Dec 12 16:08:21 kiri-netns-lab systemd[1]: kiri-m217-happy.service: Deactivated successfully.
+Dec 12 16:08:21 kiri-netns-lab systemd[1]: kiri-m217-happy.service: Consumed 5.784s CPU time, 17.1M memory peak, 0B memory swap peak.
+M217: systemd systemd-happy PASS
+unit kiri-m217-happy stopped: MainPID=0 ActiveState=inactive SubState=dead  left_harness=none
+dest systemd-happy procs after stop:  events=populated 0 frozen 1 
+unit kiri-m217-agentdie: MainPID=15226 KillMode=mixed SubState=running 
+unit kiri-m217-agentdie after: MainPID=0 ActiveState=inactive SubState=dead 
+Dec 12 16:08:25 kiri-netns-lab systemd[1]: Started kiri-m217-agentdie.service - Kiri M2.17 PoC unit.
+Dec 12 16:08:28 kiri-netns-lab systemd[1]: kiri-m217-agentdie.service: Deactivated successfully.
+Dec 12 16:08:28 kiri-netns-lab systemd[1]: kiri-m217-agentdie.service: Consumed 2.706s CPU time, 17.0M memory peak, 0B memory swap peak.
+judge systemd-agentdie guardian_pid=15229
+JUDGE systemd-agentdie ok=True detail={'recovery_events': 1, 'empty_proof': True, 'guardian_reap_attempt': "ChildProcessError errno=10 (not guardian's child)", 'frozen_first': True, 'criu_pidfd_sigkill_events': [{'event': 'CRIU_PIDFD_SIGKILL', 'res': -3, 'who': 'guardian', 'pid': 15229, 'wall': 1797091707.963636, 'mono': 266.165842458}], 'cgroup_kill_events': [{'event': 'CGROUP_KILL_WRITTEN', 'res': 0, 'frozen_first': True, 'who': 'guardian', 'pid': 15229, 'wall': 1797091707.96575, 'mono': 266.167956863}], 'baseline_state': '3', 'final_state': '3', 'mode': 'eq'}
+M217: agent-die judge systemd-agentdie PASS
+unit kiri-m217-agentdie stopped: MainPID=0 ActiveState=inactive SubState=dead  left_harness=none
+dest systemd-agentdie procs after stop:  events=populated 0 frozen 1 
+=== final ===
+SCENARIO clone-poc VERDICT PASS
+M217: clone poc PASS
+synth images count=31
+M217: --- synth scenario happy mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO happy VERDICT PASS
+M217: synth happy PASS
+dest happy events after: populated 0 frozen 1  procs=
+M217: --- synth scenario happy-two-stage mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO happy-two-stage VERDICT PASS
+M217: synth happy-two-stage PASS
+dest happy-two-stage events after: populated 0 frozen 1  procs=
+M217: --- synth scenario negative-nofreeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO negative-nofreeze VERDICT EXPECTED_FAILOPEN_OBSERVED
+M217: synth negative-nofreeze FAIL-OPEN OBSERVED (expected evidence)
+dest negative-nofreeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario negative-freeze-kill mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO negative-freeze-kill VERDICT PASS
+M217: synth negative-freeze-kill PASS
+dest negative-freeze-kill events after: populated 0 frozen 1  procs=
+M217: --- synth scenario postrestore-negative mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO postrestore-negative VERDICT PASS
+M217: synth postrestore-negative PASS
+dest postrestore-negative events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-preresume-before-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-preresume-before-freeze VERDICT PASS
+M217: agent-die judge agent-die-preresume-before-freeze PASS
+dest agent-die-preresume-before-freeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-preresume-after-freeze mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-preresume-after-freeze VERDICT PASS
+M217: agent-die judge agent-die-preresume-after-freeze PASS
+dest agent-die-preresume-after-freeze events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-after-positive-before-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-after-positive-before-thaw VERDICT PASS
+M217: agent-die judge agent-die-after-positive-before-thaw PASS
+dest agent-die-after-positive-before-thaw events after: populated 0 frozen 1  procs=
+M217: --- synth scenario agent-die-after-thaw mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO agent-die-after-thaw VERDICT PASS
+M217: agent-die judge agent-die-after-thaw PASS
+dest agent-die-after-thaw events after: populated 0 frozen 1  procs=
+M217: --- synth scenario guardian-die-preresume mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO guardian-die-preresume VERDICT PASS
+M217: synth guardian-die-preresume PASS
+dest guardian-die-preresume events after: populated 0 frozen 1  procs=
+M217: --- synth scenario criu-kill-midrestore mode=criu orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO criu-kill-midrestore VERDICT PASS
+M217: synth criu-kill-midrestore PASS
+dest criu-kill-midrestore events after: populated 0 frozen 1  procs=
+M217: --- synth scenario helper-cleanup mode=criu-helper orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO helper-cleanup VERDICT PASS
+M217: synth helper-cleanup PASS
+dest helper-cleanup events after: populated 0 frozen 1  procs=
+M217: --- synth scenario helper-escape mode=criu-helper-escape orig_fd1=28994 orig_fd2=28995 ---
+SCENARIO helper-escape VERDICT PASS
+M217: synth helper-escape PASS
+dest helper-escape events after: populated 0 frozen 1  procs=
+real images: 36 fileslocks_present=no
+M217: --- real scenario real-happy behavior=happy mode=criu ---
+SCENARIO real-happy VERDICT PASS
+M217: real real-happy PASS
+M217: --- real scenario real-negative-freeze-kill behavior=negative-freeze-kill mode=criu ---
+SCENARIO real-negative-freeze-kill VERDICT PASS
+M217: real real-negative-freeze-kill PASS
+M217: --- real scenario real-agentdie-preresume behavior=agent-die-preresume-after-freeze mode=criu ---
+SCENARIO real-agentdie-preresume VERDICT PASS
+M217: agent-die judge real-agentdie-preresume PASS
+SCENARIO systemd-happy VERDICT PASS
+M217: systemd systemd-happy PASS
+SCENARIO systemd-agentdie VERDICT PASS
+M217: agent-die judge systemd-agentdie PASS
+RESULT_OK

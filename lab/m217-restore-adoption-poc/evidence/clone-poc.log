@@ -1,0 +1,38 @@
+1797091496.722881 [clonepoc] poc pid=13919 ppid=13907 launcher=/opt/m217/bin/m217_launcher
+1797091496.743241 [clonepoc] reap_generic[control] pid=13921 status=1792
+1797091496.743277 [clonepoc] CLONEPOC|sigchld-control-normal-child|PASS|signalfd=[(17, 13921)] reaped=[(13921, 1792)] child=13921
+1797091497.044900 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|ppid-is-agent|PASS|child=13923 ppid=13919 agent=13919 guardian=13922
+1797091497.044919 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|pidfd-at-clone-before-gate|PASS|pidfd=10 fds=[5]
+1797091497.044934 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|cgroup-atomic-gated|PASS|cgroup=/m217/clonepoc want=/m217/clonepoc
+1797091497.044937 [clonepoc] CLONEPOC|parentage-pidfd-cgroup-mntns|newmnt-marker-copied|PASS|mnt_diff=True marker_in_child_mountinfo=True
+1797091497.045075 [clonepoc] after GO: {'event': 'GATE_RELEASED', 't_gate': 1797091497.0450025} {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13923\nLAUNCHER_STARTED mode=sleep pid=13923 ppid=13919 starttime=5524 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}
+1797091497.045180 [clonepoc] exit report: {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091497.0451536, 'log_extra': 'LAUNCHER_PREGATE pid=13923\nLAUNCHER_STARTED mode=sleep pid=13923 ppid=13919 starttime=5524 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}
+1797091497.245284 [clonepoc] reap_generic[basic-cleanup] pid=13922 status=9
+1797091497.245302 [clonepoc] reap_generic[basic-cleanup] pid=13923 status=9
+1797091497.245317 [clonepoc] wall reap after cleanup ECHILD 10
+1797091499.049011 [clonepoc] exit reports: [{'event': 'GATE_RELEASED', 't_gate': 1797091497.546572}, {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13925\nLAUNCHER_STARTED mode=sleep pid=13925 ppid=13919 starttime=5574 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}, {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091497.8468606, 'log_extra': 'LAUNCHER_PREGATE pid=13925\nLAUNCHER_STARTED mode=sleep pid=13925 ppid=13919 starttime=5574 cgroup=0::/m217/clonepoc mnt=mnt:[4026532219]\n'}]
+1797091499.049043 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|sigchld-for-cloneparent-observed|PASS|delivered=[(17, 13925)] all=[(17, 13923), (17, 13925)]
+1797091499.049048 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|zombie-until-agent-reap|PASS|state_after_exit_before_agent_reap={'state': 'Z', 'ppid': 13919, 'starttime': 5574}
+1797091499.049051 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|guardian-cannot-reap|PASS|guardian_waitpid=ChildProcessError errno=10
+1797091499.049069 [clonepoc] reap_generic[exit-test] pid=13925 status=1792
+1797091499.049082 [clonepoc] CLONEPOC|exit-sigchld-reap-semantics|agent-reap-exit7|PASS|generic_reaped_criu_like=True wall=None code=7 all=[(13925, 1792)]
+1797091499.249181 [clonepoc] reap_generic[exit-test-guardian] pid=13924 status=0
+1797091499.851050 [clonepoc] waitid result ints=(17, 0, 1, 0, 13927, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0) child=13927
+1797091499.851161 [clonepoc] CLONEPOC|waitid-p_pidfd|PASS|waitid_ints=(17, 0, 1, 0, 13927, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0) wall_reap=(13927, 2304, 9)
+1797091500.051288 [clonepoc] reap_generic[waitid-guardian] pid=13926 status=0
+1797091500.352176 [clonepoc] invalid combo reply: {'event': 'CLONE3_FAIL', 'errno': 22, 'err': '[Errno 22] Invalid argument'}
+1797091500.352201 [clonepoc] CLONEPOC|invalid-cloneparent-exit-signal|PASS|reply={'event': 'CLONE3_FAIL', 'errno': 22, 'err': '[Errno 22] Invalid argument'}
+1797091500.552292 [clonepoc] reap_generic[invalid] pid=13928 status=0
+1797091500.853075 [clonepoc] clone2 pipe data: 'intermediate-clone2-ok grandchild=13930\n' intermediate=13929 poc=13919
+1797091500.853113 [clonepoc] clone2 more: '13930 13919\n'
+1797091500.853185 [clonepoc] CLONEPOC|clone2-parent-no-pidfd|PASS|grandchild=13930 ppid_is_poc_agent=True no_pidfd_by_construction=True raw='intermediate-clone2-ok grandchild=13930'
+1797091500.853194 [clonepoc] reap_generic[clone2] pid=13929 status=0
+1797091502.854165 [clonepoc] reap_generic[clone2] pid=13930 status=0
+1797091503.205770 [clonepoc] grandchild=13936 ppid=13919 agent=13919 guardian=13934 child=13935 prctl=0
+1797091503.205788 [clonepoc] CLONEPOC|orphan-reparents-to-agent-subreaper|PASS|grandchild_ppid=13919 agent=13919
+1797091503.205833 [clonepoc] orphan reports [{'event': 'GATE_RELEASED', 't_gate': 1797091503.1556256}, {'event': 'LAUNCHER_FIRST', 'text': 'LAUNCHER_PREGATE pid=13935\n'}, {'event': 'CHILD_EXITED', 'pidfd_readable': True, 'guardian_waitpid': 'ChildProcessError errno=10', 't': 1797091503.1557837, 'log_extra': 'LAUNCHER_PREGATE pid=13935\n'}]
+1797091503.205854 [clonepoc] reap_generic[orphan] pid=13935 status=1280
+1797091503.255965 [clonepoc] reap_generic[orphan] pid=13936 status=9
+1797091503.255991 [clonepoc] orphan reaped=[(13935, 1280), (13936, 9)]
+1797091503.456097 [clonepoc] reap_generic[orphan-guardian] pid=13934 status=0
+1797091503.756224 [clonepoc] CLONEPOC_DONE failures=[]
