@@ -109,8 +109,9 @@ pub fn serve(conn: File, paths: &Paths) -> io::Result<()> {
     // were swept); never let it accumulate across restarts.
     super::checkpoint::cleanup_stale(paths);
     let mut procs: HashMap<libc::pid_t, Proc> = HashMap::new();
-    let served = serve_loop(conn, paths, &mut procs);
-    leave(&mut procs, super::transport::is_host_process());
+    let mut pending_exits = PendingExits::default();
+    let served = serve_loop(conn, paths, &mut procs, &mut pending_exits);
+    leave(&mut procs, &mut pending_exits, super::transport::is_host_process());
     served
 }
 
@@ -120,9 +121,9 @@ pub fn serve(conn: File, paths: &Paths) -> io::Result<()> {
 /// way (see `Process::wait_root`): on a Linux host, everything is then
 /// stopped and torn down (`run` sweeps what is left after this); in the
 /// VM, which powers off next, it is waited for.
-fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
+fn leave(procs: &mut HashMap<libc::pid_t, Proc>, pending_exits: &mut PendingExits, host_process: bool) {
     if host_process {
-        stop_containers(procs);
+        stop_containers(procs, pending_exits);
     } else {
         for p in procs.values_mut() {
             p.run.wait_root();
@@ -131,7 +132,12 @@ fn leave(procs: &mut HashMap<libc::pid_t, Proc>, host_process: bool) {
     super::rmtree::stop_trash_reaper();
 }
 
-fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Proc>) -> io::Result<()> {
+fn serve_loop(
+    mut conn: File,
+    paths: &Paths,
+    procs: &mut HashMap<libc::pid_t, Proc>,
+    pending_exits: &mut PendingExits,
+) -> io::Result<()> {
     let sigfd = child_signals()?;
     // In the VM a DHCP lease gives the uplink and DNS; on a Linux host the
     // host has them already.
@@ -329,7 +335,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 continue;
             }
             if term.as_ref().is_some_and(|t| t.as_raw_fd() == pfd.fd) {
-                stop_containers(procs);
+                stop_containers(procs, pending_exits);
                 return Ok(());
             }
             if let Some(f) = firewall.as_ref().filter(|f| f.as_raw_fd() == pfd.fd) {
@@ -454,7 +460,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 // a live container init (such as systemd reopening /dev/console)
                 // can reopen its terminal; an exec's unnamed pts slave cannot.
                 if p.run.tty && p.run.container.is_none() && p.exited.is_none() {
-                    reap(procs);
+                    reap(procs, pending_exits);
                 }
                 let p = procs.get_mut(&pid).expect("owner found it");
                 if keep_hung_tty(p.run.tty, p.run.container.is_some(), p.exited.is_some()) {
@@ -486,7 +492,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
 
         if fds[1].revents != 0 {
             drain_signals(&sigfd);
-            reap(procs);
+            reap(procs, pending_exits);
         }
         if !host_process && super::relay::take_vm_relays_crash() {
             vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
@@ -511,7 +517,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                 // The host went away: on a Linux host, the daemon died. Its
                 // containers do not outlive it (there is no live restore).
                 if host_process {
-                    stop_containers(procs);
+                    stop_containers(procs, pending_exits);
                 }
                 return Ok(());
             }
@@ -526,7 +532,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                     if host_process {
                         // The daemon has stopped them Docker's way already;
                         // what is left is killed and torn down.
-                        stop_containers(procs);
+                        stop_containers(procs, pending_exits);
                     } else {
                         for p in procs.values_mut().filter(|p| p.exited.is_none()) {
                             // Never half-way through filling a volume.
@@ -1538,7 +1544,7 @@ fn child_signals() -> io::Result<OwnedFd> {
 /// Linux host: every process still running is killed and reaped (a few
 /// seconds at most), and each container torn down: mounts, cgroup, and the
 /// writable layer of a `--rm` one. Veths go with their network namespaces.
-fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
+fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>, pending_exits: &mut PendingExits) {
     super::copy::stop_all();
     for p in procs.values_mut().filter(|p| p.exited.is_none()) {
         // Never half-way through filling a volume (see `Process::wait_root`).
@@ -1548,7 +1554,7 @@ fn stop_containers(procs: &mut HashMap<libc::pid_t, Proc>) {
     }
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        reap(procs);
+        reap(procs, pending_exits);
         if procs.values().all(|p| p.exited.is_some()) || std::time::Instant::now() >= deadline {
             break;
         }
@@ -1679,7 +1685,120 @@ fn running<'a>(procs: &'a HashMap<libc::pid_t, Proc>, id: &str) -> Option<&'a Pr
     procs.values().find(|p| p.run.id == id && p.exited.is_none())
 }
 
-fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
+/// C2 (M2.20): pending-exit ownership for restore children.
+///
+/// A restore CRIU process is created by the guardian with
+/// `clone3(CLONE_PARENT)`, so it is *our* child and the generic
+/// `waitpid(-1, WNOHANG)` reaper below can — and usually will —
+/// consume its exit before the restore state machine looks. The
+/// restore path registers the child's validated identity
+/// `(pid, starttime)` **before the launcher gate is released**
+/// (the guardian reports both immediately after clone3 returns
+/// and stores its pidfd), and the reaper records the exit here
+/// instead of discarding it on a `procs`-map miss. The restore
+/// operation then takes the exact recorded outcome with
+/// [`PendingExits::take`]; the entry is removed only by that take,
+/// so a reused pid afterwards cannot be confused with the pending
+/// child. Ordinary container/exec exits keep their existing
+/// behaviour (recorded on their `Proc`), and exits of children
+/// nobody registered (usage jobs, relay workers) are counted in
+/// `unknown_exits` — observable, never confused with a pending
+/// restore child. Exactly one path consumes each exit: the exit
+/// is recorded here *or* on the `Proc`, by pid, in the same reap
+/// pass; the restore state machine never `waitpid`s a registered
+/// CRIU pid itself.
+#[derive(Debug, Default)]
+pub struct PendingExits {
+    /// pid -> (starttime at registration, recorded exit once reaped).
+    tracked: HashMap<libc::pid_t, (u64, Option<(i32, u64)>)>,
+    /// Reaped children that were neither in `procs` nor registered
+    /// here. Counted so the discard is observable in tests/logs
+    /// plumbing rather than silent.
+    pub unknown_exits: u64,
+}
+
+impl PendingExits {
+    /// Registers a pending restore child identity. Called before
+    /// the gate release that lets the child execute, so no exit
+    /// can be reaped before its identity is recorded. Re-registering
+    /// the same pid replaces the stale entry (a previous restore
+    /// that never consumed its exit must not block a new attempt —
+    /// the old entry's pid is dead or its restore is over).
+    pub fn register(&mut self, pid: libc::pid_t, starttime: u64) {
+        self.tracked.insert(pid, (starttime, None));
+    }
+
+    /// Records a reaped exit. Returns `true` when `pid` is a
+    /// registered pending child (the exit is retained for
+    /// [`Self::take`]); `false` for ordinary/unknown children.
+    pub fn record_exit(&mut self, pid: libc::pid_t, code: i32, now_ns: u64) -> bool {
+        match self.tracked.get_mut(&pid) {
+            Some((_, slot)) => {
+                if slot.is_none() {
+                    *slot = Some((code, now_ns));
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `pid` is currently registered (exited or not).
+    pub fn is_tracked(&self, pid: libc::pid_t) -> bool {
+        self.tracked.contains_key(&pid)
+    }
+
+    /// The recorded exit for `(pid, starttime)`, if the generic
+    /// reaper already consumed it. Does not remove the entry.
+    pub fn peek(&self, pid: libc::pid_t, starttime: u64) -> Option<(i32, u64)> {
+        match self.tracked.get(&pid) {
+            Some((want, slot)) if *want == starttime => *slot,
+            _ => None,
+        }
+    }
+
+    /// Takes and removes the entry for `(pid, starttime)`: the whole
+    /// outcome `(code, reaped_ns)` if reaped, `Some(None)` if
+    /// registered but not yet reaped, `None` if the identity does
+    /// not match any registration (wrong starttime = pid reuse or
+    /// a different child — never confused with the pending one).
+    pub fn take(&mut self, pid: libc::pid_t, starttime: u64) -> Option<Option<(i32, u64)>> {
+        match self.tracked.get(&pid) {
+            Some((want, _)) if *want == starttime => Some(self.tracked.remove(&pid).unwrap().1),
+            _ => None,
+        }
+    }
+
+    /// Drops a registration without consuming an exit (restore
+    /// abort paths that proved death via a pidfd instead). Returns
+    /// whether an entry was present.
+    pub fn forget(&mut self, pid: libc::pid_t) -> bool {
+        self.tracked.remove(&pid).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracked.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_empty()
+    }
+}
+
+/// The exit code `reap` reports for a wait status: the exit code,
+/// or `128 + signal`. `None` for stopped/continued statuses the
+/// plain `WNOHANG` reap never asks for.
+fn reap_code(status: libc::c_int) -> Option<i32> {
+    if libc::WIFEXITED(status) {
+        Some(libc::WEXITSTATUS(status))
+    } else if libc::WIFSIGNALED(status) {
+        Some(128 + libc::WTERMSIG(status))
+    } else {
+        None
+    }
+}
+
+fn reap(procs: &mut HashMap<libc::pid_t, Proc>, pending: &mut PendingExits) {
     loop {
         let mut status = 0;
         // SAFETY: plain waitpid on any child.
@@ -1687,16 +1806,22 @@ fn reap(procs: &mut HashMap<libc::pid_t, Proc>) {
         if pid <= 0 {
             return;
         }
-        let code = if libc::WIFEXITED(status) {
-            libc::WEXITSTATUS(status)
-        } else if libc::WIFSIGNALED(status) {
-            128 + libc::WTERMSIG(status)
-        } else {
+        let Some(code) = reap_code(status) else {
             continue;
         };
         super::copy::exited(pid);
         super::relay::exited(pid);
         super::rmtree::exited(pid);
+        // C2: a registered pending restore child (CRIU) is not in
+        // `procs`; retain its exit instead of discarding it. This
+        // is the single consumption point for that exit.
+        if pending.record_exit(pid, code, sys::boottime_ns()) {
+            continue;
+        }
+        let known = procs.contains_key(&pid);
+        if !known {
+            pending.unknown_exits += 1;
+        }
         if let Some(p) = procs.get_mut(&pid) {
             // A build step's ssh agent relays last as long as its process.
             super::stepssh::forget(&p.run.id);
@@ -1723,8 +1848,93 @@ fn polling_paused(exited: bool, tty_hup: Option<std::time::Instant>) -> bool {
 
 #[cfg(test)]
 mod running_tests {
-    use super::{Process, await_start, live_pid, netns_pid, new_proc, rename_allowed, running, running_pid, settle_roots};
+    use super::{PendingExits, Process, await_start, live_pid, netns_pid, new_proc, reap_code, rename_allowed, running, running_pid, settle_roots};
     use std::collections::HashMap;
+
+    #[test]
+    fn reap_code_maps_exit_and_signal_statuses() {
+        // exit(7) -> status 7<<8; killed by SIGKILL(9) -> signal 9.
+        assert_eq!(reap_code(7 << 8), Some(7));
+        assert_eq!(reap_code(0), Some(0));
+        assert_eq!(reap_code(9), Some(128 + 9));
+        // Stopped (WIFSTOPPED: 0x7f low byte, signal 19 high) is not an exit.
+        assert_eq!(reap_code(0x137f), None);
+    }
+
+    #[test]
+    fn pending_exit_survives_generic_reap_before_restore_looks() {
+        let mut pending = PendingExits::default();
+        // Registered before the launcher gate is released.
+        pending.register(4242, 111_222);
+        assert!(pending.is_tracked(4242));
+        assert_eq!(pending.peek(4242, 111_222), None, "not exited yet");
+        assert_eq!(pending.peek(4242, 999), None, "wrong starttime never matches");
+        // The generic reaper consumes the exit first (common case).
+        assert!(pending.record_exit(4242, 0, 5_000));
+        assert_eq!(pending.peek(4242, 111_222), Some((0, 5_000)));
+        // The restore operation retrieves the exact outcome once,
+        // and the entry is gone afterwards.
+        assert_eq!(pending.take(4242, 111_222), Some(Some((0, 5_000))));
+        assert_eq!(pending.take(4242, 111_222), None, "consumed entries do not replay");
+        assert!(!pending.is_tracked(4242));
+    }
+
+    #[test]
+    fn pending_exit_take_before_reap_reports_registered_unexited() {
+        let mut pending = PendingExits::default();
+        pending.register(777, 42);
+        assert_eq!(pending.take(777, 42), Some(None), "registered, not yet reaped");
+        // After the take the registration is gone: a later reap of
+        // any pid reports unknown, never the consumed child.
+        assert!(!pending.record_exit(777, 137, 1));
+    }
+
+    #[test]
+    fn pending_exit_identity_survives_pid_reuse_after_consumption() {
+        let mut pending = PendingExits::default();
+        pending.register(100, 1000);
+        assert!(pending.record_exit(100, 1, 10));
+        assert_eq!(pending.take(100, 1000), Some(Some((1, 10))));
+        // The kernel reuses pid 100 for a new process, registered
+        // under its own starttime by a later restore: the old exit
+        // must not leak into the new registration.
+        pending.register(100, 2000);
+        assert_eq!(pending.peek(100, 2000), None);
+        assert_eq!(pending.take(100, 1000), None, "old identity cannot take the new entry");
+        assert!(pending.record_exit(100, 0, 20));
+        assert_eq!(pending.take(100, 2000), Some(Some((0, 20))));
+    }
+
+    #[test]
+    fn ordinary_and_unknown_exits_are_not_confused_with_pending() {
+        let mut pending = PendingExits::default();
+        pending.register(500, 55);
+        // An ordinary container child and an unrelated child exit
+        // while the CRIU child is pending: neither is recorded as
+        // the pending child's exit.
+        assert!(!pending.record_exit(501, 3, 100));
+        assert!(!pending.record_exit(502, 137, 101));
+        assert_eq!(pending.peek(500, 55), None);
+        assert!(pending.is_tracked(500));
+        // The pending child's own (killed) exit is the one retained.
+        assert!(pending.record_exit(500, 137, 102));
+        assert_eq!(pending.take(500, 55), Some(Some((137, 102))));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn pending_exit_first_record_wins_and_forget_drops_registration() {
+        let mut pending = PendingExits::default();
+        pending.register(9, 90);
+        assert!(pending.record_exit(9, 0, 1));
+        // A duplicate record (impossible from one reap pass) never
+        // overwrites the first outcome.
+        assert!(pending.record_exit(9, 137, 2));
+        assert_eq!(pending.peek(9, 90), Some((0, 1)));
+        assert!(pending.forget(9));
+        assert!(!pending.forget(9), "already gone");
+        assert!(!pending.is_tracked(9));
+    }
 
     #[test]
     fn a_dns_rename_changes_only_a_live_containers_own_address() {
@@ -2087,7 +2297,7 @@ mod running_tests {
             alive
         });
         let t = std::time::Instant::now();
-        super::leave(&mut procs, true);
+        super::leave(&mut procs, &mut super::PendingExits::default(), true);
         let waited = t.elapsed();
         assert!(speaker.join().unwrap(), "not killed while it was still making its root");
         assert!(waited >= std::time::Duration::from_millis(140), "left after {waited:?}, before the child spoke");
