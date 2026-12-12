@@ -22,6 +22,11 @@
 //! `tonic::Status::unimplemented`.
 //! `cni.rs` (M2.4) is the native CNI discovery/executor; RunPodSandbox
 //! runs CNI ADD against the pause netns before READY (lifecycle.rs).
+//! `checkpoint.rs` (M2.13) is the checkpoint artifact foundation: the
+//! versioned manifest types, structural/compatibility validation and
+//! registry-state model of `docs/native-cri/checkpoint-artifact-format.md`.
+//! It captures nothing and invokes no CRIU; the checkpoint RPCs remain
+//! `Unimplemented`.
 //!
 //! `config.rs` captures and validates the CRI runtime configuration once at
 //! server start (from `daemon::run`, never per RPC): the pause image
@@ -79,6 +84,10 @@
 //! daemon — including the degraded-storage path and every other consumer of
 //! `daemon/mod.rs::run` — from needing `protoc` on PATH.
 
+// M2.13 foundation: exercised by unit tests, consumed by the capture
+// milestone; nothing calls it yet, so the dead-code lint would be noise.
+#[allow(dead_code)]
+pub(crate) mod checkpoint;
 pub(crate) mod cni;
 pub(crate) mod config;
 pub(crate) mod containers;
