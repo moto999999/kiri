@@ -690,6 +690,9 @@ fn serve_loop(
                             new_stdout_pipe_inode: 0,
                             new_stderr_pipe_inode: 0,
                             stdin_kind: owned.stdin_kind,
+                            cgroup_path: String::new(),
+                            cgroup_ino: 0,
+                            cgroup_dev: 0,
                         };
                         kiri_proto::encode_restore_prepare_report(&mut out, &report)
                     } else {

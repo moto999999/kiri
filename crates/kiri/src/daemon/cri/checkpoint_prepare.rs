@@ -959,6 +959,9 @@ pub(crate) mod tests {
             new_stdout_pipe_inode: 0,
             new_stderr_pipe_inode: 0,
             stdin_kind: restore_prep::STREAM_DEV_NULL,
+            cgroup_path: "/sys/fs/cgroup/kiri/restore-attempt-x".into(),
+            cgroup_ino: 7,
+            cgroup_dev: 8,
         }
     }
 

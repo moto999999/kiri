@@ -43,6 +43,9 @@ use super::checkpoint_prepare::{
     prepare_checkpoint_restore,
 };
 use super::checkpoint_prober::{CriuProbe, CriuProbeState};
+use super::checkpoint_recovery::{
+    AttemptCgroupOps, AttemptIdentity, RecoveryOutcome, recover_attempt,
+};
 use super::checkpoint_registry::{CheckpointRegistry, RegistryError};
 use crate::daemon::engine::{
     Engine, Error as EngineError, Limits, RestartPolicy, RestoreIntent, RestorePhase, Spec,
@@ -190,6 +193,12 @@ pub trait RestoreAgent: Send + Sync {
     /// Live-process facts for a container id (lost-response
     /// reconciliation): a running adopted root reports `OK` + pid.
     fn facts(&self, container_id: &str) -> io::Result<CheckpointFactsReportOwned>;
+    /// Whether the agent link is known lost (terminal for this link;
+    /// facts/discard cannot succeed through it). Production: the
+    /// VmLink reader has published loss. Fakes default to false.
+    fn link_lost(&self) -> bool {
+        false
+    }
 }
 
 /// Adapters from the combined trait to the existing thin traits.
@@ -253,6 +262,9 @@ impl RestoreAgent for VmRestoreAgent {
     }
     fn facts(&self, container_id: &str) -> io::Result<CheckpointFactsReportOwned> {
         self.0.checkpoint_facts(container_id)
+    }
+    fn link_lost(&self) -> bool {
+        self.0.is_disconnected()
     }
 }
 
@@ -482,15 +494,68 @@ fn fail_intent(
     err(code, detail.into()).with_container(id, degraded)
 }
 
+/// Daemon-side fallback for agent/guardian loss (M2.22 §4): only
+/// when the agent link is known lost (facts/discard cannot succeed
+/// through it) and the attempt's cgroup identity was recorded at
+/// preparation. Freezes the proven attempt cgroup first (fast),
+/// then kills and proves emptiness (`checkpoint_recovery`).
+/// Returns true only on `ProvenEmpty` — process termination proven;
+/// agent-side staging files remain for the agent-restart sweep, they
+/// hold no running workload. Any other outcome keeps the intent
+/// Degraded with resources retained, never claimed as cleaned up.
+fn daemon_link_loss_fallback(
+    agent: &dyn RestoreAgent,
+    identity: &AttemptIdentity,
+    cgroup_ops: &dyn AttemptCgroupOps,
+    container_id: &str,
+) -> bool {
+    if !agent.link_lost() {
+        return false;
+    }
+    match recover_attempt(
+        identity,
+        cgroup_ops,
+        Duration::from_millis(500),
+        Duration::from_millis(25),
+    ) {
+        RecoveryOutcome::ProvenEmpty { members_seen } => {
+            crate::diag::error!(
+                "checkpoint restore daemon fallback proved the attempt cgroup empty after agent link loss",
+                container = &container_id[..12.min(container_id.len())],
+                members_seen = members_seen,
+            );
+            true
+        }
+        RecoveryOutcome::IdentityMismatch => {
+            crate::diag::error!(
+                "checkpoint restore daemon fallback refused: attempt cgroup identity mismatch after agent link loss (resources retained)",
+                container = &container_id[..12.min(container_id.len())],
+            );
+            false
+        }
+        RecoveryOutcome::Unproven { reason } => {
+            crate::diag::error!(
+                "checkpoint restore daemon fallback could not prove cleanup after agent link loss (resources retained)",
+                container = &container_id[..12.min(container_id.len())],
+                reason = reason,
+            );
+            false
+        }
+    }
+}
+
 /// Runs one full restore transaction. See the module docs for the
 /// phase model. `layer_exists` answers whether a manifest layer
 /// digest is present in the local trusted image store.
+/// `cgroup_ops` is the daemon fallback's cgroupfs seam (real ops in
+/// production; only consulted after a proven agent-link loss).
 pub fn restore_checkpoint(
     engine: &Engine,
     registry: &Arc<CheckpointRegistry>,
     agent: &dyn RestoreAgent,
     probe: &dyn RestoreHostProbe,
     layer_exists: &dyn Fn(&str) -> bool,
+    cgroup_ops: &dyn AttemptCgroupOps,
     request: &RestoreRequest,
 ) -> Result<RestoreOutcome, RestoreError> {
     if !engine.checkpoint_restore_enabled() {
@@ -663,6 +728,10 @@ pub fn restore_checkpoint(
         error_code: String::new(),
         degraded: false,
         root_pid: 0,
+        cgroup_name: String::new(),
+        cgroup_path: String::new(),
+        cgroup_ino: 0,
+        cgroup_dev: 0,
         reserved_unix_ns: SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -728,7 +797,23 @@ pub fn restore_checkpoint(
             return Err(fail_intent(engine, &id, "", &e.code, detail, e.degraded));
         }
     };
-    if !report.ok || report.new_container_id != id || report.checkpoint_id != request.checkpoint_id
+    // The destination-cgroup identity is part of the trusted report
+    // (M2.22): leaf must be restore-<daemon-generated attempt>, the
+    // path must end in that leaf, and the stat identity must be
+    // present. Anything else cannot be acted on later, so the
+    // preparation is not trusted.
+    let cgroup_identity_ok = report.ok
+        && report.cgroup_name == format!("restore-{}", report.attempt_id)
+        && std::path::Path::new(&report.cgroup_path)
+            .file_name()
+            .map(|n| n.to_string_lossy() == report.cgroup_name)
+            .unwrap_or(false)
+        && report.cgroup_ino != 0
+        && report.cgroup_dev != 0;
+    if !report.ok
+        || report.new_container_id != id
+        || report.checkpoint_id != request.checkpoint_id
+        || !cgroup_identity_ok
     {
         let degraded = !report.ok && report.degraded || report.ok;
         // A success-shaped report for the wrong identity cannot be
@@ -744,6 +829,36 @@ pub fn restore_checkpoint(
         ));
     }
     let attempt_id = report.attempt_id.clone();
+    let attempt_identity = AttemptIdentity {
+        attempt_id: attempt_id.clone(),
+        cgroup_name: report.cgroup_name.clone(),
+        cgroup_path: std::path::PathBuf::from(&report.cgroup_path),
+        cgroup_ino: report.cgroup_ino,
+        cgroup_dev: report.cgroup_dev,
+    };
+    // Persist the recovery identity before Restoring: after this
+    // point a daemon crash or link loss must still let the
+    // supervisor prove the exact destination cgroup.
+    if let Err(e) = engine.record_restore_cgroup(
+        &id,
+        &report.cgroup_name,
+        &report.cgroup_path,
+        report.cgroup_ino,
+        report.cgroup_dev,
+    ) {
+        let degraded = match agent.discard(&attempt_id, DISCARD_GRACE) {
+            Ok(d) => !(d.ok && !d.degraded),
+            Err(_) => true,
+        };
+        return Err(fail_intent(
+            engine,
+            &id,
+            &attempt_id,
+            "checkpoint_restore_persistence_failed",
+            format!("persisting the restore cgroup identity failed: {e:?}"),
+            degraded,
+        ));
+    }
 
     if let Err(e) =
         engine.set_restore_phase(&id, RestorePhase::Restoring, &attempt_id, 0, "", false)
@@ -818,11 +933,19 @@ pub fn restore_checkpoint(
         }
         Ok(r) => {
             let discard = agent.discard(&attempt_id, DISCARD_GRACE);
-            let degraded = r.degraded
+            let mut degraded = r.degraded
                 || match &discard {
                     Ok(d) => !(d.ok && !d.degraded),
                     Err(_) => true,
                 };
+            // Discard failed because the link died after the report:
+            // the daemon fallback may still prove the attempt's
+            // processes gone through its recorded cgroup identity.
+            if discard.is_err()
+                && daemon_link_loss_fallback(agent, &attempt_identity, cgroup_ops, &id)
+            {
+                degraded = false;
+            }
             let code = if r.error_code.is_empty() {
                 "checkpoint_restore_agent_failed"
             } else {
@@ -848,14 +971,32 @@ pub fn restore_checkpoint(
                 error_kind = format!("{:?}", io_err.kind()),
                 error = io_err.to_string(),
             );
-            // The agent answers the execute only at commit but keeps
-            // serving other calls meanwhile, while VmLink matches
-            // replies positionally (FIFO): a concurrent call's reply
-            // (e.g. the CPU meter's Stats) can be delivered to this
-            // execute call, and the real execute report then lands on
-            // the next caller. The first facts queries may therefore
-            // fail with type mismatches while the queue resyncs; the
-            // retry loop absorbs that (VM-observed, M2.21 §7).
+            // Known-lost link (M2.22 §4): facts/discard through this
+            // link cannot succeed, and every second spent retrying
+            // them is a second an unowned restored tree keeps running
+            // if the guardian is also gone. Freeze the proven attempt
+            // cgroup first (daemon fallback), then report honestly:
+            // processes proven gone (Failed) or unproven (Degraded,
+            // resources retained) — never a silent cleanup claim.
+            // (Replies are correlation-matched since protocol 21, so
+            // the M2.21 FIFO resync retries below are only for the
+            // commit-report race, not type mismatches.)
+            if agent.link_lost() {
+                let proven = daemon_link_loss_fallback(
+                    agent,
+                    &attempt_identity,
+                    cgroup_ops,
+                    &id,
+                );
+                return Err(fail_intent(
+                    engine,
+                    &id,
+                    &attempt_id,
+                    "checkpoint_restore_agent_unavailable",
+                    "agent link lost during restore; daemon fallback cleanup proof required",
+                    !proven,
+                ));
+            }
             let mut found_pid = 0;
             for attempt in 0..6 {
                 match agent.facts(&id) {
@@ -1000,6 +1141,7 @@ mod tests {
         execute_report: RestoreExecuteReportOwned,
         discard_report: RestorePrepareDiscardReportOwned,
         execute_io_err: bool,
+        link_lost_flag: std::sync::atomic::AtomicBool,
         facts: CheckpointFactsReportOwned,
         facts_seq: Mutex<std::collections::VecDeque<CheckpointFactsReportOwned>>,
         lease_probe: Option<(Arc<CheckpointRegistry>, String)>,
@@ -1032,6 +1174,9 @@ mod tests {
                     new_stdout_pipe_inode: 1,
                     new_stderr_pipe_inode: 2,
                     stdin_kind: 0,
+                    cgroup_path: "/sys/fs/cgroup/kiri/restore-attempt-fake-1".into(),
+                    cgroup_ino: 11,
+                    cgroup_dev: 12,
                 },
                 execute_report: RestoreExecuteReportOwned {
                     ok: true,
@@ -1057,6 +1202,7 @@ mod tests {
                     attempt_id: "attempt-fake-1".into(),
                 },
                 execute_io_err: false,
+                link_lost_flag: std::sync::atomic::AtomicBool::new(false),
                 facts: facts_report(checkpoint_state::NOT_FOUND, 0),
                 facts_seq: Mutex::new(std::collections::VecDeque::new()),
                 lease_probe: None,
@@ -1103,6 +1249,8 @@ mod tests {
             if r.new_container_id.is_empty() {
                 r.new_container_id = request.new_container_id.clone();
                 r.attempt_id = request.attempt_id.clone();
+                r.cgroup_name = format!("restore-{}", request.attempt_id);
+                r.cgroup_path = format!("/sys/fs/cgroup/kiri/{}", r.cgroup_name);
             }
             Ok(r)
         }
@@ -1151,6 +1299,69 @@ mod tests {
                 return Ok(next);
             }
             Ok(self.facts.clone())
+        }
+        fn link_lost(&self) -> bool {
+            self.link_lost_flag.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    /// Fake cgroupfs for the daemon fallback: identity/procs/populated
+    /// are preset; freeze/kill are recorded.
+    struct FakeOps {
+        identity: Option<(u64, u64)>,
+        procs: Vec<u32>,
+        populated: bool,
+        frozen: Mutex<bool>,
+        kills: Mutex<usize>,
+    }
+
+    impl FakeOps {
+        /// Matches the FakeAgent report's recorded (dev=12, ino=11),
+        /// already empty and unpopulated: proof succeeds at once.
+        fn proven_empty() -> Self {
+            FakeOps {
+                identity: Some((12, 11)),
+                procs: Vec::new(),
+                populated: false,
+                frozen: Mutex::new(false),
+                kills: Mutex::new(0),
+            }
+        }
+        /// A recreated directory: identity never matches.
+        fn mismatched() -> Self {
+            FakeOps {
+                identity: Some((12, 999)),
+                procs: vec![4242],
+                populated: true,
+                frozen: Mutex::new(false),
+                kills: Mutex::new(0),
+            }
+        }
+    }
+
+    impl AttemptCgroupOps for FakeOps {
+        fn identity(&self, _path: &std::path::Path) -> Option<(u64, u64)> {
+            self.identity
+        }
+        fn freeze(&self, _path: &std::path::Path) -> io::Result<()> {
+            *self.frozen.lock().unwrap() = true;
+            Ok(())
+        }
+        fn frozen(&self, _path: &std::path::Path) -> Option<bool> {
+            Some(*self.frozen.lock().unwrap())
+        }
+        fn kill(&self, _path: &std::path::Path) -> io::Result<()> {
+            *self.kills.lock().unwrap() += 1;
+            Ok(())
+        }
+        fn procs(&self, _path: &std::path::Path) -> io::Result<Vec<u32>> {
+            Ok(self.procs.clone())
+        }
+        fn populated(&self, _path: &std::path::Path) -> Option<bool> {
+            Some(self.populated)
+        }
+        fn proc_identity(&self, _pid: u32) -> Option<(u64, bool)> {
+            None
         }
     }
 
@@ -1212,6 +1423,7 @@ mod tests {
             f.agent.as_ref(),
             &probe_ok(),
             &|_| true,
+            &FakeOps::proven_empty(),
             req,
         )
     }
@@ -1278,6 +1490,7 @@ mod tests {
             f.agent.as_ref(),
             &probe_ok(),
             &|_| false,
+            &FakeOps::proven_empty(),
             &request("ckpt-1"),
         )
         .unwrap_err();
@@ -1295,6 +1508,7 @@ mod tests {
             f.agent.as_ref(),
             &FakeProbe(host),
             &|_| true,
+            &FakeOps::proven_empty(),
             &request("ckpt-1"),
         )
         .unwrap_err();
@@ -1472,6 +1686,68 @@ mod tests {
         let (_, intent) = f.engine.restore_by_token("token-a").unwrap();
         assert_eq!(intent.phase, RestorePhase::Degraded);
         assert!(intent.degraded);
+    }
+
+    #[test]
+    fn link_loss_with_proven_cgroup_cleanup_fails_clean_not_degraded() {
+        // Agent+guardian gone (link lost): the daemon fallback freezes
+        // the recorded attempt cgroup and proves it empty. Intent is
+        // Failed (processes gone), never Published, never re-executed.
+        let mut agent = FakeAgent::new();
+        agent.execute_io_err = true;
+        agent
+            .link_lost_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let f = fixture_with("linkloss", eligible_v2("ckpt-1"), agent);
+        let ops = FakeOps::proven_empty();
+        let err = restore_checkpoint(
+            &f.engine,
+            &f.registry,
+            f.agent.as_ref(),
+            &probe_ok(),
+            &|_| true,
+            &ops,
+            &request("ckpt-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "checkpoint_restore_agent_unavailable");
+        assert!(!err.degraded, "proven-empty fallback is a clean failure");
+        assert_eq!(f.agent.count("execute"), 1, "never re-executed");
+        assert!(!f.agent.called("facts"), "known-lost link: no fact retries");
+        let (_, intent) = f.engine.restore_by_token("token-a").unwrap();
+        assert_eq!(intent.phase, RestorePhase::Failed);
+        assert!(*ops.frozen.lock().unwrap(), "attempt cgroup was frozen first");
+        assert!(intent.cgroup_ino != 0 && intent.cgroup_dev != 0, "identity was recorded");
+    }
+
+    #[test]
+    fn link_loss_with_cgroup_identity_mismatch_stays_degraded() {
+        // The recorded cgroup path now holds a different directory
+        // (recreated): the supervisor refuses to touch it and the
+        // intent stays Degraded with resources retained.
+        let mut agent = FakeAgent::new();
+        agent.execute_io_err = true;
+        agent
+            .link_lost_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let f = fixture_with("linkloss-mismatch", eligible_v2("ckpt-1"), agent);
+        let ops = FakeOps::mismatched();
+        let err = restore_checkpoint(
+            &f.engine,
+            &f.registry,
+            f.agent.as_ref(),
+            &probe_ok(),
+            &|_| true,
+            &ops,
+            &request("ckpt-1"),
+        )
+        .unwrap_err();
+        assert!(err.degraded, "unproven cleanup must stay degraded");
+        let (_, intent) = f.engine.restore_by_token("token-a").unwrap();
+        assert_eq!(intent.phase, RestorePhase::Degraded);
+        assert!(intent.degraded);
+        assert!(!*ops.frozen.lock().unwrap(), "a foreign cgroup is never frozen");
+        assert_eq!(*ops.kills.lock().unwrap(), 0, "a foreign cgroup is never killed");
     }
 
     #[test]

@@ -1112,6 +1112,9 @@ fn base_report(req: &RestorePrepareRequestOwned) -> RestorePrepareReportOwned {
         new_stdout_pipe_inode: 0,
         new_stderr_pipe_inode: 0,
         stdin_kind: req.stdin_kind,
+        cgroup_path: String::new(),
+        cgroup_ino: 0,
+        cgroup_dev: 0,
     }
 }
 
@@ -1470,6 +1473,27 @@ pub fn prepare(
             0,
         )
         .map_err(|e| PrepFail::failed(restore_prep::STAGE_CGROUP, e.to_string()))?;
+        // Recovery identity (protocol 22): the daemon persists the
+        // opened cgroup directory's path + stat identity so its
+        // link-loss supervisor can prove this exact cgroup before
+        // acting on it — a directory recreated at the same path for
+        // another attempt will not carry this (dev, ino).
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match cgroup_fd.metadata() {
+                Ok(md) => {
+                    report.cgroup_path = cgroup_path.to_string_lossy().into_owned();
+                    report.cgroup_ino = md.ino();
+                    report.cgroup_dev = md.dev();
+                }
+                Err(e) => {
+                    return Err(PrepFail::failed(
+                        restore_prep::STAGE_CGROUP,
+                        format!("stat destination cgroup: {e}"),
+                    ));
+                }
+            }
+        }
         tx.cgroup_fd = Some(cgroup_fd.into());
         cgroups.apply_limits(&cgroup_path, &req.limits).map_err(|e| {
             PrepFail::failed(

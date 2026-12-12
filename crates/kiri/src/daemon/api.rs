@@ -1756,7 +1756,15 @@ fn checkpoint_restore(
         stored_layers.contains(digest)
             || engine.store.blob_path(digest).is_ok_and(|p| p.exists())
     };
-    let outcome = restore_checkpoint(engine, &registry, &agent, &probe, &layer_exists, &request)
+    let outcome = restore_checkpoint(
+        engine,
+        &registry,
+        &agent,
+        &probe,
+        &layer_exists,
+        &super::cri::checkpoint_recovery::RealAttemptCgroupOps,
+        &request,
+    )
         .map_err(|e| {
             let mut msg = format!("checkpoint restore failed ({}): {}", e.code, e.detail);
             if let Some(id) = &e.container_id {

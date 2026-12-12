@@ -130,8 +130,14 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// (M2.21 VM finding). Unsolicited frames (`Output`, `Exited`,
 /// `MemoryPressure`, `InputConsumed`, `Hello`) keep id 0. An older agent
 /// never stamps an id, and an older host would misread the header, so the
-/// strict version handshake refuses it rather than guessing.
-pub const PROTOCOL: u16 = 21;
+/// strict version handshake refuses it rather than guessing. 22
+/// (M2.22) appended the agent-reported destination cgroup identity
+/// (`cgroup_path`, `cgroup_ino`, `cgroup_dev`) to
+/// `RestorePrepareReport`: the daemon persists it in the restore
+/// intent so its link-loss recovery supervisor can prove a cgroup
+/// still belongs to the exact attempt before freezing or killing
+/// it, instead of trusting a derived path.
+pub const PROTOCOL: u16 = 22;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -1693,6 +1699,16 @@ pub struct RestorePrepareReportOwned {
     pub new_stderr_pipe_inode: u64,
     /// Mapped stdin kind code (dev_null/closed) when prepared.
     pub stdin_kind: u8,
+    /// Agent-reported absolute path of the destination cgroup
+    /// (protocol 22; "" when preparation failed before creating it).
+    /// Daemon-persisted recovery identity — never taken from the
+    /// artifact or the caller.
+    pub cgroup_path: String,
+    /// `stat` inode/device of that cgroup directory at preparation
+    /// (0 when not created/reported). A recreated directory at the
+    /// same path will not carry this identity.
+    pub cgroup_ino: u64,
+    pub cgroup_dev: u64,
 }
 
 /// Borrowed restore-preparation outcome (decoded frames).
@@ -1713,6 +1729,10 @@ pub struct RestorePrepareReport<'a> {
     pub new_stdout_pipe_inode: u64,
     pub new_stderr_pipe_inode: u64,
     pub stdin_kind: u8,
+    /// Protocol 22 appends; see [`RestorePrepareReportOwned`].
+    pub cgroup_path: &'a str,
+    pub cgroup_ino: u64,
+    pub cgroup_dev: u64,
 }
 
 impl RestorePrepareReport<'_> {
@@ -1733,6 +1753,9 @@ impl RestorePrepareReport<'_> {
             new_stdout_pipe_inode: self.new_stdout_pipe_inode,
             new_stderr_pipe_inode: self.new_stderr_pipe_inode,
             stdin_kind: self.stdin_kind,
+            cgroup_path: String::from(self.cgroup_path),
+            cgroup_ino: self.cgroup_ino,
+            cgroup_dev: self.cgroup_dev,
         }
     }
 }
@@ -2878,6 +2901,10 @@ fn put_restore_prepare_report(out: &mut Vec<u8>, r: &RestorePrepareReportOwned) 
     put_u64(out, r.new_stdout_pipe_inode);
     put_u64(out, r.new_stderr_pipe_inode);
     out.push(r.stdin_kind);
+    // Protocol 22 appends: destination cgroup recovery identity.
+    put_str(out, &r.cgroup_path);
+    put_u64(out, r.cgroup_ino);
+    put_u64(out, r.cgroup_dev);
 }
 
 /// Encodes an owned [`RestorePrepareReportOwned`] as one frame.
@@ -4150,6 +4177,10 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             let new_stdout_pipe_inode = r.u64()?;
             let new_stderr_pipe_inode = r.u64()?;
             let stdin_kind = r.u8()?;
+            // Protocol 22 appends: destination cgroup identity.
+            let cgroup_path = r.str()?;
+            let cgroup_ino = r.u64()?;
+            let cgroup_dev = r.u64()?;
             if stage > restore_prep::STAGE_MAX
                 || detail.len() > restore_prep::MAX_DETAIL_LEN
                 || error_code.len() > 64
@@ -4158,6 +4189,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 || checkpoint_id.len() > restore_prep::MAX_ID_LEN
                 || new_container_id.len() > restore_prep::MAX_ID_LEN
                 || cgroup_name.len() > restore_prep::MAX_ID_LEN
+                || cgroup_path.len() > 512
                 || stdin_kind > restore_prep::STREAM_UNSUPPORTED
             {
                 return Err(DecodeError::Truncated);
@@ -4178,6 +4210,9 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 new_stdout_pipe_inode,
                 new_stderr_pipe_inode,
                 stdin_kind,
+                cgroup_path,
+                cgroup_ino,
+                cgroup_dev,
             })
         }
         kind::RESTORE_PREPARE_DISCARD => Msg::RestorePrepareDiscard {
@@ -4421,10 +4456,11 @@ mod tests {
         let mut buf = Vec::new();
         encode_criu_probe_report(&mut buf, &bad);
         assert_eq!(decode(&buf), Err(DecodeError::Truncated));
-        // Protocol 21 is current (frame correlation id): a pre-21 agent
-        // is refused at the handshake, and its unstamped replies never
-        // reach a caller.
-        assert_eq!(PROTOCOL, 21);
+        // Protocol 22 is current (21: frame correlation id; 22: prepare
+        // report cgroup identity): a pre-22 agent is refused at the
+        // handshake, and its unstamped replies never reach a caller.
+        assert_eq!(PROTOCOL, 22);
+        assert!(check_protocol(21).is_err());
         assert!(check_protocol(20).is_err());
         assert!(check_protocol(18).is_err());
         assert!(check_protocol(17).is_err());
@@ -4738,6 +4774,9 @@ mod tests {
             new_stdout_pipe_inode: 99,
             new_stderr_pipe_inode: 100,
             stdin_kind: restore_prep::STREAM_DEV_NULL,
+            cgroup_path: "/sys/fs/cgroup/kiri/restore-attempt-1".into(),
+            cgroup_ino: 424242,
+            cgroup_dev: 99,
         };
         let mut buf = Vec::new();
         encode_restore_prepare_report(&mut buf, &report);

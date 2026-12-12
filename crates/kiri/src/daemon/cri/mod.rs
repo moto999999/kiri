@@ -100,6 +100,7 @@ pub(crate) mod checkpoint_capture;
 pub(crate) mod checkpoint_prepare;
 #[allow(dead_code)]
 pub(crate) mod checkpoint_registry;
+pub(crate) mod checkpoint_recovery;
 pub(crate) mod checkpoint_restore;
 pub(crate) mod cni;
 pub(crate) mod config;

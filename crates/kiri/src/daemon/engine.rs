@@ -1462,8 +1462,25 @@ pub struct RestoreIntent {
     /// Adopted root pid reported by the agent (0 until committed).
     #[serde(default)]
     pub root_pid: u32,
+    /// Destination cgroup identity reported by the agent at
+    /// preparation (M2.22, protocol 22): leaf name, absolute path and
+    /// stat (dev, ino), persisted so the daemon's link-loss recovery
+    /// can prove the exact attempt's cgroup before acting on it.
+    /// Empty/0 until preparation succeeds.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cgroup_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cgroup_path: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cgroup_ino: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cgroup_dev: u64,
     /// When the identity was reserved, unix nanoseconds.
     pub reserved_unix_ns: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 /// The stable Exec limitation for a restored container (M2.20 §8):
@@ -6661,6 +6678,37 @@ impl Engine {
                 intent.degraded = degraded;
             }
         }
+    }
+
+    /// Records the agent-reported destination cgroup identity
+    /// (M2.22) in the restore intent and persists it durably, so a
+    /// daemon-side link-loss recovery can prove the exact attempt's
+    /// cgroup after an agent/guardian loss. Called by the orchestrator
+    /// once preparation succeeds, before the `Restoring` transition.
+    pub fn record_restore_cgroup(
+        &self,
+        id: &str,
+        cgroup_name: &str,
+        cgroup_path: &str,
+        cgroup_ino: u64,
+        cgroup_dev: u64,
+    ) -> Result<(), Error> {
+        {
+            let mut st = self.lock();
+            let c = st
+                .containers
+                .get_mut(id)
+                .ok_or_else(|| Error::NotFound(format!("No such container: {id}")))?;
+            let intent = c
+                .restore
+                .as_mut()
+                .ok_or_else(|| Error::Conflict(format!("container {id} is not a restore")))?;
+            intent.cgroup_name = cgroup_name.to_string();
+            intent.cgroup_path = cgroup_path.to_string();
+            intent.cgroup_ino = cgroup_ino;
+            intent.cgroup_dev = cgroup_dev;
+        }
+        self.save_checked()
     }
 
     /// Publishes a restored container as Running after the agent's
@@ -20983,6 +21031,10 @@ mod restore_intent_tests {
             error_code: String::new(),
             degraded: false,
             root_pid: 0,
+            cgroup_name: String::new(),
+            cgroup_path: String::new(),
+            cgroup_ino: 0,
+            cgroup_dev: 0,
             reserved_unix_ns: 1_700_000_000_000_000_000,
         }
     }
