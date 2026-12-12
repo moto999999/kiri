@@ -1,0 +1,1388 @@
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-33beb08a5910d20c4818 disarmed (root 14050 verified resumed by agent, CRIU terminal)
+=== guest console ===
+RESTORE-EXEC t_ms=67800 attempt=attempt-226dfe79eb31f77e269d85e0 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=67810 attempt=attempt-226dfe79eb31f77e269d85e0 criu-spawned pid=14217 starttime=6781 gated
+RESTORE-EXEC t_ms=67810 attempt=attempt-226dfe79eb31f77e269d85e0 pending-registered pid=14217 starttime=6781
+RESTORE-EXEC t_ms=67810 attempt=attempt-226dfe79eb31f77e269d85e0 gate-released
+RESTORE-EXEC t_ms=67810 attempt=attempt-226dfe79eb31f77e269d85e0 restore-request-sent
+RESTORE-EXEC t_ms=67811 attempt=attempt-226dfe79eb31f77e269d85e0 notify pre-restore pid=None
+RESTORE-EXEC t_ms=67812 attempt=attempt-226dfe79eb31f77e269d85e0 notify setup-namespaces pid=Some(14220)
+RESTORE-EXEC t_ms=67845 attempt=attempt-226dfe79eb31f77e269d85e0 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=67846 attempt=attempt-226dfe79eb31f77e269d85e0 notify post-restore pid=Some(14220)
+RESTORE-EXEC t_ms=67846 attempt=attempt-226dfe79eb31f77e269d85e0 dest-frozen
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 post-restore-census-ok root=14220 starttime=6781
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 post-restore-security-ok
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 process-registered pid=14220 (restoring)
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 respond script=post-restore success=true
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 dest-thawed
+RESTORE-EXEC t_ms=67847 attempt=attempt-226dfe79eb31f77e269d85e0 notify network-unlock pid=None
+RESTORE-EXEC t_ms=67895 attempt=attempt-226dfe79eb31f77e269d85e0 notify pre-resume pid=None
+RESTORE-EXEC t_ms=67895 attempt=attempt-226dfe79eb31f77e269d85e0 dest-frozen
+RESTORE-EXEC t_ms=67896 attempt=attempt-226dfe79eb31f77e269d85e0 pre-resume-verify-ok
+RESTORE-EXEC t_ms=67896 attempt=attempt-226dfe79eb31f77e269d85e0 barrier-hold script=pre-resume secs=6
+RESTORE-EXEC t_ms=73896 attempt=attempt-226dfe79eb31f77e269d85e0 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=73896 attempt=attempt-226dfe79eb31f77e269d85e0 dest-thawed
+RESTORE-EXEC t_ms=73896 attempt=attempt-226dfe79eb31f77e269d85e0 notify post-resume pid=None
+RESTORE-EXEC t_ms=73896 attempt=attempt-226dfe79eb31f77e269d85e0 final-response success=true pid=Some(14220)
+RESTORE-EXEC t_ms=73896 attempt=attempt-226dfe79eb31f77e269d85e0 criu-exited code=0
+RESTORE-EXEC t_ms=73910 attempt=attempt-226dfe79eb31f77e269d85e0 committed-running root=14220 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=129050 attempt=attempt-c3177b248a78348356543f76 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=129060 attempt=attempt-c3177b248a78348356543f76 criu-spawned pid=14682 starttime=12906 gated
+RESTORE-EXEC t_ms=129060 attempt=attempt-c3177b248a78348356543f76 pending-registered pid=14682 starttime=12906
+RESTORE-EXEC t_ms=129060 attempt=attempt-c3177b248a78348356543f76 gate-released
+RESTORE-EXEC t_ms=129060 attempt=attempt-c3177b248a78348356543f76 restore-request-sent
+RESTORE-EXEC t_ms=129061 attempt=attempt-c3177b248a78348356543f76 notify pre-restore pid=None
+RESTORE-EXEC t_ms=129062 attempt=attempt-c3177b248a78348356543f76 notify setup-namespaces pid=Some(14685)
+RESTORE-EXEC t_ms=129090 attempt=attempt-c3177b248a78348356543f76 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=129091 attempt=attempt-c3177b248a78348356543f76 notify post-restore pid=Some(14685)
+RESTORE-EXEC t_ms=129097 attempt=attempt-c3177b248a78348356543f76 dest-frozen
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 post-restore-census-ok root=14685 starttime=12906
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 post-restore-security-ok
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 process-registered pid=14685 (restoring)
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 respond script=post-restore success=true
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 dest-thawed
+RESTORE-EXEC t_ms=129098 attempt=attempt-c3177b248a78348356543f76 notify network-unlock pid=None
+RESTORE-EXEC t_ms=129154 attempt=attempt-c3177b248a78348356543f76 notify pre-resume pid=None
+RESTORE-EXEC t_ms=129154 attempt=attempt-c3177b248a78348356543f76 dest-frozen
+RESTORE-EXEC t_ms=129155 attempt=attempt-c3177b248a78348356543f76 pre-resume-verify-ok
+RESTORE-EXEC t_ms=129155 attempt=attempt-c3177b248a78348356543f76 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=129155 attempt=attempt-c3177b248a78348356543f76 dest-thawed
+RESTORE-EXEC t_ms=129155 attempt=attempt-c3177b248a78348356543f76 notify post-resume pid=None
+RESTORE-EXEC t_ms=129155 attempt=attempt-c3177b248a78348356543f76 final-response success=true pid=Some(14685)
+RESTORE-EXEC t_ms=129156 attempt=attempt-c3177b248a78348356543f76 criu-exited code=0
+RESTORE-EXEC t_ms=129169 attempt=attempt-c3177b248a78348356543f76 committed-running root=14685 helpers_killed=0
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=330132 attempt=attempt-8cef4674397c79982ff12116 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=330143 attempt=attempt-8cef4674397c79982ff12116 criu-spawned pid=15950 starttime=33014 gated
+RESTORE-EXEC t_ms=330143 attempt=attempt-8cef4674397c79982ff12116 pending-registered pid=15950 starttime=33014
+RESTORE-EXEC t_ms=330143 attempt=attempt-8cef4674397c79982ff12116 gate-released
+RESTORE-EXEC t_ms=330143 attempt=attempt-8cef4674397c79982ff12116 restore-request-sent
+RESTORE-EXEC t_ms=330144 attempt=attempt-8cef4674397c79982ff12116 notify pre-restore pid=None
+RESTORE-EXEC t_ms=330145 attempt=attempt-8cef4674397c79982ff12116 notify setup-namespaces pid=Some(15953)
+RESTORE-EXEC t_ms=330174 attempt=attempt-8cef4674397c79982ff12116 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=330175 attempt=attempt-8cef4674397c79982ff12116 notify post-restore pid=Some(15953)
+RESTORE-EXEC t_ms=330175 attempt=attempt-8cef4674397c79982ff12116 dest-frozen
+RESTORE-EXEC t_ms=330176 attempt=attempt-8cef4674397c79982ff12116 post-restore-census-ok root=15953 starttime=33014
+RESTORE-EXEC t_ms=330176 attempt=attempt-8cef4674397c79982ff12116 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 post-restore-security-ok
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 process-registered pid=15953 (restoring)
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 respond script=post-restore success=true
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 dest-thawed
+RESTORE-EXEC t_ms=330177 attempt=attempt-8cef4674397c79982ff12116 notify network-unlock pid=None
+RESTORE-EXEC t_ms=330228 attempt=attempt-8cef4674397c79982ff12116 notify pre-resume pid=None
+RESTORE-EXEC t_ms=330228 attempt=attempt-8cef4674397c79982ff12116 dest-frozen
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 pre-resume-verify-ok
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 dest-thawed
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 notify post-resume pid=None
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 final-response success=true pid=Some(15953)
+RESTORE-EXEC t_ms=330230 attempt=attempt-8cef4674397c79982ff12116 criu-exited code=0
+RESTORE-EXEC t_ms=330244 attempt=attempt-8cef4674397c79982ff12116 committed-running root=15953 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=379329 attempt=attempt-bee60c7ad837f11d71989540 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=379339 attempt=attempt-bee60c7ad837f11d71989540 criu-spawned pid=16292 starttime=37933 gated
+RESTORE-EXEC t_ms=379339 attempt=attempt-bee60c7ad837f11d71989540 pending-registered pid=16292 starttime=37933
+RESTORE-EXEC t_ms=379339 attempt=attempt-bee60c7ad837f11d71989540 gate-released
+RESTORE-EXEC t_ms=379339 attempt=attempt-bee60c7ad837f11d71989540 restore-request-sent
+RESTORE-EXEC t_ms=379340 attempt=attempt-bee60c7ad837f11d71989540 notify pre-restore pid=None
+RESTORE-EXEC t_ms=379341 attempt=attempt-bee60c7ad837f11d71989540 notify setup-namespaces pid=Some(16295)
+RESTORE-EXEC t_ms=379379 attempt=attempt-bee60c7ad837f11d71989540 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=379380 attempt=attempt-bee60c7ad837f11d71989540 notify post-restore pid=Some(16295)
+RESTORE-EXEC t_ms=379385 attempt=attempt-bee60c7ad837f11d71989540 dest-frozen
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 post-restore-census-ok root=16295 starttime=37934
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 post-restore-security-ok
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 process-registered pid=16295 (restoring)
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 respond script=post-restore success=true
+RESTORE-EXEC t_ms=379386 attempt=attempt-bee60c7ad837f11d71989540 dest-thawed
+RESTORE-EXEC t_ms=379387 attempt=attempt-bee60c7ad837f11d71989540 notify network-unlock pid=None
+RESTORE-EXEC t_ms=379416 attempt=attempt-bee60c7ad837f11d71989540 notify pre-resume pid=None
+RESTORE-EXEC t_ms=379416 attempt=attempt-bee60c7ad837f11d71989540 dest-frozen
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 pre-resume-verify-ok
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 dest-thawed
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 notify post-resume pid=None
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 final-response success=true pid=Some(16295)
+RESTORE-EXEC t_ms=379417 attempt=attempt-bee60c7ad837f11d71989540 criu-exited code=0
+RESTORE-EXEC t_ms=379431 attempt=attempt-bee60c7ad837f11d71989540 committed-running root=16295 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=429523 attempt=attempt-dbe2364a9518c0cb8af8349b probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=429533 attempt=attempt-dbe2364a9518c0cb8af8349b criu-spawned pid=16638 starttime=42953 gated
+RESTORE-EXEC t_ms=429533 attempt=attempt-dbe2364a9518c0cb8af8349b pending-registered pid=16638 starttime=42953
+RESTORE-EXEC t_ms=429533 attempt=attempt-dbe2364a9518c0cb8af8349b gate-released
+RESTORE-EXEC t_ms=429533 attempt=attempt-dbe2364a9518c0cb8af8349b restore-request-sent
+RESTORE-EXEC t_ms=429534 attempt=attempt-dbe2364a9518c0cb8af8349b notify pre-restore pid=None
+RESTORE-EXEC t_ms=429535 attempt=attempt-dbe2364a9518c0cb8af8349b notify setup-namespaces pid=Some(16641)
+RESTORE-EXEC t_ms=429566 attempt=attempt-dbe2364a9518c0cb8af8349b notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=429567 attempt=attempt-dbe2364a9518c0cb8af8349b notify post-restore pid=Some(16641)
+RESTORE-EXEC t_ms=429572 attempt=attempt-dbe2364a9518c0cb8af8349b dest-frozen
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b post-restore-census-ok root=16641 starttime=42953
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b post-restore-security-ok
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b process-registered pid=16641 (restoring)
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b respond script=post-restore success=true
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b dest-thawed
+RESTORE-EXEC t_ms=429573 attempt=attempt-dbe2364a9518c0cb8af8349b notify network-unlock pid=None
+RESTORE-EXEC t_ms=429615 attempt=attempt-dbe2364a9518c0cb8af8349b notify pre-resume pid=None
+RESTORE-EXEC t_ms=429615 attempt=attempt-dbe2364a9518c0cb8af8349b dest-frozen
+RESTORE-EXEC t_ms=429616 attempt=attempt-dbe2364a9518c0cb8af8349b pre-resume-verify-ok
+RESTORE-EXEC t_ms=429616 attempt=attempt-dbe2364a9518c0cb8af8349b barrier-hold script=pre-resume secs=30
+=== guest console ===
+RESTORE-EXEC t_ms=438826 attempt=attempt-aaa576e81afb6fca4f20a557 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=438836 attempt=attempt-aaa576e81afb6fca4f20a557 criu-spawned pid=16854 starttime=43883 gated
+RESTORE-EXEC t_ms=438836 attempt=attempt-aaa576e81afb6fca4f20a557 pending-registered pid=16854 starttime=43883
+RESTORE-EXEC t_ms=438837 attempt=attempt-aaa576e81afb6fca4f20a557 gate-released
+RESTORE-EXEC t_ms=438837 attempt=attempt-aaa576e81afb6fca4f20a557 restore-request-sent
+RESTORE-EXEC t_ms=438837 attempt=attempt-aaa576e81afb6fca4f20a557 notify pre-restore pid=None
+RESTORE-EXEC t_ms=438838 attempt=attempt-aaa576e81afb6fca4f20a557 notify setup-namespaces pid=Some(16857)
+RESTORE-EXEC t_ms=438880 attempt=attempt-aaa576e81afb6fca4f20a557 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=438882 attempt=attempt-aaa576e81afb6fca4f20a557 notify post-restore pid=Some(16857)
+RESTORE-EXEC t_ms=438882 attempt=attempt-aaa576e81afb6fca4f20a557 dest-frozen
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 post-restore-census-ok root=16857 starttime=43883
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 post-restore-security-ok
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 process-registered pid=16857 (restoring)
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 respond script=post-restore success=true
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 dest-thawed
+RESTORE-EXEC t_ms=438883 attempt=attempt-aaa576e81afb6fca4f20a557 notify network-unlock pid=None
+RESTORE-EXEC t_ms=438937 attempt=attempt-aaa576e81afb6fca4f20a557 notify pre-resume pid=None
+RESTORE-EXEC t_ms=438937 attempt=attempt-aaa576e81afb6fca4f20a557 dest-frozen
+RESTORE-EXEC t_ms=438938 attempt=attempt-aaa576e81afb6fca4f20a557 pre-resume-verify-ok
+RESTORE-EXEC t_ms=438938 attempt=attempt-aaa576e81afb6fca4f20a557 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=451707 attempt=attempt-84afafad692845096d3fc414 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=451717 attempt=attempt-84afafad692845096d3fc414 criu-spawned pid=17060 starttime=45171 gated
+RESTORE-EXEC t_ms=451717 attempt=attempt-84afafad692845096d3fc414 pending-registered pid=17060 starttime=45171
+RESTORE-EXEC t_ms=451717 attempt=attempt-84afafad692845096d3fc414 gate-released
+RESTORE-EXEC t_ms=451717 attempt=attempt-84afafad692845096d3fc414 restore-request-sent
+RESTORE-EXEC t_ms=451718 attempt=attempt-84afafad692845096d3fc414 notify pre-restore pid=None
+RESTORE-EXEC t_ms=451719 attempt=attempt-84afafad692845096d3fc414 notify setup-namespaces pid=Some(17063)
+RESTORE-EXEC t_ms=451762 attempt=attempt-84afafad692845096d3fc414 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=451763 attempt=attempt-84afafad692845096d3fc414 notify post-restore pid=Some(17063)
+RESTORE-EXEC t_ms=451768 attempt=attempt-84afafad692845096d3fc414 dest-frozen
+RESTORE-EXEC t_ms=451769 attempt=attempt-84afafad692845096d3fc414 post-restore-census-ok root=17063 starttime=45171
+RESTORE-EXEC t_ms=451769 attempt=attempt-84afafad692845096d3fc414 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 post-restore-security-ok
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 process-registered pid=17063 (restoring)
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 respond script=post-restore success=true
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 dest-thawed
+RESTORE-EXEC t_ms=451770 attempt=attempt-84afafad692845096d3fc414 notify network-unlock pid=None
+RESTORE-EXEC t_ms=451811 attempt=attempt-84afafad692845096d3fc414 notify pre-resume pid=None
+RESTORE-EXEC t_ms=451811 attempt=attempt-84afafad692845096d3fc414 dest-frozen
+RESTORE-EXEC t_ms=451812 attempt=attempt-84afafad692845096d3fc414 pre-resume-verify-ok
+RESTORE-EXEC t_ms=451812 attempt=attempt-84afafad692845096d3fc414 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=464019 attempt=attempt-6e380e9f84709f82bfd8615a probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=464029 attempt=attempt-6e380e9f84709f82bfd8615a criu-spawned pid=17266 starttime=46402 gated
+RESTORE-EXEC t_ms=464029 attempt=attempt-6e380e9f84709f82bfd8615a pending-registered pid=17266 starttime=46402
+RESTORE-EXEC t_ms=464029 attempt=attempt-6e380e9f84709f82bfd8615a gate-released
+RESTORE-EXEC t_ms=464029 attempt=attempt-6e380e9f84709f82bfd8615a restore-request-sent
+RESTORE-EXEC t_ms=464030 attempt=attempt-6e380e9f84709f82bfd8615a notify pre-restore pid=None
+RESTORE-EXEC t_ms=464031 attempt=attempt-6e380e9f84709f82bfd8615a notify setup-namespaces pid=Some(17269)
+RESTORE-EXEC t_ms=464062 attempt=attempt-6e380e9f84709f82bfd8615a notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=464063 attempt=attempt-6e380e9f84709f82bfd8615a notify post-restore pid=Some(17269)
+RESTORE-EXEC t_ms=464063 attempt=attempt-6e380e9f84709f82bfd8615a dest-frozen
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a post-restore-census-ok root=17269 starttime=46403
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a post-restore-security-ok
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a process-registered pid=17269 (restoring)
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a respond script=post-restore success=true
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a dest-thawed
+RESTORE-EXEC t_ms=464065 attempt=attempt-6e380e9f84709f82bfd8615a notify network-unlock pid=None
+RESTORE-EXEC t_ms=464117 attempt=attempt-6e380e9f84709f82bfd8615a notify pre-resume pid=None
+RESTORE-EXEC t_ms=464117 attempt=attempt-6e380e9f84709f82bfd8615a dest-frozen
+RESTORE-EXEC t_ms=464118 attempt=attempt-6e380e9f84709f82bfd8615a pre-resume-verify-ok
+RESTORE-EXEC t_ms=464118 attempt=attempt-6e380e9f84709f82bfd8615a barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=475994 attempt=attempt-fc2fc419c6a4df253faada2a probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=476004 attempt=attempt-fc2fc419c6a4df253faada2a criu-spawned pid=17472 starttime=47600 gated
+RESTORE-EXEC t_ms=476004 attempt=attempt-fc2fc419c6a4df253faada2a pending-registered pid=17472 starttime=47600
+RESTORE-EXEC t_ms=476004 attempt=attempt-fc2fc419c6a4df253faada2a gate-released
+RESTORE-EXEC t_ms=476004 attempt=attempt-fc2fc419c6a4df253faada2a restore-request-sent
+RESTORE-EXEC t_ms=476005 attempt=attempt-fc2fc419c6a4df253faada2a notify pre-restore pid=None
+RESTORE-EXEC t_ms=476006 attempt=attempt-fc2fc419c6a4df253faada2a notify setup-namespaces pid=Some(17475)
+RESTORE-EXEC t_ms=476031 attempt=attempt-fc2fc419c6a4df253faada2a notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=476032 attempt=attempt-fc2fc419c6a4df253faada2a notify post-restore pid=Some(17475)
+RESTORE-EXEC t_ms=476037 attempt=attempt-fc2fc419c6a4df253faada2a dest-frozen
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a post-restore-census-ok root=17475 starttime=47600
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a post-restore-security-ok
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a process-registered pid=17475 (restoring)
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a respond script=post-restore success=true
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a dest-thawed
+RESTORE-EXEC t_ms=476038 attempt=attempt-fc2fc419c6a4df253faada2a notify network-unlock pid=None
+RESTORE-EXEC t_ms=476091 attempt=attempt-fc2fc419c6a4df253faada2a notify pre-resume pid=None
+RESTORE-EXEC t_ms=476091 attempt=attempt-fc2fc419c6a4df253faada2a dest-frozen
+RESTORE-EXEC t_ms=476092 attempt=attempt-fc2fc419c6a4df253faada2a pre-resume-verify-ok
+RESTORE-EXEC t_ms=476092 attempt=attempt-fc2fc419c6a4df253faada2a barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=487648 attempt=attempt-29598d943ae7cf992d60719a probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=487659 attempt=attempt-29598d943ae7cf992d60719a criu-spawned pid=17678 starttime=48765 gated
+RESTORE-EXEC t_ms=487659 attempt=attempt-29598d943ae7cf992d60719a pending-registered pid=17678 starttime=48765
+RESTORE-EXEC t_ms=487659 attempt=attempt-29598d943ae7cf992d60719a gate-released
+RESTORE-EXEC t_ms=487659 attempt=attempt-29598d943ae7cf992d60719a restore-request-sent
+RESTORE-EXEC t_ms=487660 attempt=attempt-29598d943ae7cf992d60719a notify pre-restore pid=None
+RESTORE-EXEC t_ms=487661 attempt=attempt-29598d943ae7cf992d60719a notify setup-namespaces pid=Some(17681)
+RESTORE-EXEC t_ms=487696 attempt=attempt-29598d943ae7cf992d60719a notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=487698 attempt=attempt-29598d943ae7cf992d60719a notify post-restore pid=Some(17681)
+RESTORE-EXEC t_ms=487703 attempt=attempt-29598d943ae7cf992d60719a dest-frozen
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a post-restore-census-ok root=17681 starttime=48766
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a post-restore-security-ok
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a process-registered pid=17681 (restoring)
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a respond script=post-restore success=true
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a dest-thawed
+RESTORE-EXEC t_ms=487704 attempt=attempt-29598d943ae7cf992d60719a notify network-unlock pid=None
+RESTORE-EXEC t_ms=487739 attempt=attempt-29598d943ae7cf992d60719a notify pre-resume pid=None
+RESTORE-EXEC t_ms=487744 attempt=attempt-29598d943ae7cf992d60719a dest-frozen
+RESTORE-EXEC t_ms=487745 attempt=attempt-29598d943ae7cf992d60719a pre-resume-verify-ok
+RESTORE-EXEC t_ms=487745 attempt=attempt-29598d943ae7cf992d60719a barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=500327 attempt=attempt-7a7c225ac26ba9d51477aa9e probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=500337 attempt=attempt-7a7c225ac26ba9d51477aa9e criu-spawned pid=17884 starttime=50033 gated
+RESTORE-EXEC t_ms=500337 attempt=attempt-7a7c225ac26ba9d51477aa9e pending-registered pid=17884 starttime=50033
+RESTORE-EXEC t_ms=500337 attempt=attempt-7a7c225ac26ba9d51477aa9e gate-released
+RESTORE-EXEC t_ms=500337 attempt=attempt-7a7c225ac26ba9d51477aa9e restore-request-sent
+RESTORE-EXEC t_ms=500338 attempt=attempt-7a7c225ac26ba9d51477aa9e notify pre-restore pid=None
+RESTORE-EXEC t_ms=500339 attempt=attempt-7a7c225ac26ba9d51477aa9e notify setup-namespaces pid=Some(17887)
+RESTORE-EXEC t_ms=500378 attempt=attempt-7a7c225ac26ba9d51477aa9e notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=500380 attempt=attempt-7a7c225ac26ba9d51477aa9e notify post-restore pid=Some(17887)
+RESTORE-EXEC t_ms=500385 attempt=attempt-7a7c225ac26ba9d51477aa9e dest-frozen
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e post-restore-census-ok root=17887 starttime=50033
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e post-restore-security-ok
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e process-registered pid=17887 (restoring)
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e respond script=post-restore success=true
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e dest-thawed
+RESTORE-EXEC t_ms=500386 attempt=attempt-7a7c225ac26ba9d51477aa9e notify network-unlock pid=None
+RESTORE-EXEC t_ms=500424 attempt=attempt-7a7c225ac26ba9d51477aa9e notify pre-resume pid=None
+RESTORE-EXEC t_ms=500424 attempt=attempt-7a7c225ac26ba9d51477aa9e dest-frozen
+RESTORE-EXEC t_ms=500425 attempt=attempt-7a7c225ac26ba9d51477aa9e pre-resume-verify-ok
+RESTORE-EXEC t_ms=500425 attempt=attempt-7a7c225ac26ba9d51477aa9e barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=512752 attempt=attempt-7b83892dbac702ed9e9313c5 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=512762 attempt=attempt-7b83892dbac702ed9e9313c5 criu-spawned pid=18090 starttime=51276 gated
+RESTORE-EXEC t_ms=512762 attempt=attempt-7b83892dbac702ed9e9313c5 pending-registered pid=18090 starttime=51276
+RESTORE-EXEC t_ms=512762 attempt=attempt-7b83892dbac702ed9e9313c5 gate-released
+RESTORE-EXEC t_ms=512762 attempt=attempt-7b83892dbac702ed9e9313c5 restore-request-sent
+RESTORE-EXEC t_ms=512763 attempt=attempt-7b83892dbac702ed9e9313c5 notify pre-restore pid=None
+RESTORE-EXEC t_ms=512764 attempt=attempt-7b83892dbac702ed9e9313c5 notify setup-namespaces pid=Some(18093)
+RESTORE-EXEC t_ms=512792 attempt=attempt-7b83892dbac702ed9e9313c5 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=512793 attempt=attempt-7b83892dbac702ed9e9313c5 notify post-restore pid=Some(18093)
+RESTORE-EXEC t_ms=512793 attempt=attempt-7b83892dbac702ed9e9313c5 dest-frozen
+RESTORE-EXEC t_ms=512794 attempt=attempt-7b83892dbac702ed9e9313c5 post-restore-census-ok root=18093 starttime=51276
+RESTORE-EXEC t_ms=512794 attempt=attempt-7b83892dbac702ed9e9313c5 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=512794 attempt=attempt-7b83892dbac702ed9e9313c5 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=512794 attempt=attempt-7b83892dbac702ed9e9313c5 post-restore-security-ok
+RESTORE-EXEC t_ms=512794 attempt=attempt-7b83892dbac702ed9e9313c5 process-registered pid=18093 (restoring)
+RESTORE-EXEC t_ms=512795 attempt=attempt-7b83892dbac702ed9e9313c5 respond script=post-restore success=true
+RESTORE-EXEC t_ms=512795 attempt=attempt-7b83892dbac702ed9e9313c5 dest-thawed
+RESTORE-EXEC t_ms=512795 attempt=attempt-7b83892dbac702ed9e9313c5 notify network-unlock pid=None
+RESTORE-EXEC t_ms=512833 attempt=attempt-7b83892dbac702ed9e9313c5 notify pre-resume pid=None
+RESTORE-EXEC t_ms=512833 attempt=attempt-7b83892dbac702ed9e9313c5 dest-frozen
+RESTORE-EXEC t_ms=512834 attempt=attempt-7b83892dbac702ed9e9313c5 pre-resume-verify-ok
+RESTORE-EXEC t_ms=512834 attempt=attempt-7b83892dbac702ed9e9313c5 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=524749 attempt=attempt-b6754bda8bcd6fd590f75df9 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=524759 attempt=attempt-b6754bda8bcd6fd590f75df9 criu-spawned pid=18296 starttime=52475 gated
+RESTORE-EXEC t_ms=524759 attempt=attempt-b6754bda8bcd6fd590f75df9 pending-registered pid=18296 starttime=52475
+RESTORE-EXEC t_ms=524759 attempt=attempt-b6754bda8bcd6fd590f75df9 gate-released
+RESTORE-EXEC t_ms=524759 attempt=attempt-b6754bda8bcd6fd590f75df9 restore-request-sent
+RESTORE-EXEC t_ms=524760 attempt=attempt-b6754bda8bcd6fd590f75df9 notify pre-restore pid=None
+RESTORE-EXEC t_ms=524761 attempt=attempt-b6754bda8bcd6fd590f75df9 notify setup-namespaces pid=Some(18299)
+RESTORE-EXEC t_ms=524796 attempt=attempt-b6754bda8bcd6fd590f75df9 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=524797 attempt=attempt-b6754bda8bcd6fd590f75df9 notify post-restore pid=Some(18299)
+RESTORE-EXEC t_ms=524797 attempt=attempt-b6754bda8bcd6fd590f75df9 dest-frozen
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 post-restore-census-ok root=18299 starttime=52476
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 post-restore-security-ok
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 process-registered pid=18299 (restoring)
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 respond script=post-restore success=true
+RESTORE-EXEC t_ms=524798 attempt=attempt-b6754bda8bcd6fd590f75df9 dest-thawed
+RESTORE-EXEC t_ms=524799 attempt=attempt-b6754bda8bcd6fd590f75df9 notify network-unlock pid=None
+RESTORE-EXEC t_ms=524843 attempt=attempt-b6754bda8bcd6fd590f75df9 notify pre-resume pid=None
+RESTORE-EXEC t_ms=524843 attempt=attempt-b6754bda8bcd6fd590f75df9 dest-frozen
+RESTORE-EXEC t_ms=524844 attempt=attempt-b6754bda8bcd6fd590f75df9 pre-resume-verify-ok
+RESTORE-EXEC t_ms=524844 attempt=attempt-b6754bda8bcd6fd590f75df9 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=536138 attempt=attempt-39d3d0bdbbb25c07d4a60d2d probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=536148 attempt=attempt-39d3d0bdbbb25c07d4a60d2d criu-spawned pid=18502 starttime=53614 gated
+RESTORE-EXEC t_ms=536148 attempt=attempt-39d3d0bdbbb25c07d4a60d2d pending-registered pid=18502 starttime=53614
+RESTORE-EXEC t_ms=536148 attempt=attempt-39d3d0bdbbb25c07d4a60d2d gate-released
+RESTORE-EXEC t_ms=536148 attempt=attempt-39d3d0bdbbb25c07d4a60d2d restore-request-sent
+RESTORE-EXEC t_ms=536149 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify pre-restore pid=None
+RESTORE-EXEC t_ms=536150 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify setup-namespaces pid=Some(18505)
+RESTORE-EXEC t_ms=536199 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=536200 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify post-restore pid=Some(18505)
+RESTORE-EXEC t_ms=536205 attempt=attempt-39d3d0bdbbb25c07d4a60d2d dest-frozen
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d post-restore-census-ok root=18505 starttime=53615
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d post-restore-security-ok
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d process-registered pid=18505 (restoring)
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d respond script=post-restore success=true
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d dest-thawed
+RESTORE-EXEC t_ms=536207 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify network-unlock pid=None
+RESTORE-EXEC t_ms=536261 attempt=attempt-39d3d0bdbbb25c07d4a60d2d notify pre-resume pid=None
+RESTORE-EXEC t_ms=536266 attempt=attempt-39d3d0bdbbb25c07d4a60d2d dest-frozen
+RESTORE-EXEC t_ms=536269 attempt=attempt-39d3d0bdbbb25c07d4a60d2d pre-resume-verify-ok
+RESTORE-EXEC t_ms=536269 attempt=attempt-39d3d0bdbbb25c07d4a60d2d barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=549159 attempt=attempt-493ffea2c3383e0d5d343360 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=549169 attempt=attempt-493ffea2c3383e0d5d343360 criu-spawned pid=18708 starttime=54916 gated
+RESTORE-EXEC t_ms=549169 attempt=attempt-493ffea2c3383e0d5d343360 pending-registered pid=18708 starttime=54916
+RESTORE-EXEC t_ms=549169 attempt=attempt-493ffea2c3383e0d5d343360 gate-released
+RESTORE-EXEC t_ms=549169 attempt=attempt-493ffea2c3383e0d5d343360 restore-request-sent
+RESTORE-EXEC t_ms=549170 attempt=attempt-493ffea2c3383e0d5d343360 notify pre-restore pid=None
+RESTORE-EXEC t_ms=549171 attempt=attempt-493ffea2c3383e0d5d343360 notify setup-namespaces pid=Some(18711)
+RESTORE-EXEC t_ms=549204 attempt=attempt-493ffea2c3383e0d5d343360 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=549205 attempt=attempt-493ffea2c3383e0d5d343360 notify post-restore pid=Some(18711)
+RESTORE-EXEC t_ms=549210 attempt=attempt-493ffea2c3383e0d5d343360 dest-frozen
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 post-restore-census-ok root=18711 starttime=54917
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 post-restore-security-ok
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 process-registered pid=18711 (restoring)
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 respond script=post-restore success=true
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 dest-thawed
+RESTORE-EXEC t_ms=549211 attempt=attempt-493ffea2c3383e0d5d343360 notify network-unlock pid=None
+RESTORE-EXEC t_ms=549250 attempt=attempt-493ffea2c3383e0d5d343360 notify pre-resume pid=None
+RESTORE-EXEC t_ms=549250 attempt=attempt-493ffea2c3383e0d5d343360 dest-frozen
+RESTORE-EXEC t_ms=549251 attempt=attempt-493ffea2c3383e0d5d343360 pre-resume-verify-ok
+RESTORE-EXEC t_ms=549251 attempt=attempt-493ffea2c3383e0d5d343360 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-66e9092b9b373da61bb3 disarmed (root 18916 verified resumed by agent, CRIU terminal)
+RESTORE-EXEC t_ms=568424 attempt=attempt-e15c17c23e45e8ba49d0a32c probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=568435 attempt=attempt-e15c17c23e45e8ba49d0a32c criu-spawned pid=19001 starttime=56843 gated
+RESTORE-EXEC t_ms=568435 attempt=attempt-e15c17c23e45e8ba49d0a32c pending-registered pid=19001 starttime=56843
+RESTORE-EXEC t_ms=568435 attempt=attempt-e15c17c23e45e8ba49d0a32c gate-released
+RESTORE-EXEC t_ms=568435 attempt=attempt-e15c17c23e45e8ba49d0a32c restore-request-sent
+RESTORE-EXEC t_ms=568436 attempt=attempt-e15c17c23e45e8ba49d0a32c notify pre-restore pid=None
+RESTORE-EXEC t_ms=568437 attempt=attempt-e15c17c23e45e8ba49d0a32c notify setup-namespaces pid=Some(19004)
+RESTORE-EXEC t_ms=568470 attempt=attempt-e15c17c23e45e8ba49d0a32c notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=568471 attempt=attempt-e15c17c23e45e8ba49d0a32c notify post-restore pid=Some(19004)
+RESTORE-EXEC t_ms=568471 attempt=attempt-e15c17c23e45e8ba49d0a32c dest-frozen
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c post-restore-census-ok root=19004 starttime=56843
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c post-restore-security-ok
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c process-registered pid=19004 (restoring)
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c respond script=post-restore success=true
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c dest-thawed
+RESTORE-EXEC t_ms=568472 attempt=attempt-e15c17c23e45e8ba49d0a32c notify network-unlock pid=None
+RESTORE-EXEC t_ms=568514 attempt=attempt-e15c17c23e45e8ba49d0a32c notify pre-resume pid=None
+RESTORE-EXEC t_ms=568519 attempt=attempt-e15c17c23e45e8ba49d0a32c dest-frozen
+RESTORE-EXEC t_ms=568520 attempt=attempt-e15c17c23e45e8ba49d0a32c pre-resume-verify-ok
+RESTORE-EXEC t_ms=568520 attempt=attempt-e15c17c23e45e8ba49d0a32c respond script=pre-resume success=true
+RESTORE-EXEC t_ms=568520 attempt=attempt-e15c17c23e45e8ba49d0a32c dest-thawed
+RESTORE-EXEC t_ms=568520 attempt=attempt-e15c17c23e45e8ba49d0a32c notify post-resume pid=None
+RESTORE-EXEC t_ms=568520 attempt=attempt-e15c17c23e45e8ba49d0a32c final-response success=true pid=Some(19004)
+RESTORE-EXEC t_ms=568521 attempt=attempt-e15c17c23e45e8ba49d0a32c criu-exited code=0
+RESTORE-EXEC t_ms=568534 attempt=attempt-e15c17c23e45e8ba49d0a32c committed-running root=19004 helpers_killed=0
+RESTORE-EXEC t_ms=570066 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=570077 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 criu-spawned pid=19070 starttime=57007 gated
+RESTORE-EXEC t_ms=570077 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 pending-registered pid=19070 starttime=57007
+RESTORE-EXEC t_ms=570077 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 gate-released
+RESTORE-EXEC t_ms=570077 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 restore-request-sent
+RESTORE-EXEC t_ms=570078 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify pre-restore pid=None
+RESTORE-EXEC t_ms=570079 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify setup-namespaces pid=Some(19073)
+RESTORE-EXEC t_ms=570124 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=570125 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify post-restore pid=Some(19073)
+RESTORE-EXEC t_ms=570131 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 dest-frozen
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 post-restore-census-ok root=19073 starttime=57007
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 post-restore-security-ok
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 process-registered pid=19073 (restoring)
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 respond script=post-restore success=true
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 dest-thawed
+RESTORE-EXEC t_ms=570132 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify network-unlock pid=None
+RESTORE-EXEC t_ms=570175 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify pre-resume pid=None
+RESTORE-EXEC t_ms=570175 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 dest-frozen
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 pre-resume-verify-ok
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 dest-thawed
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 notify post-resume pid=None
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 final-response success=true pid=Some(19073)
+RESTORE-EXEC t_ms=570177 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 criu-exited code=0
+RESTORE-EXEC t_ms=570194 attempt=attempt-c607cc9a4e4dfaaaf2fffdb0 committed-running root=19073 helpers_killed=0
+RESTORE-EXEC t_ms=572511 attempt=attempt-500c111569cefea17d784f61 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=572521 attempt=attempt-500c111569cefea17d784f61 criu-spawned pid=19164 starttime=57252 gated
+RESTORE-EXEC t_ms=572521 attempt=attempt-500c111569cefea17d784f61 pending-registered pid=19164 starttime=57252
+RESTORE-EXEC t_ms=572521 attempt=attempt-500c111569cefea17d784f61 gate-released
+RESTORE-EXEC t_ms=572521 attempt=attempt-500c111569cefea17d784f61 restore-request-sent
+RESTORE-EXEC t_ms=572522 attempt=attempt-500c111569cefea17d784f61 notify pre-restore pid=None
+RESTORE-EXEC t_ms=572523 attempt=attempt-500c111569cefea17d784f61 notify setup-namespaces pid=Some(19167)
+RESTORE-EXEC t_ms=572561 attempt=attempt-500c111569cefea17d784f61 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=572562 attempt=attempt-500c111569cefea17d784f61 notify post-restore pid=Some(19167)
+RESTORE-EXEC t_ms=572562 attempt=attempt-500c111569cefea17d784f61 dest-frozen
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 post-restore-census-ok root=19167 starttime=57252
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 post-restore-security-ok
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 process-registered pid=19167 (restoring)
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 respond script=post-restore success=true
+RESTORE-EXEC t_ms=572563 attempt=attempt-500c111569cefea17d784f61 dest-thawed
+RESTORE-EXEC t_ms=572564 attempt=attempt-500c111569cefea17d784f61 notify network-unlock pid=None
+RESTORE-EXEC t_ms=572597 attempt=attempt-500c111569cefea17d784f61 notify pre-resume pid=None
+RESTORE-EXEC t_ms=572597 attempt=attempt-500c111569cefea17d784f61 dest-frozen
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 pre-resume-verify-ok
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 dest-thawed
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 notify post-resume pid=None
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 final-response success=true pid=Some(19167)
+RESTORE-EXEC t_ms=572598 attempt=attempt-500c111569cefea17d784f61 criu-exited code=0
+RESTORE-EXEC t_ms=572615 attempt=attempt-500c111569cefea17d784f61 committed-running root=19167 helpers_killed=0
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-4c9a60d90806f744623d disarmed (root 19888 verified resumed by agent, CRIU terminal)
+=== guest console ===
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=681766 attempt=attempt-54f8ed4080228e68afb4f212 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=681777 attempt=attempt-54f8ed4080228e68afb4f212 criu-spawned pid=20349 starttime=68177 gated
+RESTORE-EXEC t_ms=681777 attempt=attempt-54f8ed4080228e68afb4f212 pending-registered pid=20349 starttime=68177
+RESTORE-EXEC t_ms=681777 attempt=attempt-54f8ed4080228e68afb4f212 gate-released
+RESTORE-EXEC t_ms=681777 attempt=attempt-54f8ed4080228e68afb4f212 restore-request-sent
+RESTORE-EXEC t_ms=681778 attempt=attempt-54f8ed4080228e68afb4f212 notify pre-restore pid=None
+RESTORE-EXEC t_ms=681779 attempt=attempt-54f8ed4080228e68afb4f212 notify setup-namespaces pid=Some(20352)
+RESTORE-EXEC t_ms=681813 attempt=attempt-54f8ed4080228e68afb4f212 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=681815 attempt=attempt-54f8ed4080228e68afb4f212 notify post-restore pid=Some(20352)
+RESTORE-EXEC t_ms=681820 attempt=attempt-54f8ed4080228e68afb4f212 dest-frozen
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 post-restore-census-ok root=20352 starttime=68177
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 post-restore-security-ok
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 process-registered pid=20352 (restoring)
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 respond script=post-restore success=true
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 dest-thawed
+RESTORE-EXEC t_ms=681822 attempt=attempt-54f8ed4080228e68afb4f212 notify network-unlock pid=None
+RESTORE-EXEC t_ms=681853 attempt=attempt-54f8ed4080228e68afb4f212 notify pre-resume pid=None
+RESTORE-EXEC t_ms=681853 attempt=attempt-54f8ed4080228e68afb4f212 dest-frozen
+RESTORE-EXEC t_ms=681854 attempt=attempt-54f8ed4080228e68afb4f212 pre-resume-verify-ok
+RESTORE-EXEC t_ms=681854 attempt=attempt-54f8ed4080228e68afb4f212 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=681854 attempt=attempt-54f8ed4080228e68afb4f212 dest-thawed
+RESTORE-EXEC t_ms=681854 attempt=attempt-54f8ed4080228e68afb4f212 notify post-resume pid=None
+RESTORE-EXEC t_ms=681855 attempt=attempt-54f8ed4080228e68afb4f212 final-response success=true pid=Some(20352)
+RESTORE-EXEC t_ms=681855 attempt=attempt-54f8ed4080228e68afb4f212 criu-exited code=0
+RESTORE-EXEC t_ms=681868 attempt=attempt-54f8ed4080228e68afb4f212 committed-running root=20352 helpers_killed=0
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=734658 attempt=attempt-674dfb68e28461ee8bbd3812 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=734668 attempt=attempt-674dfb68e28461ee8bbd3812 criu-spawned pid=21166 starttime=73466 gated
+RESTORE-EXEC t_ms=734668 attempt=attempt-674dfb68e28461ee8bbd3812 pending-registered pid=21166 starttime=73466
+RESTORE-EXEC t_ms=734668 attempt=attempt-674dfb68e28461ee8bbd3812 gate-released
+RESTORE-EXEC t_ms=734668 attempt=attempt-674dfb68e28461ee8bbd3812 restore-request-sent
+RESTORE-EXEC t_ms=734669 attempt=attempt-674dfb68e28461ee8bbd3812 notify pre-restore pid=None
+RESTORE-EXEC t_ms=734670 attempt=attempt-674dfb68e28461ee8bbd3812 notify setup-namespaces pid=Some(21169)
+RESTORE-EXEC t_ms=734700 attempt=attempt-674dfb68e28461ee8bbd3812 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=734701 attempt=attempt-674dfb68e28461ee8bbd3812 notify post-restore pid=Some(21169)
+RESTORE-EXEC t_ms=734701 attempt=attempt-674dfb68e28461ee8bbd3812 dest-frozen
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 post-restore-census-ok root=21169 starttime=73467
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 post-restore-security-ok
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 process-registered pid=21169 (restoring)
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 respond script=post-restore success=true
+RESTORE-EXEC t_ms=734702 attempt=attempt-674dfb68e28461ee8bbd3812 dest-thawed
+RESTORE-EXEC t_ms=734703 attempt=attempt-674dfb68e28461ee8bbd3812 notify network-unlock pid=None
+RESTORE-EXEC t_ms=734753 attempt=attempt-674dfb68e28461ee8bbd3812 notify pre-resume pid=None
+RESTORE-EXEC t_ms=734753 attempt=attempt-674dfb68e28461ee8bbd3812 dest-frozen
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 pre-resume-verify-ok
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 dest-thawed
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 notify post-resume pid=None
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 final-response success=true pid=Some(21169)
+RESTORE-EXEC t_ms=734754 attempt=attempt-674dfb68e28461ee8bbd3812 criu-exited code=0
+RESTORE-EXEC t_ms=734767 attempt=attempt-674dfb68e28461ee8bbd3812 committed-running root=21169 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=746824 attempt=attempt-b9c096a51d1e214359dc5376 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=746834 attempt=attempt-b9c096a51d1e214359dc5376 criu-spawned pid=21390 starttime=74683 gated
+RESTORE-EXEC t_ms=746834 attempt=attempt-b9c096a51d1e214359dc5376 pending-registered pid=21390 starttime=74683
+RESTORE-EXEC t_ms=746834 attempt=attempt-b9c096a51d1e214359dc5376 gate-released
+RESTORE-EXEC t_ms=746834 attempt=attempt-b9c096a51d1e214359dc5376 restore-request-sent
+RESTORE-EXEC t_ms=746835 attempt=attempt-b9c096a51d1e214359dc5376 notify pre-restore pid=None
+RESTORE-EXEC t_ms=746836 attempt=attempt-b9c096a51d1e214359dc5376 notify setup-namespaces pid=Some(21393)
+RESTORE-EXEC t_ms=746870 attempt=attempt-b9c096a51d1e214359dc5376 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=746871 attempt=attempt-b9c096a51d1e214359dc5376 notify post-restore pid=Some(21393)
+RESTORE-EXEC t_ms=746876 attempt=attempt-b9c096a51d1e214359dc5376 dest-frozen
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 post-restore-census-ok root=21393 starttime=74683
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 post-restore-security-ok
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 process-registered pid=21393 (restoring)
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 respond script=post-restore success=true
+RESTORE-EXEC t_ms=746877 attempt=attempt-b9c096a51d1e214359dc5376 dest-thawed
+RESTORE-EXEC t_ms=746878 attempt=attempt-b9c096a51d1e214359dc5376 notify network-unlock pid=None
+RESTORE-EXEC t_ms=746916 attempt=attempt-b9c096a51d1e214359dc5376 notify pre-resume pid=None
+RESTORE-EXEC t_ms=746916 attempt=attempt-b9c096a51d1e214359dc5376 dest-frozen
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 pre-resume-verify-ok
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 dest-thawed
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 notify post-resume pid=None
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 final-response success=true pid=Some(21393)
+RESTORE-EXEC t_ms=746917 attempt=attempt-b9c096a51d1e214359dc5376 criu-exited code=0
+RESTORE-EXEC t_ms=746931 attempt=attempt-b9c096a51d1e214359dc5376 committed-running root=21393 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=760005 attempt=attempt-c817dc1aaf96993e974dd2c7 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=760016 attempt=attempt-c817dc1aaf96993e974dd2c7 criu-spawned pid=21622 starttime=76001 gated
+RESTORE-EXEC t_ms=760016 attempt=attempt-c817dc1aaf96993e974dd2c7 pending-registered pid=21622 starttime=76001
+RESTORE-EXEC t_ms=760016 attempt=attempt-c817dc1aaf96993e974dd2c7 gate-released
+RESTORE-EXEC t_ms=760016 attempt=attempt-c817dc1aaf96993e974dd2c7 restore-request-sent
+RESTORE-EXEC t_ms=760017 attempt=attempt-c817dc1aaf96993e974dd2c7 notify pre-restore pid=None
+RESTORE-EXEC t_ms=760018 attempt=attempt-c817dc1aaf96993e974dd2c7 notify setup-namespaces pid=Some(21625)
+RESTORE-EXEC t_ms=760050 attempt=attempt-c817dc1aaf96993e974dd2c7 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=760052 attempt=attempt-c817dc1aaf96993e974dd2c7 notify post-restore pid=Some(21625)
+RESTORE-EXEC t_ms=760052 attempt=attempt-c817dc1aaf96993e974dd2c7 dest-frozen
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 post-restore-census-ok root=21625 starttime=76001
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 post-restore-security-ok
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 process-registered pid=21625 (restoring)
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 respond script=post-restore success=true
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 dest-thawed
+RESTORE-EXEC t_ms=760053 attempt=attempt-c817dc1aaf96993e974dd2c7 notify network-unlock pid=None
+RESTORE-EXEC t_ms=760089 attempt=attempt-c817dc1aaf96993e974dd2c7 notify pre-resume pid=None
+RESTORE-EXEC t_ms=760089 attempt=attempt-c817dc1aaf96993e974dd2c7 dest-frozen
+RESTORE-EXEC t_ms=760090 attempt=attempt-c817dc1aaf96993e974dd2c7 pre-resume-verify-ok
+RESTORE-EXEC t_ms=760090 attempt=attempt-c817dc1aaf96993e974dd2c7 barrier-hold script=pre-resume secs=30
+=== guest console ===
+RESTORE-EXEC t_ms=769294 attempt=attempt-1632accf3b9cd4fbc6242e84 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=769304 attempt=attempt-1632accf3b9cd4fbc6242e84 criu-spawned pid=21838 starttime=76930 gated
+RESTORE-EXEC t_ms=769304 attempt=attempt-1632accf3b9cd4fbc6242e84 pending-registered pid=21838 starttime=76930
+RESTORE-EXEC t_ms=769304 attempt=attempt-1632accf3b9cd4fbc6242e84 gate-released
+RESTORE-EXEC t_ms=769304 attempt=attempt-1632accf3b9cd4fbc6242e84 restore-request-sent
+RESTORE-EXEC t_ms=769305 attempt=attempt-1632accf3b9cd4fbc6242e84 notify pre-restore pid=None
+RESTORE-EXEC t_ms=769306 attempt=attempt-1632accf3b9cd4fbc6242e84 notify setup-namespaces pid=Some(21841)
+RESTORE-EXEC t_ms=769338 attempt=attempt-1632accf3b9cd4fbc6242e84 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=769339 attempt=attempt-1632accf3b9cd4fbc6242e84 notify post-restore pid=Some(21841)
+RESTORE-EXEC t_ms=769345 attempt=attempt-1632accf3b9cd4fbc6242e84 dest-frozen
+RESTORE-EXEC t_ms=769345 attempt=attempt-1632accf3b9cd4fbc6242e84 post-restore-census-ok root=21841 starttime=76930
+RESTORE-EXEC t_ms=769345 attempt=attempt-1632accf3b9cd4fbc6242e84 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 post-restore-security-ok
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 process-registered pid=21841 (restoring)
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 respond script=post-restore success=true
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 dest-thawed
+RESTORE-EXEC t_ms=769346 attempt=attempt-1632accf3b9cd4fbc6242e84 notify network-unlock pid=None
+RESTORE-EXEC t_ms=769379 attempt=attempt-1632accf3b9cd4fbc6242e84 notify pre-resume pid=None
+RESTORE-EXEC t_ms=769379 attempt=attempt-1632accf3b9cd4fbc6242e84 dest-frozen
+RESTORE-EXEC t_ms=769380 attempt=attempt-1632accf3b9cd4fbc6242e84 pre-resume-verify-ok
+RESTORE-EXEC t_ms=769380 attempt=attempt-1632accf3b9cd4fbc6242e84 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=782145 attempt=attempt-375ec4534da96dc6676b2a2e probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=782155 attempt=attempt-375ec4534da96dc6676b2a2e criu-spawned pid=22047 starttime=78215 gated
+RESTORE-EXEC t_ms=782155 attempt=attempt-375ec4534da96dc6676b2a2e pending-registered pid=22047 starttime=78215
+RESTORE-EXEC t_ms=782155 attempt=attempt-375ec4534da96dc6676b2a2e gate-released
+RESTORE-EXEC t_ms=782155 attempt=attempt-375ec4534da96dc6676b2a2e restore-request-sent
+RESTORE-EXEC t_ms=782156 attempt=attempt-375ec4534da96dc6676b2a2e notify pre-restore pid=None
+RESTORE-EXEC t_ms=782157 attempt=attempt-375ec4534da96dc6676b2a2e notify setup-namespaces pid=Some(22050)
+RESTORE-EXEC t_ms=782193 attempt=attempt-375ec4534da96dc6676b2a2e notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=782194 attempt=attempt-375ec4534da96dc6676b2a2e notify post-restore pid=Some(22050)
+RESTORE-EXEC t_ms=782195 attempt=attempt-375ec4534da96dc6676b2a2e dest-frozen
+RESTORE-EXEC t_ms=782195 attempt=attempt-375ec4534da96dc6676b2a2e post-restore-census-ok root=22050 starttime=78215
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e post-restore-security-ok
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e process-registered pid=22050 (restoring)
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e respond script=post-restore success=true
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e dest-thawed
+RESTORE-EXEC t_ms=782196 attempt=attempt-375ec4534da96dc6676b2a2e notify network-unlock pid=None
+RESTORE-EXEC t_ms=782243 attempt=attempt-375ec4534da96dc6676b2a2e notify pre-resume pid=None
+RESTORE-EXEC t_ms=782243 attempt=attempt-375ec4534da96dc6676b2a2e dest-frozen
+RESTORE-EXEC t_ms=782244 attempt=attempt-375ec4534da96dc6676b2a2e pre-resume-verify-ok
+RESTORE-EXEC t_ms=782244 attempt=attempt-375ec4534da96dc6676b2a2e barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=794454 attempt=attempt-c631a8a59f2b3656751dba0d probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=794464 attempt=attempt-c631a8a59f2b3656751dba0d criu-spawned pid=22253 starttime=79446 gated
+RESTORE-EXEC t_ms=794464 attempt=attempt-c631a8a59f2b3656751dba0d pending-registered pid=22253 starttime=79446
+RESTORE-EXEC t_ms=794464 attempt=attempt-c631a8a59f2b3656751dba0d gate-released
+RESTORE-EXEC t_ms=794464 attempt=attempt-c631a8a59f2b3656751dba0d restore-request-sent
+RESTORE-EXEC t_ms=794465 attempt=attempt-c631a8a59f2b3656751dba0d notify pre-restore pid=None
+RESTORE-EXEC t_ms=794466 attempt=attempt-c631a8a59f2b3656751dba0d notify setup-namespaces pid=Some(22256)
+RESTORE-EXEC t_ms=794511 attempt=attempt-c631a8a59f2b3656751dba0d notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=794512 attempt=attempt-c631a8a59f2b3656751dba0d notify post-restore pid=Some(22256)
+RESTORE-EXEC t_ms=794517 attempt=attempt-c631a8a59f2b3656751dba0d dest-frozen
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d post-restore-census-ok root=22256 starttime=79446
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d post-restore-security-ok
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d process-registered pid=22256 (restoring)
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d respond script=post-restore success=true
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d dest-thawed
+RESTORE-EXEC t_ms=794518 attempt=attempt-c631a8a59f2b3656751dba0d notify network-unlock pid=None
+RESTORE-EXEC t_ms=794556 attempt=attempt-c631a8a59f2b3656751dba0d notify pre-resume pid=None
+RESTORE-EXEC t_ms=794556 attempt=attempt-c631a8a59f2b3656751dba0d dest-frozen
+RESTORE-EXEC t_ms=794557 attempt=attempt-c631a8a59f2b3656751dba0d pre-resume-verify-ok
+RESTORE-EXEC t_ms=794557 attempt=attempt-c631a8a59f2b3656751dba0d barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=806459 attempt=attempt-2bf4c1363f44791bb34f0e05 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=806469 attempt=attempt-2bf4c1363f44791bb34f0e05 criu-spawned pid=22459 starttime=80646 gated
+RESTORE-EXEC t_ms=806469 attempt=attempt-2bf4c1363f44791bb34f0e05 pending-registered pid=22459 starttime=80646
+RESTORE-EXEC t_ms=806469 attempt=attempt-2bf4c1363f44791bb34f0e05 gate-released
+RESTORE-EXEC t_ms=806469 attempt=attempt-2bf4c1363f44791bb34f0e05 restore-request-sent
+RESTORE-EXEC t_ms=806470 attempt=attempt-2bf4c1363f44791bb34f0e05 notify pre-restore pid=None
+RESTORE-EXEC t_ms=806471 attempt=attempt-2bf4c1363f44791bb34f0e05 notify setup-namespaces pid=Some(22462)
+RESTORE-EXEC t_ms=806497 attempt=attempt-2bf4c1363f44791bb34f0e05 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=806498 attempt=attempt-2bf4c1363f44791bb34f0e05 notify post-restore pid=Some(22462)
+RESTORE-EXEC t_ms=806503 attempt=attempt-2bf4c1363f44791bb34f0e05 dest-frozen
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 post-restore-census-ok root=22462 starttime=80647
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 post-restore-security-ok
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 process-registered pid=22462 (restoring)
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 respond script=post-restore success=true
+RESTORE-EXEC t_ms=806504 attempt=attempt-2bf4c1363f44791bb34f0e05 dest-thawed
+RESTORE-EXEC t_ms=806505 attempt=attempt-2bf4c1363f44791bb34f0e05 notify network-unlock pid=None
+RESTORE-EXEC t_ms=806550 attempt=attempt-2bf4c1363f44791bb34f0e05 notify pre-resume pid=None
+RESTORE-EXEC t_ms=806550 attempt=attempt-2bf4c1363f44791bb34f0e05 dest-frozen
+RESTORE-EXEC t_ms=806551 attempt=attempt-2bf4c1363f44791bb34f0e05 pre-resume-verify-ok
+RESTORE-EXEC t_ms=806551 attempt=attempt-2bf4c1363f44791bb34f0e05 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=818092 attempt=attempt-4b6a5da10b1890e2687e890f probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=818103 attempt=attempt-4b6a5da10b1890e2687e890f criu-spawned pid=22666 starttime=81810 gated
+RESTORE-EXEC t_ms=818103 attempt=attempt-4b6a5da10b1890e2687e890f pending-registered pid=22666 starttime=81810
+RESTORE-EXEC t_ms=818103 attempt=attempt-4b6a5da10b1890e2687e890f gate-released
+RESTORE-EXEC t_ms=818103 attempt=attempt-4b6a5da10b1890e2687e890f restore-request-sent
+RESTORE-EXEC t_ms=818104 attempt=attempt-4b6a5da10b1890e2687e890f notify pre-restore pid=None
+RESTORE-EXEC t_ms=818105 attempt=attempt-4b6a5da10b1890e2687e890f notify setup-namespaces pid=Some(22669)
+RESTORE-EXEC t_ms=818140 attempt=attempt-4b6a5da10b1890e2687e890f notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=818141 attempt=attempt-4b6a5da10b1890e2687e890f notify post-restore pid=Some(22669)
+RESTORE-EXEC t_ms=818146 attempt=attempt-4b6a5da10b1890e2687e890f dest-frozen
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f post-restore-census-ok root=22669 starttime=81810
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f post-restore-security-ok
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f process-registered pid=22669 (restoring)
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f respond script=post-restore success=true
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f dest-thawed
+RESTORE-EXEC t_ms=818147 attempt=attempt-4b6a5da10b1890e2687e890f notify network-unlock pid=None
+RESTORE-EXEC t_ms=818180 attempt=attempt-4b6a5da10b1890e2687e890f notify pre-resume pid=None
+RESTORE-EXEC t_ms=818185 attempt=attempt-4b6a5da10b1890e2687e890f dest-frozen
+RESTORE-EXEC t_ms=818187 attempt=attempt-4b6a5da10b1890e2687e890f pre-resume-verify-ok
+RESTORE-EXEC t_ms=818187 attempt=attempt-4b6a5da10b1890e2687e890f barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=830778 attempt=attempt-c3a2568f7c65b996e3b95ecc probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=830788 attempt=attempt-c3a2568f7c65b996e3b95ecc criu-spawned pid=22872 starttime=83078 gated
+RESTORE-EXEC t_ms=830788 attempt=attempt-c3a2568f7c65b996e3b95ecc pending-registered pid=22872 starttime=83078
+RESTORE-EXEC t_ms=830788 attempt=attempt-c3a2568f7c65b996e3b95ecc gate-released
+RESTORE-EXEC t_ms=830788 attempt=attempt-c3a2568f7c65b996e3b95ecc restore-request-sent
+RESTORE-EXEC t_ms=830789 attempt=attempt-c3a2568f7c65b996e3b95ecc notify pre-restore pid=None
+RESTORE-EXEC t_ms=830790 attempt=attempt-c3a2568f7c65b996e3b95ecc notify setup-namespaces pid=Some(22875)
+RESTORE-EXEC t_ms=830823 attempt=attempt-c3a2568f7c65b996e3b95ecc notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=830825 attempt=attempt-c3a2568f7c65b996e3b95ecc notify post-restore pid=Some(22875)
+RESTORE-EXEC t_ms=830830 attempt=attempt-c3a2568f7c65b996e3b95ecc dest-frozen
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc post-restore-census-ok root=22875 starttime=83079
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc post-restore-security-ok
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc process-registered pid=22875 (restoring)
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc respond script=post-restore success=true
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc dest-thawed
+RESTORE-EXEC t_ms=830831 attempt=attempt-c3a2568f7c65b996e3b95ecc notify network-unlock pid=None
+RESTORE-EXEC t_ms=830863 attempt=attempt-c3a2568f7c65b996e3b95ecc notify pre-resume pid=None
+RESTORE-EXEC t_ms=830863 attempt=attempt-c3a2568f7c65b996e3b95ecc dest-frozen
+RESTORE-EXEC t_ms=830864 attempt=attempt-c3a2568f7c65b996e3b95ecc pre-resume-verify-ok
+RESTORE-EXEC t_ms=830864 attempt=attempt-c3a2568f7c65b996e3b95ecc barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=843183 attempt=attempt-3b9653b22a9b59a098e45d27 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=843193 attempt=attempt-3b9653b22a9b59a098e45d27 criu-spawned pid=23078 starttime=84319 gated
+RESTORE-EXEC t_ms=843193 attempt=attempt-3b9653b22a9b59a098e45d27 pending-registered pid=23078 starttime=84319
+RESTORE-EXEC t_ms=843193 attempt=attempt-3b9653b22a9b59a098e45d27 gate-released
+RESTORE-EXEC t_ms=843193 attempt=attempt-3b9653b22a9b59a098e45d27 restore-request-sent
+RESTORE-EXEC t_ms=843194 attempt=attempt-3b9653b22a9b59a098e45d27 notify pre-restore pid=None
+RESTORE-EXEC t_ms=843195 attempt=attempt-3b9653b22a9b59a098e45d27 notify setup-namespaces pid=Some(23081)
+RESTORE-EXEC t_ms=843224 attempt=attempt-3b9653b22a9b59a098e45d27 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=843225 attempt=attempt-3b9653b22a9b59a098e45d27 notify post-restore pid=Some(23081)
+RESTORE-EXEC t_ms=843225 attempt=attempt-3b9653b22a9b59a098e45d27 dest-frozen
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 post-restore-census-ok root=23081 starttime=84319
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 post-restore-security-ok
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 process-registered pid=23081 (restoring)
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 respond script=post-restore success=true
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 dest-thawed
+RESTORE-EXEC t_ms=843226 attempt=attempt-3b9653b22a9b59a098e45d27 notify network-unlock pid=None
+RESTORE-EXEC t_ms=843258 attempt=attempt-3b9653b22a9b59a098e45d27 notify pre-resume pid=None
+RESTORE-EXEC t_ms=843258 attempt=attempt-3b9653b22a9b59a098e45d27 dest-frozen
+RESTORE-EXEC t_ms=843259 attempt=attempt-3b9653b22a9b59a098e45d27 pre-resume-verify-ok
+RESTORE-EXEC t_ms=843259 attempt=attempt-3b9653b22a9b59a098e45d27 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=855196 attempt=attempt-9a0174dc7d2b93353ada3f5e probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=855206 attempt=attempt-9a0174dc7d2b93353ada3f5e criu-spawned pid=23284 starttime=85520 gated
+RESTORE-EXEC t_ms=855206 attempt=attempt-9a0174dc7d2b93353ada3f5e pending-registered pid=23284 starttime=85520
+RESTORE-EXEC t_ms=855206 attempt=attempt-9a0174dc7d2b93353ada3f5e gate-released
+RESTORE-EXEC t_ms=855206 attempt=attempt-9a0174dc7d2b93353ada3f5e restore-request-sent
+RESTORE-EXEC t_ms=855207 attempt=attempt-9a0174dc7d2b93353ada3f5e notify pre-restore pid=None
+RESTORE-EXEC t_ms=855208 attempt=attempt-9a0174dc7d2b93353ada3f5e notify setup-namespaces pid=Some(23287)
+RESTORE-EXEC t_ms=855252 attempt=attempt-9a0174dc7d2b93353ada3f5e notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=855254 attempt=attempt-9a0174dc7d2b93353ada3f5e notify post-restore pid=Some(23287)
+RESTORE-EXEC t_ms=855254 attempt=attempt-9a0174dc7d2b93353ada3f5e dest-frozen
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e post-restore-census-ok root=23287 starttime=85520
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e post-restore-security-ok
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e process-registered pid=23287 (restoring)
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e respond script=post-restore success=true
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e dest-thawed
+RESTORE-EXEC t_ms=855255 attempt=attempt-9a0174dc7d2b93353ada3f5e notify network-unlock pid=None
+RESTORE-EXEC t_ms=855298 attempt=attempt-9a0174dc7d2b93353ada3f5e notify pre-resume pid=None
+RESTORE-EXEC t_ms=855298 attempt=attempt-9a0174dc7d2b93353ada3f5e dest-frozen
+RESTORE-EXEC t_ms=855299 attempt=attempt-9a0174dc7d2b93353ada3f5e pre-resume-verify-ok
+RESTORE-EXEC t_ms=855299 attempt=attempt-9a0174dc7d2b93353ada3f5e barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=866542 attempt=attempt-9f99b3d6e04ae6c3733a72e4 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=866552 attempt=attempt-9f99b3d6e04ae6c3733a72e4 criu-spawned pid=23490 starttime=86655 gated
+RESTORE-EXEC t_ms=866552 attempt=attempt-9f99b3d6e04ae6c3733a72e4 pending-registered pid=23490 starttime=86655
+RESTORE-EXEC t_ms=866552 attempt=attempt-9f99b3d6e04ae6c3733a72e4 gate-released
+RESTORE-EXEC t_ms=866552 attempt=attempt-9f99b3d6e04ae6c3733a72e4 restore-request-sent
+RESTORE-EXEC t_ms=866553 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify pre-restore pid=None
+RESTORE-EXEC t_ms=866554 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify setup-namespaces pid=Some(23493)
+RESTORE-EXEC t_ms=866586 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=866587 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify post-restore pid=Some(23493)
+RESTORE-EXEC t_ms=866592 attempt=attempt-9f99b3d6e04ae6c3733a72e4 dest-frozen
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 post-restore-census-ok root=23493 starttime=86655
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 post-restore-security-ok
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 process-registered pid=23493 (restoring)
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 respond script=post-restore success=true
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 dest-thawed
+RESTORE-EXEC t_ms=866593 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify network-unlock pid=None
+RESTORE-EXEC t_ms=866648 attempt=attempt-9f99b3d6e04ae6c3733a72e4 notify pre-resume pid=None
+RESTORE-EXEC t_ms=866648 attempt=attempt-9f99b3d6e04ae6c3733a72e4 dest-frozen
+RESTORE-EXEC t_ms=866649 attempt=attempt-9f99b3d6e04ae6c3733a72e4 pre-resume-verify-ok
+RESTORE-EXEC t_ms=866649 attempt=attempt-9f99b3d6e04ae6c3733a72e4 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=878567 attempt=attempt-af3b6df5be1018199d12ca9c probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=878577 attempt=attempt-af3b6df5be1018199d12ca9c criu-spawned pid=23696 starttime=87857 gated
+RESTORE-EXEC t_ms=878577 attempt=attempt-af3b6df5be1018199d12ca9c pending-registered pid=23696 starttime=87857
+RESTORE-EXEC t_ms=878577 attempt=attempt-af3b6df5be1018199d12ca9c gate-released
+RESTORE-EXEC t_ms=878577 attempt=attempt-af3b6df5be1018199d12ca9c restore-request-sent
+RESTORE-EXEC t_ms=878578 attempt=attempt-af3b6df5be1018199d12ca9c notify pre-restore pid=None
+RESTORE-EXEC t_ms=878579 attempt=attempt-af3b6df5be1018199d12ca9c notify setup-namespaces pid=Some(23699)
+RESTORE-EXEC t_ms=878607 attempt=attempt-af3b6df5be1018199d12ca9c notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=878608 attempt=attempt-af3b6df5be1018199d12ca9c notify post-restore pid=Some(23699)
+RESTORE-EXEC t_ms=878613 attempt=attempt-af3b6df5be1018199d12ca9c dest-frozen
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c post-restore-census-ok root=23699 starttime=87857
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c post-restore-security-ok
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c process-registered pid=23699 (restoring)
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c respond script=post-restore success=true
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c dest-thawed
+RESTORE-EXEC t_ms=878614 attempt=attempt-af3b6df5be1018199d12ca9c notify network-unlock pid=None
+RESTORE-EXEC t_ms=878647 attempt=attempt-af3b6df5be1018199d12ca9c notify pre-resume pid=None
+RESTORE-EXEC t_ms=878647 attempt=attempt-af3b6df5be1018199d12ca9c dest-frozen
+RESTORE-EXEC t_ms=878648 attempt=attempt-af3b6df5be1018199d12ca9c pre-resume-verify-ok
+RESTORE-EXEC t_ms=878648 attempt=attempt-af3b6df5be1018199d12ca9c barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-f891a79bdba6cf76e2d7 disarmed (root 23894 verified resumed by agent, CRIU terminal)
+RESTORE-EXEC t_ms=897813 attempt=attempt-87deda27a149863f2fac580d probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=897823 attempt=attempt-87deda27a149863f2fac580d criu-spawned pid=23979 starttime=89782 gated
+RESTORE-EXEC t_ms=897823 attempt=attempt-87deda27a149863f2fac580d pending-registered pid=23979 starttime=89782
+RESTORE-EXEC t_ms=897823 attempt=attempt-87deda27a149863f2fac580d gate-released
+RESTORE-EXEC t_ms=897823 attempt=attempt-87deda27a149863f2fac580d restore-request-sent
+RESTORE-EXEC t_ms=897825 attempt=attempt-87deda27a149863f2fac580d notify pre-restore pid=None
+RESTORE-EXEC t_ms=897825 attempt=attempt-87deda27a149863f2fac580d notify setup-namespaces pid=Some(23982)
+RESTORE-EXEC t_ms=897863 attempt=attempt-87deda27a149863f2fac580d notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=897865 attempt=attempt-87deda27a149863f2fac580d notify post-restore pid=Some(23982)
+RESTORE-EXEC t_ms=897865 attempt=attempt-87deda27a149863f2fac580d dest-frozen
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d post-restore-census-ok root=23982 starttime=89782
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d post-restore-security-ok
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d process-registered pid=23982 (restoring)
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d respond script=post-restore success=true
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d dest-thawed
+RESTORE-EXEC t_ms=897866 attempt=attempt-87deda27a149863f2fac580d notify network-unlock pid=None
+RESTORE-EXEC t_ms=897914 attempt=attempt-87deda27a149863f2fac580d notify pre-resume pid=None
+RESTORE-EXEC t_ms=897914 attempt=attempt-87deda27a149863f2fac580d dest-frozen
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d pre-resume-verify-ok
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d respond script=pre-resume success=true
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d dest-thawed
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d notify post-resume pid=None
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d final-response success=true pid=Some(23982)
+RESTORE-EXEC t_ms=897915 attempt=attempt-87deda27a149863f2fac580d criu-exited code=0
+RESTORE-EXEC t_ms=897928 attempt=attempt-87deda27a149863f2fac580d committed-running root=23982 helpers_killed=0
+RESTORE-EXEC t_ms=899000 attempt=attempt-5b1333ce623b4997097f4b44 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=899010 attempt=attempt-5b1333ce623b4997097f4b44 criu-spawned pid=24048 starttime=89901 gated
+RESTORE-EXEC t_ms=899010 attempt=attempt-5b1333ce623b4997097f4b44 pending-registered pid=24048 starttime=89901
+RESTORE-EXEC t_ms=899010 attempt=attempt-5b1333ce623b4997097f4b44 gate-released
+RESTORE-EXEC t_ms=899010 attempt=attempt-5b1333ce623b4997097f4b44 restore-request-sent
+RESTORE-EXEC t_ms=899011 attempt=attempt-5b1333ce623b4997097f4b44 notify pre-restore pid=None
+RESTORE-EXEC t_ms=899012 attempt=attempt-5b1333ce623b4997097f4b44 notify setup-namespaces pid=Some(24051)
+RESTORE-EXEC t_ms=899054 attempt=attempt-5b1333ce623b4997097f4b44 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=899056 attempt=attempt-5b1333ce623b4997097f4b44 notify post-restore pid=Some(24051)
+RESTORE-EXEC t_ms=899056 attempt=attempt-5b1333ce623b4997097f4b44 dest-frozen
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 post-restore-census-ok root=24051 starttime=89901
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 post-restore-security-ok
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 process-registered pid=24051 (restoring)
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 respond script=post-restore success=true
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 dest-thawed
+RESTORE-EXEC t_ms=899057 attempt=attempt-5b1333ce623b4997097f4b44 notify network-unlock pid=None
+RESTORE-EXEC t_ms=899124 attempt=attempt-5b1333ce623b4997097f4b44 notify pre-resume pid=None
+RESTORE-EXEC t_ms=899124 attempt=attempt-5b1333ce623b4997097f4b44 dest-frozen
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 pre-resume-verify-ok
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 dest-thawed
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 notify post-resume pid=None
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 final-response success=true pid=Some(24051)
+RESTORE-EXEC t_ms=899125 attempt=attempt-5b1333ce623b4997097f4b44 criu-exited code=0
+RESTORE-EXEC t_ms=899141 attempt=attempt-5b1333ce623b4997097f4b44 committed-running root=24051 helpers_killed=0
+RESTORE-EXEC t_ms=900276 attempt=attempt-50df7b7b855fb970187d5392 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=900286 attempt=attempt-50df7b7b855fb970187d5392 criu-spawned pid=24146 starttime=90028 gated
+RESTORE-EXEC t_ms=900286 attempt=attempt-50df7b7b855fb970187d5392 pending-registered pid=24146 starttime=90028
+RESTORE-EXEC t_ms=900286 attempt=attempt-50df7b7b855fb970187d5392 gate-released
+RESTORE-EXEC t_ms=900286 attempt=attempt-50df7b7b855fb970187d5392 restore-request-sent
+RESTORE-EXEC t_ms=900287 attempt=attempt-50df7b7b855fb970187d5392 notify pre-restore pid=None
+RESTORE-EXEC t_ms=900288 attempt=attempt-50df7b7b855fb970187d5392 notify setup-namespaces pid=Some(24149)
+RESTORE-EXEC t_ms=900328 attempt=attempt-50df7b7b855fb970187d5392 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=900329 attempt=attempt-50df7b7b855fb970187d5392 notify post-restore pid=Some(24149)
+RESTORE-EXEC t_ms=900334 attempt=attempt-50df7b7b855fb970187d5392 dest-frozen
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 post-restore-census-ok root=24149 starttime=90028
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 post-restore-security-ok
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 process-registered pid=24149 (restoring)
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 respond script=post-restore success=true
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 dest-thawed
+RESTORE-EXEC t_ms=900335 attempt=attempt-50df7b7b855fb970187d5392 notify network-unlock pid=None
+RESTORE-EXEC t_ms=900395 attempt=attempt-50df7b7b855fb970187d5392 notify pre-resume pid=None
+RESTORE-EXEC t_ms=900395 attempt=attempt-50df7b7b855fb970187d5392 dest-frozen
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 pre-resume-verify-ok
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 dest-thawed
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 notify post-resume pid=None
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 final-response success=true pid=Some(24149)
+RESTORE-EXEC t_ms=900396 attempt=attempt-50df7b7b855fb970187d5392 criu-exited code=0
+RESTORE-EXEC t_ms=900410 attempt=attempt-50df7b7b855fb970187d5392 committed-running root=24149 helpers_killed=0
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-1ace0846dbbe33ed4bf9 disarmed (root 24872 verified resumed by agent, CRIU terminal)
+=== guest console ===
+RESTORE-EXEC t_ms=952581 attempt=attempt-d5f3f6b41262a1ba45b6c53b probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=952591 attempt=attempt-d5f3f6b41262a1ba45b6c53b criu-spawned pid=25042 starttime=95259 gated
+RESTORE-EXEC t_ms=952591 attempt=attempt-d5f3f6b41262a1ba45b6c53b pending-registered pid=25042 starttime=95259
+RESTORE-EXEC t_ms=952591 attempt=attempt-d5f3f6b41262a1ba45b6c53b gate-released
+RESTORE-EXEC t_ms=952591 attempt=attempt-d5f3f6b41262a1ba45b6c53b restore-request-sent
+RESTORE-EXEC t_ms=952592 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify pre-restore pid=None
+RESTORE-EXEC t_ms=952593 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify setup-namespaces pid=Some(25045)
+RESTORE-EXEC t_ms=952633 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=952635 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify post-restore pid=Some(25045)
+RESTORE-EXEC t_ms=952635 attempt=attempt-d5f3f6b41262a1ba45b6c53b dest-frozen
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b post-restore-census-ok root=25045 starttime=95259
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b post-restore-security-ok
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b process-registered pid=25045 (restoring)
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b respond script=post-restore success=true
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b dest-thawed
+RESTORE-EXEC t_ms=952636 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify network-unlock pid=None
+RESTORE-EXEC t_ms=952687 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify pre-resume pid=None
+RESTORE-EXEC t_ms=952687 attempt=attempt-d5f3f6b41262a1ba45b6c53b dest-frozen
+RESTORE-EXEC t_ms=952688 attempt=attempt-d5f3f6b41262a1ba45b6c53b pre-resume-verify-ok
+RESTORE-EXEC t_ms=952688 attempt=attempt-d5f3f6b41262a1ba45b6c53b barrier-hold script=pre-resume secs=6
+RESTORE-EXEC t_ms=958688 attempt=attempt-d5f3f6b41262a1ba45b6c53b respond script=pre-resume success=true
+RESTORE-EXEC t_ms=958688 attempt=attempt-d5f3f6b41262a1ba45b6c53b dest-thawed
+RESTORE-EXEC t_ms=958688 attempt=attempt-d5f3f6b41262a1ba45b6c53b notify post-resume pid=None
+RESTORE-EXEC t_ms=958689 attempt=attempt-d5f3f6b41262a1ba45b6c53b final-response success=true pid=Some(25045)
+RESTORE-EXEC t_ms=958689 attempt=attempt-d5f3f6b41262a1ba45b6c53b criu-exited code=0
+RESTORE-EXEC t_ms=958703 attempt=attempt-d5f3f6b41262a1ba45b6c53b committed-running root=25045 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=978804 attempt=attempt-d50fa32b607cdc5a433a264f probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=978814 attempt=attempt-d50fa32b607cdc5a433a264f criu-spawned pid=25393 starttime=97881 gated
+RESTORE-EXEC t_ms=978814 attempt=attempt-d50fa32b607cdc5a433a264f pending-registered pid=25393 starttime=97881
+RESTORE-EXEC t_ms=978814 attempt=attempt-d50fa32b607cdc5a433a264f gate-released
+RESTORE-EXEC t_ms=978814 attempt=attempt-d50fa32b607cdc5a433a264f restore-request-sent
+RESTORE-EXEC t_ms=978815 attempt=attempt-d50fa32b607cdc5a433a264f notify pre-restore pid=None
+RESTORE-EXEC t_ms=978816 attempt=attempt-d50fa32b607cdc5a433a264f notify setup-namespaces pid=Some(25396)
+RESTORE-EXEC t_ms=978848 attempt=attempt-d50fa32b607cdc5a433a264f notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=978849 attempt=attempt-d50fa32b607cdc5a433a264f notify post-restore pid=Some(25396)
+RESTORE-EXEC t_ms=978854 attempt=attempt-d50fa32b607cdc5a433a264f dest-frozen
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f post-restore-census-ok root=25396 starttime=97881
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f post-restore-security-ok
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f process-registered pid=25396 (restoring)
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f respond script=post-restore success=true
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f dest-thawed
+RESTORE-EXEC t_ms=978855 attempt=attempt-d50fa32b607cdc5a433a264f notify network-unlock pid=None
+RESTORE-EXEC t_ms=978900 attempt=attempt-d50fa32b607cdc5a433a264f notify pre-resume pid=None
+RESTORE-EXEC t_ms=978900 attempt=attempt-d50fa32b607cdc5a433a264f dest-frozen
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f pre-resume-verify-ok
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f respond script=pre-resume success=true
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f dest-thawed
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f notify post-resume pid=None
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f final-response success=true pid=Some(25396)
+RESTORE-EXEC t_ms=978901 attempt=attempt-d50fa32b607cdc5a433a264f criu-exited code=0
+RESTORE-EXEC t_ms=978914 attempt=attempt-d50fa32b607cdc5a433a264f committed-running root=25396 helpers_killed=0
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=1031696 attempt=attempt-e683c128498fab14cbd28982 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1031706 attempt=attempt-e683c128498fab14cbd28982 criu-spawned pid=26209 starttime=103170 gated
+RESTORE-EXEC t_ms=1031706 attempt=attempt-e683c128498fab14cbd28982 pending-registered pid=26209 starttime=103170
+RESTORE-EXEC t_ms=1031706 attempt=attempt-e683c128498fab14cbd28982 gate-released
+RESTORE-EXEC t_ms=1031706 attempt=attempt-e683c128498fab14cbd28982 restore-request-sent
+RESTORE-EXEC t_ms=1031707 attempt=attempt-e683c128498fab14cbd28982 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1031708 attempt=attempt-e683c128498fab14cbd28982 notify setup-namespaces pid=Some(26212)
+RESTORE-EXEC t_ms=1031733 attempt=attempt-e683c128498fab14cbd28982 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1031734 attempt=attempt-e683c128498fab14cbd28982 notify post-restore pid=Some(26212)
+RESTORE-EXEC t_ms=1031739 attempt=attempt-e683c128498fab14cbd28982 dest-frozen
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 post-restore-census-ok root=26212 starttime=103170
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 post-restore-security-ok
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 process-registered pid=26212 (restoring)
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 dest-thawed
+RESTORE-EXEC t_ms=1031740 attempt=attempt-e683c128498fab14cbd28982 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1031788 attempt=attempt-e683c128498fab14cbd28982 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1031788 attempt=attempt-e683c128498fab14cbd28982 dest-frozen
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 dest-thawed
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 notify post-resume pid=None
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 final-response success=true pid=Some(26212)
+RESTORE-EXEC t_ms=1031789 attempt=attempt-e683c128498fab14cbd28982 criu-exited code=0
+RESTORE-EXEC t_ms=1031802 attempt=attempt-e683c128498fab14cbd28982 committed-running root=26212 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=1043851 attempt=attempt-83daf8b7345662f61751d40d probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1043861 attempt=attempt-83daf8b7345662f61751d40d criu-spawned pid=26431 starttime=104386 gated
+RESTORE-EXEC t_ms=1043861 attempt=attempt-83daf8b7345662f61751d40d pending-registered pid=26431 starttime=104386
+RESTORE-EXEC t_ms=1043861 attempt=attempt-83daf8b7345662f61751d40d gate-released
+RESTORE-EXEC t_ms=1043861 attempt=attempt-83daf8b7345662f61751d40d restore-request-sent
+RESTORE-EXEC t_ms=1043862 attempt=attempt-83daf8b7345662f61751d40d notify pre-restore pid=None
+RESTORE-EXEC t_ms=1043863 attempt=attempt-83daf8b7345662f61751d40d notify setup-namespaces pid=Some(26434)
+RESTORE-EXEC t_ms=1043903 attempt=attempt-83daf8b7345662f61751d40d notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1043904 attempt=attempt-83daf8b7345662f61751d40d notify post-restore pid=Some(26434)
+RESTORE-EXEC t_ms=1043909 attempt=attempt-83daf8b7345662f61751d40d dest-frozen
+RESTORE-EXEC t_ms=1043910 attempt=attempt-83daf8b7345662f61751d40d post-restore-census-ok root=26434 starttime=104386
+RESTORE-EXEC t_ms=1043910 attempt=attempt-83daf8b7345662f61751d40d post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1043910 attempt=attempt-83daf8b7345662f61751d40d post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1043910 attempt=attempt-83daf8b7345662f61751d40d post-restore-security-ok
+RESTORE-EXEC t_ms=1043911 attempt=attempt-83daf8b7345662f61751d40d process-registered pid=26434 (restoring)
+RESTORE-EXEC t_ms=1043911 attempt=attempt-83daf8b7345662f61751d40d respond script=post-restore success=true
+RESTORE-EXEC t_ms=1043911 attempt=attempt-83daf8b7345662f61751d40d dest-thawed
+RESTORE-EXEC t_ms=1043911 attempt=attempt-83daf8b7345662f61751d40d notify network-unlock pid=None
+RESTORE-EXEC t_ms=1043958 attempt=attempt-83daf8b7345662f61751d40d notify pre-resume pid=None
+RESTORE-EXEC t_ms=1043963 attempt=attempt-83daf8b7345662f61751d40d dest-frozen
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d pre-resume-verify-ok
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d respond script=pre-resume success=true
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d dest-thawed
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d notify post-resume pid=None
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d final-response success=true pid=Some(26434)
+RESTORE-EXEC t_ms=1043964 attempt=attempt-83daf8b7345662f61751d40d criu-exited code=0
+RESTORE-EXEC t_ms=1043978 attempt=attempt-83daf8b7345662f61751d40d committed-running root=26434 helpers_killed=0
+=== guest console ===
+=== guest console ===
+RESTORE-EXEC t_ms=1057019 attempt=attempt-04296c59e09f0d474b872281 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1057030 attempt=attempt-04296c59e09f0d474b872281 criu-spawned pid=26664 starttime=105703 gated
+RESTORE-EXEC t_ms=1057030 attempt=attempt-04296c59e09f0d474b872281 pending-registered pid=26664 starttime=105703
+RESTORE-EXEC t_ms=1057030 attempt=attempt-04296c59e09f0d474b872281 gate-released
+RESTORE-EXEC t_ms=1057030 attempt=attempt-04296c59e09f0d474b872281 restore-request-sent
+RESTORE-EXEC t_ms=1057031 attempt=attempt-04296c59e09f0d474b872281 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1057031 attempt=attempt-04296c59e09f0d474b872281 notify setup-namespaces pid=Some(26667)
+RESTORE-EXEC t_ms=1057066 attempt=attempt-04296c59e09f0d474b872281 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1057067 attempt=attempt-04296c59e09f0d474b872281 notify post-restore pid=Some(26667)
+RESTORE-EXEC t_ms=1057073 attempt=attempt-04296c59e09f0d474b872281 dest-frozen
+RESTORE-EXEC t_ms=1057073 attempt=attempt-04296c59e09f0d474b872281 post-restore-census-ok root=26667 starttime=105703
+RESTORE-EXEC t_ms=1057073 attempt=attempt-04296c59e09f0d474b872281 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 post-restore-security-ok
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 process-registered pid=26667 (restoring)
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 dest-thawed
+RESTORE-EXEC t_ms=1057074 attempt=attempt-04296c59e09f0d474b872281 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1057121 attempt=attempt-04296c59e09f0d474b872281 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1057121 attempt=attempt-04296c59e09f0d474b872281 dest-frozen
+RESTORE-EXEC t_ms=1057122 attempt=attempt-04296c59e09f0d474b872281 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1057122 attempt=attempt-04296c59e09f0d474b872281 barrier-hold script=pre-resume secs=30
+=== guest console ===
+RESTORE-EXEC t_ms=1066350 attempt=attempt-5dd8bcb61744133709fd2d20 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1066360 attempt=attempt-5dd8bcb61744133709fd2d20 criu-spawned pid=26880 starttime=106636 gated
+RESTORE-EXEC t_ms=1066360 attempt=attempt-5dd8bcb61744133709fd2d20 pending-registered pid=26880 starttime=106636
+RESTORE-EXEC t_ms=1066360 attempt=attempt-5dd8bcb61744133709fd2d20 gate-released
+RESTORE-EXEC t_ms=1066360 attempt=attempt-5dd8bcb61744133709fd2d20 restore-request-sent
+RESTORE-EXEC t_ms=1066361 attempt=attempt-5dd8bcb61744133709fd2d20 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1066362 attempt=attempt-5dd8bcb61744133709fd2d20 notify setup-namespaces pid=Some(26883)
+RESTORE-EXEC t_ms=1066394 attempt=attempt-5dd8bcb61744133709fd2d20 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1066395 attempt=attempt-5dd8bcb61744133709fd2d20 notify post-restore pid=Some(26883)
+RESTORE-EXEC t_ms=1066395 attempt=attempt-5dd8bcb61744133709fd2d20 dest-frozen
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 post-restore-census-ok root=26883 starttime=106636
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 post-restore-security-ok
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 process-registered pid=26883 (restoring)
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 dest-thawed
+RESTORE-EXEC t_ms=1066396 attempt=attempt-5dd8bcb61744133709fd2d20 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1066433 attempt=attempt-5dd8bcb61744133709fd2d20 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1066433 attempt=attempt-5dd8bcb61744133709fd2d20 dest-frozen
+RESTORE-EXEC t_ms=1066434 attempt=attempt-5dd8bcb61744133709fd2d20 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1066434 attempt=attempt-5dd8bcb61744133709fd2d20 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1079179 attempt=attempt-aa5b9e99e2e7f2614dcec8cd probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1079190 attempt=attempt-aa5b9e99e2e7f2614dcec8cd criu-spawned pid=27086 starttime=107919 gated
+RESTORE-EXEC t_ms=1079190 attempt=attempt-aa5b9e99e2e7f2614dcec8cd pending-registered pid=27086 starttime=107919
+RESTORE-EXEC t_ms=1079190 attempt=attempt-aa5b9e99e2e7f2614dcec8cd gate-released
+RESTORE-EXEC t_ms=1079190 attempt=attempt-aa5b9e99e2e7f2614dcec8cd restore-request-sent
+RESTORE-EXEC t_ms=1079191 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify pre-restore pid=None
+RESTORE-EXEC t_ms=1079191 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify setup-namespaces pid=Some(27089)
+RESTORE-EXEC t_ms=1079228 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1079229 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify post-restore pid=Some(27089)
+RESTORE-EXEC t_ms=1079235 attempt=attempt-aa5b9e99e2e7f2614dcec8cd dest-frozen
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd post-restore-census-ok root=27089 starttime=107919
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd post-restore-security-ok
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd process-registered pid=27089 (restoring)
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd respond script=post-restore success=true
+RESTORE-EXEC t_ms=1079236 attempt=attempt-aa5b9e99e2e7f2614dcec8cd dest-thawed
+RESTORE-EXEC t_ms=1079237 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify network-unlock pid=None
+RESTORE-EXEC t_ms=1079277 attempt=attempt-aa5b9e99e2e7f2614dcec8cd notify pre-resume pid=None
+RESTORE-EXEC t_ms=1079277 attempt=attempt-aa5b9e99e2e7f2614dcec8cd dest-frozen
+RESTORE-EXEC t_ms=1079279 attempt=attempt-aa5b9e99e2e7f2614dcec8cd pre-resume-verify-ok
+RESTORE-EXEC t_ms=1079279 attempt=attempt-aa5b9e99e2e7f2614dcec8cd barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1091517 attempt=attempt-0d8c2aa0b676edcdf23488e0 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1091527 attempt=attempt-0d8c2aa0b676edcdf23488e0 criu-spawned pid=27292 starttime=109152 gated
+RESTORE-EXEC t_ms=1091527 attempt=attempt-0d8c2aa0b676edcdf23488e0 pending-registered pid=27292 starttime=109152
+RESTORE-EXEC t_ms=1091527 attempt=attempt-0d8c2aa0b676edcdf23488e0 gate-released
+RESTORE-EXEC t_ms=1091527 attempt=attempt-0d8c2aa0b676edcdf23488e0 restore-request-sent
+RESTORE-EXEC t_ms=1091528 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1091529 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify setup-namespaces pid=Some(27295)
+RESTORE-EXEC t_ms=1091560 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1091561 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify post-restore pid=Some(27295)
+RESTORE-EXEC t_ms=1091566 attempt=attempt-0d8c2aa0b676edcdf23488e0 dest-frozen
+RESTORE-EXEC t_ms=1091567 attempt=attempt-0d8c2aa0b676edcdf23488e0 post-restore-census-ok root=27295 starttime=109152
+RESTORE-EXEC t_ms=1091567 attempt=attempt-0d8c2aa0b676edcdf23488e0 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1091567 attempt=attempt-0d8c2aa0b676edcdf23488e0 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1091568 attempt=attempt-0d8c2aa0b676edcdf23488e0 post-restore-security-ok
+RESTORE-EXEC t_ms=1091568 attempt=attempt-0d8c2aa0b676edcdf23488e0 process-registered pid=27295 (restoring)
+RESTORE-EXEC t_ms=1091568 attempt=attempt-0d8c2aa0b676edcdf23488e0 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1091568 attempt=attempt-0d8c2aa0b676edcdf23488e0 dest-thawed
+RESTORE-EXEC t_ms=1091568 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1091611 attempt=attempt-0d8c2aa0b676edcdf23488e0 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1091611 attempt=attempt-0d8c2aa0b676edcdf23488e0 dest-frozen
+RESTORE-EXEC t_ms=1091612 attempt=attempt-0d8c2aa0b676edcdf23488e0 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1091612 attempt=attempt-0d8c2aa0b676edcdf23488e0 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1103507 attempt=attempt-fbb1a3546ce0147c9a59f144 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1103517 attempt=attempt-fbb1a3546ce0147c9a59f144 criu-spawned pid=27498 starttime=110351 gated
+RESTORE-EXEC t_ms=1103517 attempt=attempt-fbb1a3546ce0147c9a59f144 pending-registered pid=27498 starttime=110351
+RESTORE-EXEC t_ms=1103518 attempt=attempt-fbb1a3546ce0147c9a59f144 gate-released
+RESTORE-EXEC t_ms=1103518 attempt=attempt-fbb1a3546ce0147c9a59f144 restore-request-sent
+RESTORE-EXEC t_ms=1103518 attempt=attempt-fbb1a3546ce0147c9a59f144 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1103519 attempt=attempt-fbb1a3546ce0147c9a59f144 notify setup-namespaces pid=Some(27501)
+RESTORE-EXEC t_ms=1103551 attempt=attempt-fbb1a3546ce0147c9a59f144 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1103552 attempt=attempt-fbb1a3546ce0147c9a59f144 notify post-restore pid=Some(27501)
+RESTORE-EXEC t_ms=1103557 attempt=attempt-fbb1a3546ce0147c9a59f144 dest-frozen
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 post-restore-census-ok root=27501 starttime=110351
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 post-restore-security-ok
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 process-registered pid=27501 (restoring)
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1103558 attempt=attempt-fbb1a3546ce0147c9a59f144 dest-thawed
+RESTORE-EXEC t_ms=1103559 attempt=attempt-fbb1a3546ce0147c9a59f144 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1103608 attempt=attempt-fbb1a3546ce0147c9a59f144 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1103608 attempt=attempt-fbb1a3546ce0147c9a59f144 dest-frozen
+RESTORE-EXEC t_ms=1103609 attempt=attempt-fbb1a3546ce0147c9a59f144 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1103609 attempt=attempt-fbb1a3546ce0147c9a59f144 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1115150 attempt=attempt-659e5e68dd2fc2f868186faa probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1115160 attempt=attempt-659e5e68dd2fc2f868186faa criu-spawned pid=27704 starttime=111516 gated
+RESTORE-EXEC t_ms=1115160 attempt=attempt-659e5e68dd2fc2f868186faa pending-registered pid=27704 starttime=111516
+RESTORE-EXEC t_ms=1115160 attempt=attempt-659e5e68dd2fc2f868186faa gate-released
+RESTORE-EXEC t_ms=1115160 attempt=attempt-659e5e68dd2fc2f868186faa restore-request-sent
+RESTORE-EXEC t_ms=1115161 attempt=attempt-659e5e68dd2fc2f868186faa notify pre-restore pid=None
+RESTORE-EXEC t_ms=1115162 attempt=attempt-659e5e68dd2fc2f868186faa notify setup-namespaces pid=Some(27707)
+RESTORE-EXEC t_ms=1115191 attempt=attempt-659e5e68dd2fc2f868186faa notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1115192 attempt=attempt-659e5e68dd2fc2f868186faa notify post-restore pid=Some(27707)
+RESTORE-EXEC t_ms=1115197 attempt=attempt-659e5e68dd2fc2f868186faa dest-frozen
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa post-restore-census-ok root=27707 starttime=111516
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa post-restore-security-ok
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa process-registered pid=27707 (restoring)
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa respond script=post-restore success=true
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa dest-thawed
+RESTORE-EXEC t_ms=1115198 attempt=attempt-659e5e68dd2fc2f868186faa notify network-unlock pid=None
+RESTORE-EXEC t_ms=1115235 attempt=attempt-659e5e68dd2fc2f868186faa notify pre-resume pid=None
+RESTORE-EXEC t_ms=1115235 attempt=attempt-659e5e68dd2fc2f868186faa dest-frozen
+RESTORE-EXEC t_ms=1115236 attempt=attempt-659e5e68dd2fc2f868186faa pre-resume-verify-ok
+RESTORE-EXEC t_ms=1115236 attempt=attempt-659e5e68dd2fc2f868186faa barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1127825 attempt=attempt-ae68fef421a2957993c89260 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1127836 attempt=attempt-ae68fef421a2957993c89260 criu-spawned pid=27910 starttime=112783 gated
+RESTORE-EXEC t_ms=1127836 attempt=attempt-ae68fef421a2957993c89260 pending-registered pid=27910 starttime=112783
+RESTORE-EXEC t_ms=1127836 attempt=attempt-ae68fef421a2957993c89260 gate-released
+RESTORE-EXEC t_ms=1127836 attempt=attempt-ae68fef421a2957993c89260 restore-request-sent
+RESTORE-EXEC t_ms=1127837 attempt=attempt-ae68fef421a2957993c89260 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1127837 attempt=attempt-ae68fef421a2957993c89260 notify setup-namespaces pid=Some(27913)
+RESTORE-EXEC t_ms=1127868 attempt=attempt-ae68fef421a2957993c89260 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1127869 attempt=attempt-ae68fef421a2957993c89260 notify post-restore pid=Some(27913)
+RESTORE-EXEC t_ms=1127874 attempt=attempt-ae68fef421a2957993c89260 dest-frozen
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 post-restore-census-ok root=27913 starttime=112783
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 post-restore-security-ok
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 process-registered pid=27913 (restoring)
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 dest-thawed
+RESTORE-EXEC t_ms=1127875 attempt=attempt-ae68fef421a2957993c89260 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1127916 attempt=attempt-ae68fef421a2957993c89260 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1127916 attempt=attempt-ae68fef421a2957993c89260 dest-frozen
+RESTORE-EXEC t_ms=1127917 attempt=attempt-ae68fef421a2957993c89260 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1127917 attempt=attempt-ae68fef421a2957993c89260 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1140256 attempt=attempt-a3cca93203e5149fdf2390f0 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1140266 attempt=attempt-a3cca93203e5149fdf2390f0 criu-spawned pid=28116 starttime=114026 gated
+RESTORE-EXEC t_ms=1140266 attempt=attempt-a3cca93203e5149fdf2390f0 pending-registered pid=28116 starttime=114026
+RESTORE-EXEC t_ms=1140266 attempt=attempt-a3cca93203e5149fdf2390f0 gate-released
+RESTORE-EXEC t_ms=1140266 attempt=attempt-a3cca93203e5149fdf2390f0 restore-request-sent
+RESTORE-EXEC t_ms=1140267 attempt=attempt-a3cca93203e5149fdf2390f0 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1140268 attempt=attempt-a3cca93203e5149fdf2390f0 notify setup-namespaces pid=Some(28119)
+RESTORE-EXEC t_ms=1140295 attempt=attempt-a3cca93203e5149fdf2390f0 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1140296 attempt=attempt-a3cca93203e5149fdf2390f0 notify post-restore pid=Some(28119)
+RESTORE-EXEC t_ms=1140301 attempt=attempt-a3cca93203e5149fdf2390f0 dest-frozen
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 post-restore-census-ok root=28119 starttime=114026
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 post-restore-security-ok
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 process-registered pid=28119 (restoring)
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 dest-thawed
+RESTORE-EXEC t_ms=1140302 attempt=attempt-a3cca93203e5149fdf2390f0 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1140340 attempt=attempt-a3cca93203e5149fdf2390f0 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1140340 attempt=attempt-a3cca93203e5149fdf2390f0 dest-frozen
+RESTORE-EXEC t_ms=1140341 attempt=attempt-a3cca93203e5149fdf2390f0 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1140341 attempt=attempt-a3cca93203e5149fdf2390f0 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1152266 attempt=attempt-896993be73571cb3b36a1af4 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1152276 attempt=attempt-896993be73571cb3b36a1af4 criu-spawned pid=28322 starttime=115227 gated
+RESTORE-EXEC t_ms=1152276 attempt=attempt-896993be73571cb3b36a1af4 pending-registered pid=28322 starttime=115227
+RESTORE-EXEC t_ms=1152276 attempt=attempt-896993be73571cb3b36a1af4 gate-released
+RESTORE-EXEC t_ms=1152276 attempt=attempt-896993be73571cb3b36a1af4 restore-request-sent
+RESTORE-EXEC t_ms=1152277 attempt=attempt-896993be73571cb3b36a1af4 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1152278 attempt=attempt-896993be73571cb3b36a1af4 notify setup-namespaces pid=Some(28325)
+RESTORE-EXEC t_ms=1152309 attempt=attempt-896993be73571cb3b36a1af4 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1152310 attempt=attempt-896993be73571cb3b36a1af4 notify post-restore pid=Some(28325)
+RESTORE-EXEC t_ms=1152315 attempt=attempt-896993be73571cb3b36a1af4 dest-frozen
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 post-restore-census-ok root=28325 starttime=115227
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 post-restore-security-ok
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 process-registered pid=28325 (restoring)
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 dest-thawed
+RESTORE-EXEC t_ms=1152316 attempt=attempt-896993be73571cb3b36a1af4 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1152369 attempt=attempt-896993be73571cb3b36a1af4 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1152369 attempt=attempt-896993be73571cb3b36a1af4 dest-frozen
+RESTORE-EXEC t_ms=1152370 attempt=attempt-896993be73571cb3b36a1af4 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1152370 attempt=attempt-896993be73571cb3b36a1af4 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1163585 attempt=attempt-a07d4165cce369f9c2fd23e6 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1163595 attempt=attempt-a07d4165cce369f9c2fd23e6 criu-spawned pid=28528 starttime=116359 gated
+RESTORE-EXEC t_ms=1163595 attempt=attempt-a07d4165cce369f9c2fd23e6 pending-registered pid=28528 starttime=116359
+RESTORE-EXEC t_ms=1163595 attempt=attempt-a07d4165cce369f9c2fd23e6 gate-released
+RESTORE-EXEC t_ms=1163595 attempt=attempt-a07d4165cce369f9c2fd23e6 restore-request-sent
+RESTORE-EXEC t_ms=1163596 attempt=attempt-a07d4165cce369f9c2fd23e6 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1163597 attempt=attempt-a07d4165cce369f9c2fd23e6 notify setup-namespaces pid=Some(28531)
+RESTORE-EXEC t_ms=1163631 attempt=attempt-a07d4165cce369f9c2fd23e6 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1163632 attempt=attempt-a07d4165cce369f9c2fd23e6 notify post-restore pid=Some(28531)
+RESTORE-EXEC t_ms=1163632 attempt=attempt-a07d4165cce369f9c2fd23e6 dest-frozen
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 post-restore-census-ok root=28531 starttime=116359
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 post-restore-security-ok
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 process-registered pid=28531 (restoring)
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 dest-thawed
+RESTORE-EXEC t_ms=1163633 attempt=attempt-a07d4165cce369f9c2fd23e6 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1163675 attempt=attempt-a07d4165cce369f9c2fd23e6 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1163675 attempt=attempt-a07d4165cce369f9c2fd23e6 dest-frozen
+RESTORE-EXEC t_ms=1163676 attempt=attempt-a07d4165cce369f9c2fd23e6 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1163676 attempt=attempt-a07d4165cce369f9c2fd23e6 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+RESTORE-EXEC t_ms=1175622 attempt=attempt-d362b170b5a992f5ddd36921 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1175632 attempt=attempt-d362b170b5a992f5ddd36921 criu-spawned pid=28734 starttime=117563 gated
+RESTORE-EXEC t_ms=1175632 attempt=attempt-d362b170b5a992f5ddd36921 pending-registered pid=28734 starttime=117563
+RESTORE-EXEC t_ms=1175633 attempt=attempt-d362b170b5a992f5ddd36921 gate-released
+RESTORE-EXEC t_ms=1175633 attempt=attempt-d362b170b5a992f5ddd36921 restore-request-sent
+RESTORE-EXEC t_ms=1175633 attempt=attempt-d362b170b5a992f5ddd36921 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1175634 attempt=attempt-d362b170b5a992f5ddd36921 notify setup-namespaces pid=Some(28737)
+RESTORE-EXEC t_ms=1175673 attempt=attempt-d362b170b5a992f5ddd36921 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1175675 attempt=attempt-d362b170b5a992f5ddd36921 notify post-restore pid=Some(28737)
+RESTORE-EXEC t_ms=1175675 attempt=attempt-d362b170b5a992f5ddd36921 dest-frozen
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 post-restore-census-ok root=28737 starttime=117563
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 post-restore-security-ok
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 process-registered pid=28737 (restoring)
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 dest-thawed
+RESTORE-EXEC t_ms=1175676 attempt=attempt-d362b170b5a992f5ddd36921 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1175719 attempt=attempt-d362b170b5a992f5ddd36921 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1175719 attempt=attempt-d362b170b5a992f5ddd36921 dest-frozen
+RESTORE-EXEC t_ms=1175720 attempt=attempt-d362b170b5a992f5ddd36921 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1175720 attempt=attempt-d362b170b5a992f5ddd36921 barrier-hold script=pre-resume secs=2
+kiri-init guardian: agent lost; recovery proven=true killed=3
+=== guest console ===
+kiri-checkpoint-watchdog: checkpoint ckpt-bc23e5a2bf725f993faf disarmed (root 28932 verified resumed by agent, CRIU terminal)
+RESTORE-EXEC t_ms=1194712 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1194722 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 criu-spawned pid=29017 starttime=119472 gated
+RESTORE-EXEC t_ms=1194722 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 pending-registered pid=29017 starttime=119472
+RESTORE-EXEC t_ms=1194722 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 gate-released
+RESTORE-EXEC t_ms=1194722 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 restore-request-sent
+RESTORE-EXEC t_ms=1194723 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1194724 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify setup-namespaces pid=Some(29020)
+RESTORE-EXEC t_ms=1194764 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1194765 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify post-restore pid=Some(29020)
+RESTORE-EXEC t_ms=1194770 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 dest-frozen
+RESTORE-EXEC t_ms=1194771 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 post-restore-census-ok root=29020 starttime=119472
+RESTORE-EXEC t_ms=1194771 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 post-restore-security-ok
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 process-registered pid=29020 (restoring)
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 dest-thawed
+RESTORE-EXEC t_ms=1194772 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1194809 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1194809 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 dest-frozen
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 dest-thawed
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 notify post-resume pid=None
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 final-response success=true pid=Some(29020)
+RESTORE-EXEC t_ms=1194810 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 criu-exited code=0
+RESTORE-EXEC t_ms=1194824 attempt=attempt-0ab59ccfd6fbb0bd0ab576f0 committed-running root=29020 helpers_killed=0
+RESTORE-EXEC t_ms=1195835 attempt=attempt-a8504ac15ebbbd7ab5216044 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1195845 attempt=attempt-a8504ac15ebbbd7ab5216044 criu-spawned pid=29086 starttime=119584 gated
+RESTORE-EXEC t_ms=1195845 attempt=attempt-a8504ac15ebbbd7ab5216044 pending-registered pid=29086 starttime=119584
+RESTORE-EXEC t_ms=1195845 attempt=attempt-a8504ac15ebbbd7ab5216044 gate-released
+RESTORE-EXEC t_ms=1195845 attempt=attempt-a8504ac15ebbbd7ab5216044 restore-request-sent
+RESTORE-EXEC t_ms=1195846 attempt=attempt-a8504ac15ebbbd7ab5216044 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1195847 attempt=attempt-a8504ac15ebbbd7ab5216044 notify setup-namespaces pid=Some(29089)
+RESTORE-EXEC t_ms=1195884 attempt=attempt-a8504ac15ebbbd7ab5216044 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1195885 attempt=attempt-a8504ac15ebbbd7ab5216044 notify post-restore pid=Some(29089)
+RESTORE-EXEC t_ms=1195885 attempt=attempt-a8504ac15ebbbd7ab5216044 dest-frozen
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 post-restore-census-ok root=29089 starttime=119584
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 post-restore-security-ok
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 process-registered pid=29089 (restoring)
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1195886 attempt=attempt-a8504ac15ebbbd7ab5216044 dest-thawed
+RESTORE-EXEC t_ms=1195887 attempt=attempt-a8504ac15ebbbd7ab5216044 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1195942 attempt=attempt-a8504ac15ebbbd7ab5216044 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1195942 attempt=attempt-a8504ac15ebbbd7ab5216044 dest-frozen
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 dest-thawed
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 notify post-resume pid=None
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 final-response success=true pid=Some(29089)
+RESTORE-EXEC t_ms=1195943 attempt=attempt-a8504ac15ebbbd7ab5216044 criu-exited code=0
+RESTORE-EXEC t_ms=1195960 attempt=attempt-a8504ac15ebbbd7ab5216044 committed-running root=29089 helpers_killed=0
+RESTORE-EXEC t_ms=1197090 attempt=attempt-c74637d32bff6cc06e732661 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=1197100 attempt=attempt-c74637d32bff6cc06e732661 criu-spawned pid=29181 starttime=119710 gated
+RESTORE-EXEC t_ms=1197100 attempt=attempt-c74637d32bff6cc06e732661 pending-registered pid=29181 starttime=119710
+RESTORE-EXEC t_ms=1197100 attempt=attempt-c74637d32bff6cc06e732661 gate-released
+RESTORE-EXEC t_ms=1197100 attempt=attempt-c74637d32bff6cc06e732661 restore-request-sent
+RESTORE-EXEC t_ms=1197101 attempt=attempt-c74637d32bff6cc06e732661 notify pre-restore pid=None
+RESTORE-EXEC t_ms=1197102 attempt=attempt-c74637d32bff6cc06e732661 notify setup-namespaces pid=Some(29184)
+RESTORE-EXEC t_ms=1197130 attempt=attempt-c74637d32bff6cc06e732661 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=1197131 attempt=attempt-c74637d32bff6cc06e732661 notify post-restore pid=Some(29184)
+RESTORE-EXEC t_ms=1197136 attempt=attempt-c74637d32bff6cc06e732661 dest-frozen
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 post-restore-census-ok root=29184 starttime=119710
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 post-restore-security-ok
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 process-registered pid=29184 (restoring)
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 respond script=post-restore success=true
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 dest-thawed
+RESTORE-EXEC t_ms=1197138 attempt=attempt-c74637d32bff6cc06e732661 notify network-unlock pid=None
+RESTORE-EXEC t_ms=1197199 attempt=attempt-c74637d32bff6cc06e732661 notify pre-resume pid=None
+RESTORE-EXEC t_ms=1197199 attempt=attempt-c74637d32bff6cc06e732661 dest-frozen
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 pre-resume-verify-ok
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 dest-thawed
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 notify post-resume pid=None
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 final-response success=true pid=Some(29184)
+RESTORE-EXEC t_ms=1197200 attempt=attempt-c74637d32bff6cc06e732661 criu-exited code=0
+RESTORE-EXEC t_ms=1197214 attempt=attempt-c74637d32bff6cc06e732661 committed-running root=29184 helpers_killed=0

@@ -1582,6 +1582,26 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn same_token_with_a_different_name_returns_the_original_container() {
+        // M2.22 §10: token identity is (token, checkpoint), not the
+        // requested name. A retry naming a different (even colliding)
+        // name returns the original container unchanged — never a
+        // second restore, never a rename.
+        let f = fixture(&format!("tokname-{}", random_hex(4)), eligible_v2("ckpt-1"));
+        let out = run(&f, &request("ckpt-1")).unwrap();
+        let mut renamed = request("ckpt-1");
+        renamed.name = Some("restored-OTHER".into());
+        let again = run(&f, &renamed).unwrap();
+        assert_eq!(again.container_id, out.container_id);
+        assert_eq!(again.name, "restored-1", "original name retained");
+        assert_eq!(f.agent.count("prepare"), 1);
+        assert_eq!(f.agent.count("execute"), 1);
+        let (_, intent) = f.engine.restore_by_token("token-a").unwrap();
+        assert_eq!(intent.checkpoint_id, "ckpt-1");
+    }
+
+    #[test]
     fn happy_path_ordering_lease_publish_and_idempotent_retry() {
         let f = fixture("happy", eligible_v2("ckpt-1"));
         let out = run(&f, &request("ckpt-1")).unwrap();

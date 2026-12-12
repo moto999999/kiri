@@ -1,0 +1,7 @@
+point=after-validation marked=1 phase_at_park=NONE http=000 phase_after=NONE intents=0 workloads=0
+point=after-reserved marked=1 phase_at_park=reserved http=000 phase_after=reserved intents=1 workloads=0
+point=after-preparing marked=1 phase_at_park=preparing http=000 phase_after=preparing intents=1 workloads=0
+point=after-staging marked=1 phase_at_park=preparing http=000 phase_after=preparing intents=1 workloads=0
+point=after-restoring marked=1 phase_at_park=restoring http=000 phase_after=restoring intents=1 workloads=0
+point=after-execute-report marked=1 phase_at_park=restoring http=000 phase_after=restoring intents=1 workloads=0
+point=after-running-persist marked=1 phase_at_park=published http=000 phase_after=published intents=1 workloads=0

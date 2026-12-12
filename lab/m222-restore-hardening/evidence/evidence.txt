@@ -1,0 +1,43 @@
+Q0 ckpt=ckpt-1ace0846dbbe33ed4bf9 pre_state=19 art_before=e10183647e401a4c2db9c75055376f7f84658060e81fb2b3f32b41df3dfc3d24 bytes=177461
+Q1 restore_http=201 stats_ok=8/8 body={"CheckpointId":"ckpt-1ace0846dbbe33ed4bf9","Degraded":false,"Id":"050856f94491fe71a501d787f8562dce8f3ed5f017b4151b34873222616092cb","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m222-restored","Restored":true,"Status":"running"}
+Q2 pause http=204 body=
+Q2 paused states 37 -> 37 (pre=37)
+Q2 unpause http=204 resumed state=43 (was 37)
+Q2 stats http=200 body_keys=['blkio_stats', 'cpu_stats', 'id', 'memory_stats', 'name', 'networks', 'num_procs', 'pids_stats', 'precpu_stats', 'preread', 'read', 'storage_stats']
+Q2 top http=200
+Q2 kill-while-paused http=204 inspect=exited
+Q2 baseline workloads=0
+Q3 point=after-validation marked=1 phase_at_park=NONE http_at_kill=000 phase_after_restart=NONE intents=0 workloads=0
+Q3 after-validation retry http=201 body={"CheckpointId":"ckpt-1ace0846dbbe33ed4bf9","Degraded":false,"Id":"33e213498858902d94453e5c8bdad5a994f680090b2363c1e56416c5ba4e1f2d","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m222-f-after-validation","Restored":true,"Status":"running"}
+Q3 point=after-reserved marked=1 phase_at_park=reserved http_at_kill=000 phase_after_restart=reserved intents=1 workloads=0
+Q3 after-reserved retry http=500 body={"message":"checkpoint restore failed (checkpoint_restore_daemon_restarted): this restore request already failed; remove its container record to retry with a new token (container 8c1f3f48d52e) [cleanup degraded: resources retained for reconciliation]"}
+Q3 point=after-preparing marked=1 phase_at_park=preparing http_at_kill=000 phase_after_restart=preparing intents=1 workloads=0
+Q3 after-preparing retry http=500 body={"message":"checkpoint restore failed (checkpoint_restore_daemon_restarted): this restore request already failed; remove its container record to retry with a new token (container 462c0ae88208) [cleanup degraded: resources retained for reconciliation]"}
+Q3 point=after-staging marked=1 phase_at_park=preparing http_at_kill=000 phase_after_restart=preparing intents=1 workloads=0
+Q3 after-staging retry http=500 body={"message":"checkpoint restore failed (checkpoint_restore_daemon_restarted): this restore request already failed; remove its container record to retry with a new token (container 9dab9f5c34c8) [cleanup degraded: resources retained for reconciliation]"}
+Q3 point=after-restoring marked=1 phase_at_park=restoring http_at_kill=000 phase_after_restart=restoring intents=1 workloads=0
+Q3 after-restoring retry http=500 body={"message":"checkpoint restore failed (checkpoint_restore_daemon_restarted): this restore request already failed; remove its container record to retry with a new token (container d16c966d7f43) [cleanup degraded: resources retained for reconciliation]"}
+Q3 point=after-execute-report marked=1 phase_at_park=restoring http_at_kill=000 phase_after_restart=restoring intents=1 workloads=0
+Q3 after-execute-report retry http=500 body={"message":"checkpoint restore failed (checkpoint_restore_daemon_restarted): this restore request already failed; remove its container record to retry with a new token (container 0b821974b233) [cleanup degraded: resources retained for reconciliation]"}
+Q3 point=after-running-persist marked=1 phase_at_park=published http_at_kill=000 phase_after_restart=published intents=1 workloads=0
+Q3 after-running-persist retry http=201 body={"CheckpointId":"ckpt-1ace0846dbbe33ed4bf9","Degraded":false,"Id":"ec175bc60056836624cf9e003b5e3f0d7b4129a2293c5a8d2fecdc53cbbec66c","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m222-f-after-running-persist","Restored":true,"Status":"exited"}
+Q4 agent=26635 guardian=26655 dest=/sys/fs/cgroup/kiri/restore-attempt-04296c59e09f0d474b872281 procs_before=[26664 26667 26695 ]
+Q4 http=500 intent_phase=failed workloads=0 dest_procs_after=0 body={"message":"checkpoint restore failed (checkpoint_restore_agent_unavailable): agent link lost during restore; daemon fallback cleanup proof required (container c3ac56ae0688)"}
+trial=1 seed=222222 offset_ms=1718 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=2 seed=222222 offset_ms=1228 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=3 seed=222222 offset_ms=891 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=4 seed=222222 offset_ms=528 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=5 seed=222222 offset_ms=1570 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=6 seed=222222 offset_ms=1311 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=7 seed=222222 offset_ms=900 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=8 seed=222222 offset_ms=244 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=9 seed=222222 offset_ms=914 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=10 seed=222222 offset_ms=1195 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+Q6 big.bin bytes=50331648 upper=/var/lib/kiri/containers/526b83061e52f71a6c1eb28c702abc47b91fa95ddcd9953977ebe5858d9fcaa4/upper
+Q6 small restore http=201 secs=0.198 artifact_bytes=177461
+Q6 big restore result=201 1.128410 wall_secs=1.132 artifact_bytes=50640293 body={"CheckpointId":"ckpt-bc23e5a2bf725f993faf","Degraded":false,"Id":"377284da9666abd6b06e1d81ed6d62908dede83b2b6b52d7b804b1613ec5c55b","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m222-bigrestored","Restored":true,"Status":"running"}
+small_artifact_bytes=177461 small_restore_secs=0.198 big_artifact_bytes=50640293 big_restore_wall_secs=1.132 big_upper_bytes=50331648
+Q6 populated attempt cgroups after cleanup=0 checkpoints_du=152445069
+Q7 art_before=e10183647e401a4c2db9c75055376f7f84658060e81fb2b3f32b41df3dfc3d24 art_after=e10183647e401a4c2db9c75055376f7f84658060e81fb2b3f32b41df3dfc3d24
+Q7 cross-ckpt token http=409 body={"message":"checkpoint restore failed (checkpoint_restore_token_conflict): idempotency token was already used for a different checkpoint"}
+Q7 corrupt http=400 body={"message":"checkpoint restore failed (checkpoint_restore_corrupt): checkpoint artifact failed validation"}

@@ -1,0 +1,10 @@
+trial=1 seed=222222 offset_ms=1718 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=2 seed=222222 offset_ms=1228 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=3 seed=222222 offset_ms=891 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=4 seed=222222 offset_ms=528 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=5 seed=222222 offset_ms=1570 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=6 seed=222222 offset_ms=1311 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=7 seed=222222 offset_ms=900 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=8 seed=222222 offset_ms=244 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=9 seed=222222 offset_ms=914 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
+trial=10 seed=222222 offset_ms=1195 http=500 phase=failed workloads=0 dest_procs=0 kill_to_curl_done_s=1.00
