@@ -334,7 +334,8 @@ fn run_serving(
 mod tests {
     use super::*;
     use crate::daemon::cri::generated::runtime_v1::{
-        CgroupDriver, CheckpointPodRequest, RunPodSandboxRequest, RuntimeConfigRequest,
+        CgroupDriver, CheckpointContainerRequest, CheckpointPodRequest, RunPodSandboxRequest,
+        RuntimeConfigRequest,
         StatusRequest, VersionRequest, runtime_service_client,
     };
     use crate::daemon::engine::boot_without_vm;
@@ -460,6 +461,55 @@ mod tests {
         drop(client);
         drop(server);
         assert!(!sock.exists());
+    }
+
+    /// M2.15 disposable-VM client: run the built test binary inside a
+    /// guest VM against a real daemon+agent+CRIU. Env-driven:
+    /// `KIRI_CKPT_SOCK` (default `/run/kiri/cri.sock`),
+    /// `KIRI_CKPT_CONTAINER`, `KIRI_CKPT_LOCATION` (required),
+    /// `KIRI_CKPT_TIMEOUT` (seconds, default 0 = CRI default),
+    /// `KIRI_CKPT_EXPECT` (`ok` or a tonic `Code` debug name such as
+    /// `FailedPrecondition`). Ignored in normal test runs.
+    #[tokio::test]
+    #[ignore = "M2.15 disposable-VM integration client (see checkpoint-capture-report.md)"]
+    async fn checkpoint_container_vm_client() {
+        let sock = std::env::var("KIRI_CKPT_SOCK")
+            .unwrap_or_else(|_| "/run/kiri/cri.sock".to_string());
+        let container_id = std::env::var("KIRI_CKPT_CONTAINER")
+            .expect("KIRI_CKPT_CONTAINER is required");
+        let location =
+            std::env::var("KIRI_CKPT_LOCATION").expect("KIRI_CKPT_LOCATION is required");
+        let timeout: i64 = std::env::var("KIRI_CKPT_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let expect = std::env::var("KIRI_CKPT_EXPECT").unwrap_or_else(|_| "ok".to_string());
+        let mut client = runtime_service_client::RuntimeServiceClient::connect(format!(
+            "unix://{sock}"
+        ))
+        .await
+        .expect("connect to CRI socket");
+        let result = client
+            .checkpoint_container(Request::new(CheckpointContainerRequest {
+                container_id,
+                location,
+                timeout,
+            }))
+            .await;
+        match (result, expect.as_str()) {
+            (Ok(_), "ok") => println!("CKPT_OK"),
+            (Ok(_), other) => panic!("expected error {other}, got success"),
+            (Err(e), "ok") => panic!("expected success, got {:?}: {}", e.code(), e.message()),
+            (Err(e), other) => {
+                assert_eq!(
+                    format!("{:?}", e.code()),
+                    other,
+                    "unexpected error: {}",
+                    e.message()
+                );
+                println!("CKPT_ERR {:?} {}", e.code(), e.message());
+            }
+        }
     }
 
     #[test]

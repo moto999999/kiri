@@ -21,6 +21,7 @@
 
 use std::io::{self, Read};
 use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -189,7 +190,7 @@ fn run_bounded(
             match child.try_wait() {
                 Ok(Some(status)) => {
                     exited = true;
-                    exit_code = status.code();
+                    exit_code = status.code().or_else(|| status.signal().map(|s| -s));
                     drain_deadline = Some(Instant::now() + Duration::from_millis(200));
                 }
                 Ok(None) => {
@@ -199,7 +200,9 @@ fn run_bounded(
                         // Always reaped, even on timeout.
                         exited = true;
                         match child.wait() {
-                            Ok(status) => exit_code = status.code(),
+                            Ok(status) => {
+                                exit_code = status.code().or_else(|| status.signal().map(|s| -s))
+                            }
                             Err(_) => exit_code = None,
                         }
                         drain_deadline = Some(Instant::now() + Duration::from_millis(200));
@@ -208,13 +211,25 @@ fn run_bounded(
                 Err(e) => return Err(RunFailure::Other(e.to_string())),
             }
         }
-        if !open[0] && !open[1] {
+        // Pipe EOF alone never ends the wait: a child may close its
+        // stdio early and keep running (GNU tar writing `--file`
+        // does exactly that), and the post-loop safety kill would
+        // then murder a healthy command (observed live in the M2.15
+        // VM: tar SIGKILLed at ~10 ms while writing its archive).
+        // EOF ends the *drain* only after exit is observed; the
+        // deadline above still bounds a child that closed its pipes
+        // and runs forever.
+        if exited && !open[0] && !open[1] {
             break;
         }
         if let Some(d) = drain_deadline
             && Instant::now() >= d
         {
             break;
+        }
+        if !open[0] && !open[1] {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
         }
         // Poll whichever pipes are still open, briefly.
         let mut fds = [
@@ -268,11 +283,13 @@ fn run_bounded(
     // Reap if the loop broke via drain deadline before noticing exit.
     if !exited {
         match child.try_wait() {
-            Ok(Some(status)) => exit_code = status.code(),
+            Ok(Some(status)) => {
+                exit_code = status.code().or_else(|| status.signal().map(|s| -s))
+            }
             Ok(None) => {
                 let _ = child.kill();
                 if let Ok(status) = child.wait() {
-                    exit_code = status.code();
+                    exit_code = status.code().or_else(|| status.signal().map(|s| -s));
                 }
             }
             Err(_) => {}
@@ -934,6 +951,26 @@ mod tests {
             out.stdout.len()
         );
         assert!(out.output_truncated);
+
+        // A child that closes its stdio early and keeps working must
+        // NOT be killed at pipe EOF (GNU tar --file does this; the
+        // M2.15 VM run lost snapshots to exactly that SIGKILL).
+        let early_close = write_fake_script(
+            &dir,
+            "tar-early-close",
+            "#!/bin/sh\nexec >/dev/null 2>&1\nsleep 1\nprintf done > \"$1\"\n",
+        );
+        let done_flag = dir.join("tar-done");
+        let out = runner
+            .run(
+                &early_close,
+                &[done_flag.to_str().unwrap()],
+                Duration::from_secs(10),
+                4096,
+            )
+            .unwrap();
+        assert_eq!(out.exit_code, Some(0), "early-close child must finish");
+        assert!(done_flag.exists(), "child must live past its stdio close");
 
         // Missing executable is the typed NotFound failure.
         let missing = dir.join("no-such-criu");

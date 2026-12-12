@@ -198,6 +198,16 @@ fn classify_mounts(root_pid: i32, engine_id: &str) -> u32 {
     let Ok(text) = fs::read_to_string(format!("/proc/{root_pid}/mountinfo")) else {
         return checkpoint_mounts::UNKNOWN;
     };
+    classify_mounts_text(&text, engine_id)
+}
+
+/// Classifies one mountinfo text. Bind-mount sources live in the
+/// *root* field (field 4: the path within the source mount); the
+/// post-` - ` source field is the device name (`tmpfs`, …), which is
+/// why the /etc bind check compares against the root field — mistaking
+/// the device name for the source was the M2.15 VM-iteration bug that
+/// flagged every real container `unknown`.
+fn classify_mounts_text(text: &str, engine_id: &str) -> u32 {
     let mut flags = 0u32;
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
@@ -208,16 +218,15 @@ fn classify_mounts(root_pid: i32, engine_id: &str) -> u32 {
         let _id = fields.next();
         let _parent = fields.next();
         let _majmin = fields.next();
-        let _root = fields.next();
+        let root_field = fields.next().unwrap_or_default();
         let Some(mountpoint) = fields.next() else {
             flags |= checkpoint_mounts::UNKNOWN;
             continue;
         };
         let mountpoint = unescape_mount(mountpoint);
+        let bind_source = unescape_mount(root_field);
         let mut rfields = right.split_whitespace();
         let fstype = rfields.next().unwrap_or_default();
-        let source = rfields.next().unwrap_or_default();
-        let source = unescape_mount(source);
         if mountpoint == "/" {
             continue;
         }
@@ -227,16 +236,23 @@ fn classify_mounts(root_pid: i32, engine_id: &str) -> u32 {
         if mountpoint == "/sys" || mountpoint.starts_with("/sys/") {
             continue;
         }
+        // The bind root field is relative to the source mount (the
+        // `/run` tmpfs): `/kiri/<id>/hostname` in practice, but accept
+        // the absolute `/run/kiri/<id>/hostname` form too.
+        let etc_source = |name: &str| {
+            bind_source == format!("/kiri/{engine_id}/{name}")
+                || bind_source == format!("/run/kiri/{engine_id}/{name}")
+        };
         match mountpoint.as_str() {
-            "/etc/hostname" if source == format!("/run/kiri/{engine_id}/hostname") => {
+            "/etc/hostname" if etc_source("hostname") => {
                 flags |= checkpoint_mounts::ETC_HOSTNAME;
                 continue;
             }
-            "/etc/hosts" if source == format!("/run/kiri/{engine_id}/hosts") => {
+            "/etc/hosts" if etc_source("hosts") => {
                 flags |= checkpoint_mounts::ETC_HOSTS;
                 continue;
             }
-            "/etc/resolv.conf" if source == format!("/run/kiri/{engine_id}/resolv.conf") => {
+            "/etc/resolv.conf" if etc_source("resolv.conf") => {
                 flags |= checkpoint_mounts::ETC_RESOLV;
                 continue;
             }
@@ -245,6 +261,9 @@ fn classify_mounts(root_pid: i32, engine_id: &str) -> u32 {
                 continue;
             }
             "/dev" if fstype == "tmpfs" => continue,
+            // The agent's terminal bind (TTY containers reject on the
+            // tty fact itself; the mount is runtime-made either way).
+            "/dev/console" => continue,
             _ => {}
         }
         match fstype {
@@ -534,7 +553,11 @@ fn ensure_resumed(root_pid: i32, root_starttime: u64) -> (bool, u32, u32) {
 }
 
 fn first_detail(outcome: &CommandOutcome) -> String {
-    let text = String::from_utf8_lossy(&outcome.stderr);
+    let mut combined = String::from_utf8_lossy(&outcome.stderr).into_owned();
+    if combined.trim().is_empty() {
+        combined = String::from_utf8_lossy(&outcome.stdout).into_owned();
+    }
+    let text = combined.as_str();
     let line = text
         .lines()
         .map(str::trim)
@@ -870,11 +893,34 @@ fn snapshot_upper<R: ProbeRunner>(
     };
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match runner.run(tar, &arg_refs, budget, 64 * 1024) {
-        Ok(outcome) if outcome.timed_out => Err("upperdir snapshot timed out".to_string()),
-        Ok(outcome) if outcome.exit_code == Some(0) => Ok(()),
-        Ok(outcome) => Err(format!("upperdir tar failed: {}", first_detail(&outcome))),
+        Ok(outcome) => {
+            if outcome.exit_code != Some(0) {
+                eprintln!(
+                    "kiri-init: upperdir tar failed: exit={:?} timed_out={} stdout={} stderr={}",
+                    outcome.exit_code,
+                    outcome.timed_out,
+                    String::from_utf8_lossy(&outcome.stdout),
+                    String::from_utf8_lossy(&outcome.stderr)
+                );
+            }
+            snapshot_tar_outcome(outcome)
+        }
         Err(e) => Err(format!("upperdir tar could not run: {e:?}")),
     }
+}
+
+fn snapshot_tar_outcome(outcome: CommandOutcome) -> Result<(), String> {
+    if outcome.timed_out {
+        return Err("upperdir snapshot timed out".to_string());
+    }
+    if outcome.exit_code == Some(0) {
+        return Ok(());
+    }
+    Err(format!(
+        "upperdir tar failed (exit {:?}): {}",
+        outcome.exit_code,
+        first_detail(&outcome)
+    ))
 }
 
 fn inventory(stage: &Path) -> Result<(Vec<String>, u32, u64), String> {
@@ -896,9 +942,14 @@ fn inventory(stage: &Path) -> Result<(Vec<String>, u32, u64), String> {
                 .to_string_lossy()
                 .replace('\\', "/");
             if md.is_dir() {
+                if !rel.contains('/') && !matches!(rel.as_str(), "criu" | "rootfs" | "external") {
+                    continue;
+                }
                 stack.push(path);
             } else if md.is_file() {
-                if rel == "dump.log" {
+                if !rel.contains('/') {
+                    // CRIU work files at the staging root (dump.log,
+                    // stats-dump) are diagnostics, not artifact payloads.
                     continue;
                 }
                 if rel.starts_with("criu/") {
@@ -1299,6 +1350,47 @@ mod tests {
         );
         assert_eq!(report.state, checkpoint_state::IDENTITY_CHANGED);
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn mount_classification_matches_real_container_shape() {
+        // Shape from the M2.12 baseline topology: bind sources are in
+        // the root field (field 4), the device name (`tmpfs`) follows
+        // the ` - ` separator.
+        let text = "\
+361 95 0:44 / / rw,relatime - overlay overlay rw,lowerdir=x,upperdir=/var/lib/kiri/containers/c1/upper
+363 361 0:47 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
+380 363 0:52 / /proc/scsi ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs ro,size=0k
+364 361 0:48 / /sys ro,nosuid,nodev,noexec,relatime - sysfs sysfs ro
+382 364 0:54 / /sys/firmware ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs ro,size=0k
+365 361 0:49 / /dev rw,nosuid,relatime - tmpfs tmpfs rw,size=65536k,mode=755
+366 365 0:50 / /dev/pts rw,nosuid,noexec,relatime - devpts devpts rw
+367 365 0:51 / /dev/shm rw,nosuid,nodev,noexec,relatime - tmpfs shm rw,size=65536k
+368 365 0:46 / /dev/mqueue rw,nosuid,nodev,noexec,relatime - mqueue mqueue rw
+369 361 0:55 / /run rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+383 361 0:56 /kiri/c1/hostname /etc/hostname rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+384 361 0:56 /kiri/c1/hosts /etc/hosts rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+385 361 0:56 /kiri/c1/resolv.conf /etc/resolv.conf rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+390 361 0:57 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime - cgroup2 cgroup2 rw
+";
+        let flags = classify_mounts_text(text, "c1");
+        assert_eq!(flags & checkpoint_mounts::UNKNOWN, 0, "{flags:#x}");
+        assert_eq!(flags & checkpoint_mounts::BIND, 0, "{flags:#x}");
+        assert_ne!(flags & checkpoint_mounts::RUNTIME_TMPFS, 0);
+        assert_ne!(flags & checkpoint_mounts::ETC_HOSTNAME, 0);
+        assert_ne!(flags & checkpoint_mounts::ETC_HOSTS, 0);
+        assert_ne!(flags & checkpoint_mounts::ETC_RESOLV, 0);
+        // A user bind and a stray tmpfs both classify as reject-worthy.
+        let with_bind = format!("{text}391 361 0:58 / /bind rw,relatime - ext4 /dev/vda2 rw\n");
+        assert_ne!(
+            classify_mounts_text(&with_bind, "c1") & checkpoint_mounts::BIND,
+            0
+        );
+        let with_tmpfs = format!("{text}392 361 0:59 / /data rw,relatime - tmpfs tmpfs rw\n");
+        assert_ne!(
+            classify_mounts_text(&with_tmpfs, "c1") & checkpoint_mounts::UNKNOWN,
+            0
+        );
     }
 
     #[test]
