@@ -2179,15 +2179,13 @@ mod tests {
     #[test]
     fn unknown_enums_are_rejected_at_parse() {
         let manifest = valid_manifest();
-        let cases: Vec<Box<dyn Fn(&mut serde_json::Value)>> = vec![
-            Box::new(|v: &mut serde_json::Value| {
+        let cases: Vec<fn(&mut serde_json::Value)> = vec![
+            |v: &mut serde_json::Value| {
                 v["resources"][0]["kind"] = serde_json::json!("socket_eavesdropper")
-            }),
-            Box::new(|v: &mut serde_json::Value| v["state"] = serde_json::json!("published")),
-            Box::new(|v: &mut serde_json::Value| v["cgroup_mode"] = serde_json::json!("v3")),
-            Box::new(|v: &mut serde_json::Value| {
-                v["capture"]["collection"] = serde_json::json!("telepathy")
-            }),
+            },
+            |v: &mut serde_json::Value| v["state"] = serde_json::json!("published"),
+            |v: &mut serde_json::Value| v["cgroup_mode"] = serde_json::json!("v3"),
+            |v: &mut serde_json::Value| v["capture"]["collection"] = serde_json::json!("telepathy"),
         ];
         for edit in cases {
             let bytes = mutate_json(&manifest, edit);

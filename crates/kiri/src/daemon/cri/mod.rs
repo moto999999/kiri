@@ -24,7 +24,8 @@
 //! runs CNI ADD against the pause netns before READY (lifecycle.rs).
 //! `checkpoint.rs` (M2.13) is the checkpoint artifact foundation: the
 //! versioned manifest types, structural/compatibility validation and
-//! registry-state model of `docs/native-cri/checkpoint-artifact-format.md`.
+//! registry-state model of `docs/native-cri/checkpoint-artifact-format.md`,
+//! with the pure eligibility evaluator in `checkpoint_eligibility.rs`.
 //! It captures nothing and invokes no CRIU; the checkpoint RPCs remain
 //! `Unimplemented`.
 //!
@@ -88,6 +89,8 @@
 // milestone; nothing calls it yet, so the dead-code lint would be noise.
 #[allow(dead_code)]
 pub(crate) mod checkpoint;
+#[allow(dead_code)]
+pub(crate) mod checkpoint_eligibility;
 pub(crate) mod cni;
 pub(crate) mod config;
 pub(crate) mod containers;
