@@ -512,7 +512,12 @@ fn tcp_established_in(text: &str) -> Option<bool> {
     // or foreign text) is unparseable, not an empty table.
     let mut lines = text.lines();
     let header = lines.next()?;
-    if !header.contains("local_address") || !header.contains("rem_address") {
+    // IPv4 headers name the field `rem_address`; IPv6 headers name it
+    // `remote_address` — accept both (requiring `rem_address` made
+    // every tcp6 table unparseable, M2.19 VM finding).
+    if !header.contains("local_address")
+        || !(header.contains("rem_address") || header.contains("remote_address"))
+    {
         return None;
     }
     let mut rows = 0usize;
@@ -2786,6 +2791,13 @@ mod tests {
         let tcp_est = "  sl  local_address rem_address   st\n   0: 0100007F:9C40 0100007F:1F90 01 00000000:00000000\n";
         assert_eq!(tcp_established_in(tcp_est), Some(true));
         assert_eq!(tcp_established_in("garbage\n"), None);
+        // IPv6 header spelling (`remote_address`) must parse too —
+        // regressions here silently demoted every tcp6 table to
+        // unknown (M2.19 VM finding).
+        let tcp6_listen = "  sl  local_address                         remote_address                        st\n   0: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A\n";
+        assert_eq!(tcp_established_in(tcp6_listen), Some(false));
+        let tcp6_est = "  sl  local_address                         remote_address                        st\n   0: 00000000000000000000000001000000:9C40 00000000000000000000000001000000:1F90 01\n";
+        assert_eq!(tcp_established_in(tcp6_est), Some(true));
     }
 
     #[test]

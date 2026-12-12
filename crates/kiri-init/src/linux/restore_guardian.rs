@@ -701,9 +701,20 @@ pub fn run_selftest(cgroup_dir: &Path) -> Result<Vec<String>, String> {
         "SELFTEST_PIDFD_BEFORE_GATE 1".to_string(),
     ];
     // While gated (before any release): parentage + placement proof.
+    // CLONE_PARENT makes the gated child a *sibling* of the guardian:
+    // its ppid is the guardian's parent (the agent in production;
+    // this selftest process's parent when run standalone), or the
+    // guardian itself when it runs as PID 1.
+    let me = std::process::id() as i32;
+    let want_ppid = if me == 1 {
+        1
+    } else {
+        // SAFETY: plain syscall.
+        unsafe { libc::getppid() }
+    };
     let ppid_ok = proc_field(child.pid, "ppid")
         .and_then(|s| s.parse::<i32>().ok())
-        .map(|ppid| ppid == std::process::id() as i32)
+        .map(|ppid| ppid == want_ppid)
         .unwrap_or(false);
     lines.push(format!("SELFTEST_PPID_OK {}", u8::from(ppid_ok)));
     let want_rel = cgroup_dir
@@ -829,7 +840,9 @@ mod tests {
                 let ppid = proc_field(child.pid, "ppid")
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(-1);
-                assert_eq!(ppid, std::process::id() as i32, "CLONE_PARENT parentage");
+                let me = std::process::id() as i32;
+                let want = if me == 1 { 1 } else { unsafe { libc::getppid() } };
+                assert_eq!(ppid, want, "CLONE_PARENT makes the gated child a sibling");
                 assert!(!pidfd_exited(child.pidfd.as_raw_fd()), "gated child alive");
                 child.abort().expect("abort gated child via pidfd");
                 assert!(pidfd_exited(child.pidfd.as_raw_fd()));

@@ -73,12 +73,12 @@ run_lock_exp() { # mode expect_img(present|absent|any) [external_mode]
   rm -rf "$dir" "$img"; mkdir -p "$dir" "$img"
   local extpid=""
   if [ -n "$ext" ]; then
-    "$M/locktool" "$ext" "$dir" >/dev/null 2>&1 &
+    setsid "$M/locktool" "$ext" "$dir" >/dev/null 2>&1 &
     extpid=$!
     for _ in $(seq 1 50); do [ -f "$dir/ready" ] && break; sleep 0.1; done
     rm -f "$dir/ready"
   fi
-  "$M/locktool" "$mode" "$dir" >/dev/null 2>&1 &
+  setsid "$M/locktool" "$mode" "$dir" >/dev/null 2>&1 &
   local pid=$!
   for _ in $(seq 1 50); do [ -f "$dir/ready" ] && break; sleep 0.1; done
   local ino majmin
@@ -119,10 +119,10 @@ run_lock_exp open-nolock absent ext-flock
 run_lock_exp open-nolock any ext-posix
 # unrelated POSIX lock held by an external process on another file
 rm -rf "$M/locktest-unrelated" "$M/lockimg-unrelated"; mkdir -p "$M/locktest-unrelated" "$M/lockimg-unrelated"
-"$M/locktool" ext-posix "$M/locktest-unrelated" >/dev/null 2>&1 & EXTU=$!
+setsid "$M/locktool" ext-posix "$M/locktest-unrelated" >/dev/null 2>&1 & EXTU=$!
 sleep 0.5
 mkdir -p "$M/locktest-unrelated2"
-"$M/locktool" none "$M/locktest-unrelated2" >/dev/null 2>&1 & PIDU=$!
+setsid "$M/locktool" none "$M/locktest-unrelated2" >/dev/null 2>&1 & PIDU=$!
 for _ in $(seq 1 50); do [ -f "$M/locktest-unrelated2/ready" ] && break; sleep 0.1; done
 criu dump --tree "$PIDU" --images-dir "$M/lockimg-unrelated" --leave-stopped --file-locks \
     --work-dir "$M" -o lock-unrelated.log -v2 >/dev/null 2>&1
@@ -420,7 +420,7 @@ mk_container m219-big m219locks:v1 none bigfile
 require_agent >/dev/null || { echo "AGENT_FAILED_BIG"; exit 4; }
 for _ in $(seq 1 120); do [ -f "$UPPER/big.bin" ] && [ "$(stat -c %s $UPPER/big.bin 2>/dev/null || echo 0)" -ge 268435456 ] && break; sleep 1; done
 note "bigfile size: $(stat -c %s $UPPER/big.bin 2>/dev/null || echo missing)"
-CKPT "$CID" "$M/checkpoint-big.tar" ok 600 | tee "$M/logs/ckpt-big.log"
+CKPT "$CID" "$M/checkpoint-big.tar" ok 540 | tee "$M/logs/ckpt-big.log"
 grep -q CKPT_OK "$M/logs/ckpt-big.log" || fail "big capture failed"
 manifest_summary "$M/checkpoint-big.tar" "$M/state/summary-big.json" | tee "$M/logs/summary-big.log"
 BIG_CKPT=$(python3 -c 'import json;print(json.load(open("'$M'/state/summary-big.json"))["checkpoint_id"])')
