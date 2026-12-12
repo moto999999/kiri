@@ -1397,6 +1397,15 @@ fn validate_payload(
     validate_checksum_hex("checksum.digest_hex", &payload.checksum.digest_hex)
 }
 
+/// Validates a checkpoint id as a *directory name* for the registry
+/// (M2.14): the manifest id rules (1–128 chars, `[A-Za-z0-9_-]`), which
+/// by construction exclude `"."`, `".."`, separators and absolute
+/// forms. The registry validates every caller- and scan-supplied id
+/// through this before it touches a path.
+pub fn validate_checkpoint_id(id: &str) -> Result<(), ManifestError> {
+    validate_id("checkpoint_id", id, 128)
+}
+
 /// Validates an artifact-relative path (spec §3.2): relative,
 /// `/`-separated, plain components only, bounded. Pure — symlink and
 /// presence checks need a filesystem and live in
