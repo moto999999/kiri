@@ -281,6 +281,14 @@ fn route(
         ("GET", "/kiri/registries") => return reply(w, Ok(super::daemon_json::report()), 200),
         ("POST", "/kiri/registries") => return reply(w, set_registries(req, engine), 200),
         ("GET", "/kiri/resources") => return reply(w, Ok(resources(engine)), 200),
+        // Kiri-specific standalone checkpoint restore (M2.21): creates a
+        // new Engine container from a verified format-v2 checkpoint.
+        // Not a CRI/Kubernetes Pod restore (none exists in CRI v1).
+        ("POST", p) if p.strip_prefix("/kiri/checkpoints/").is_some_and(|r| r.ends_with("/restore") && !r[..r.len()-"/restore".len()].contains('/')) => {
+            let checkpoint_id = p.strip_prefix("/kiri/checkpoints/").unwrap_or_default()
+                .strip_suffix("/restore").unwrap_or_default().to_string();
+            return reply(w, checkpoint_restore(req, engine, caller, &checkpoint_id), 201);
+        }
         // Settings → Domains: the container-domain routers' ports.
         ("GET", "/kiri/domains") => return reply(w, Ok(super::domains::report()), 200),
         ("POST", "/kiri/domains") => return reply(w, set_domain_ports(req, engine), 200),
@@ -1635,6 +1643,145 @@ fn image_scan(req: &Request, w: &mut UnixStream) -> io::Result<Next> {
     )?;
     http::end(w)?;
     Ok(Next::KeepAlive)
+}
+
+/// The documented capability limitation of a restored container.
+const RESTORED_LIMITATIONS: &[&str] = &["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"];
+
+/// `POST /kiri/checkpoints/{checkpoint_id}/restore` (M2.21): creates a
+/// new Engine container from a verified format-v2 checkpoint through
+/// the daemon restore orchestrator. The request is deliberately
+/// narrow — an optional name, an optional bounded timeout and an
+/// optional idempotency token; the destination configuration comes
+/// from the artifact, never from the caller. Privileged and opt-in:
+/// refused while the daemon gate (`KIRI_CHECKPOINT_RESTORE`) is off,
+/// and refused to integrated WSL distros (host administration).
+/// Containers cannot reach it at all: `container_may` refuses every
+/// non-GET `/kiri/*` route for `Caller::Container`.
+fn checkpoint_restore(
+    req: &Request,
+    engine: &Arc<Engine>,
+    caller: &Caller,
+    checkpoint_id: &str,
+) -> Result<Value, Error> {
+    use super::cri::checkpoint_restore::{
+        RestoreErrorKind, RestoreRequest, VmRestoreAgent, VmRestoreHostProbe, restore_checkpoint,
+    };
+    if caller.wsl_distro().is_some() {
+        return Err(Error::Forbidden(
+            "checkpoint restore is changed in Kiri on the host, not from an integrated WSL distro"
+                .into(),
+        ));
+    }
+    if !engine.checkpoint_restore_enabled() {
+        return Err(Error::Forbidden(
+            "checkpoint restore is disabled on this daemon (enable with KIRI_CHECKPOINT_RESTORE=1 and restart Kiri)"
+                .into(),
+        ));
+    }
+    // Narrow body: only the documented fields, nothing else.
+    let mut name: Option<String> = None;
+    let mut timeout_secs: Option<u64> = None;
+    let mut idempotency_key: Option<String> = None;
+    if !req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        let body: Value = serde_json::from_slice(&req.body)
+            .map_err(|_| Error::BadRequest("checkpoint restore body must be a JSON object".into()))?;
+        let obj = body
+            .as_object()
+            .ok_or_else(|| Error::BadRequest("checkpoint restore body must be a JSON object".into()))?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "name" | "timeout_secs" | "idempotency_key") {
+                return Err(Error::BadRequest(format!(
+                    "unknown checkpoint restore field {key:?}: only name, timeout_secs and idempotency_key may be given"
+                )));
+            }
+        }
+        if let Some(v) = obj.get("name") {
+            if v.is_null() {
+                name = None;
+            } else if let Some(s) = v.as_str() {
+                name = Some(s.to_string());
+            } else {
+                return Err(Error::BadRequest("checkpoint restore name must be a string".into()));
+            }
+        }
+        if let Some(v) = obj.get("timeout_secs") {
+            if v.is_null() {
+                timeout_secs = None;
+            } else if let Some(n) = v.as_u64() {
+                timeout_secs = Some(n);
+            } else {
+                return Err(Error::BadRequest(
+                    "checkpoint restore timeout_secs must be a non-negative integer".into(),
+                ));
+            }
+        }
+        if let Some(v) = obj.get("idempotency_key") {
+            if v.is_null() {
+                idempotency_key = None;
+            } else if let Some(s) = v.as_str() {
+                idempotency_key = Some(s.to_string());
+            } else {
+                return Err(Error::BadRequest(
+                    "checkpoint restore idempotency_key must be a string".into(),
+                ));
+            }
+        }
+    }
+    if idempotency_key.is_none() {
+        idempotency_key = req.header("Idempotency-Key").map(str::to_string);
+    }
+    let request = RestoreRequest {
+        checkpoint_id: checkpoint_id.to_string(),
+        name,
+        timeout: Duration::from_secs(timeout_secs.unwrap_or(300)),
+        idempotency_key,
+    };
+    let _awake = engine.hold_awake();
+    let vm = engine.vm().map_err(Error::Io)?;
+    let agent = VmRestoreAgent(vm.clone());
+    let probe = VmRestoreHostProbe(vm);
+    let registry = engine.checkpoint_registry();
+    // Trusted local layer presence: a layer of a stored image, or its
+    // verified blob on disk.
+    let mut stored_layers: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Ok(images) = engine.store.images() {
+        for image in &images {
+            for layer in &image.layers {
+                stored_layers.insert(layer.digest.clone());
+            }
+        }
+    }
+    let layer_exists = |digest: &str| {
+        stored_layers.contains(digest)
+            || engine.store.blob_path(digest).is_ok_and(|p| p.exists())
+    };
+    let outcome = restore_checkpoint(engine, &registry, &agent, &probe, &layer_exists, &request)
+        .map_err(|e| {
+            let mut msg = format!("checkpoint restore failed ({}): {}", e.code, e.detail);
+            if let Some(id) = &e.container_id {
+                msg.push_str(&format!(" (container {})", &id[..12.min(id.len())]));
+            }
+            if e.degraded {
+                msg.push_str(" [cleanup degraded: resources retained for reconciliation]");
+            }
+            match e.kind {
+                RestoreErrorKind::NotFound => Error::NotFound(msg),
+                RestoreErrorKind::Conflict => Error::Conflict(msg),
+                RestoreErrorKind::BadRequest => Error::BadRequest(msg),
+                RestoreErrorKind::Forbidden => Error::Forbidden(msg),
+                RestoreErrorKind::Io => Error::Io(io::Error::other(msg)),
+            }
+        })?;
+    Ok(json!({
+        "Id": outcome.container_id,
+        "Name": outcome.name,
+        "CheckpointId": outcome.checkpoint_id,
+        "Status": "running",
+        "Restored": true,
+        "Degraded": outcome.degraded,
+        "Limitations": RESTORED_LIMITATIONS,
+    }))
 }
 
 /// `docker pull`, streamed as JSON progress lines like dockerd sends.
@@ -9903,6 +10050,49 @@ mod tests {
             drop(engine);
             let _ = std::fs::remove_dir_all(root);
         }
+    }
+
+    /// `POST /kiri/checkpoints/{id}/restore` (M2.21): the opt-in gate,
+    /// the narrow body, and the caller boundary — all before any VM or
+    /// agent work.
+    #[test]
+    fn checkpoint_restore_endpoint_gate_body_and_caller() {
+        let (root, engine) = engine_in("ckpt-restore-api", false);
+        let req = |body: &[u8]| {
+            Request::internal("POST", "/kiri/checkpoints/ckpt-1/restore", &[], body.to_vec())
+        };
+        // Disabled by default: 403, precise wording.
+        engine.set_checkpoint_restore_enabled_for_test(false);
+        assert!(matches!(
+            checkpoint_restore(&req(b"{}"), &engine, &Caller::Host, "ckpt-1"),
+            Err(Error::Forbidden(m)) if m.contains("checkpoint restore is disabled")
+        ));
+        // WSL distros are host-admin refused even when enabled.
+        engine.set_checkpoint_restore_enabled_for_test(true);
+        assert!(matches!(
+            checkpoint_restore(&req(b"{}"), &engine, &Caller::Wsl("Ubuntu".into()), "ckpt-1"),
+            Err(Error::Forbidden(m)) if m.contains("on the host")
+        ));
+        // The body is narrow: destination overrides are refused by name.
+        for body in [
+            &br#"{"image":"demo:1"}"#[..],
+            &br#"{"argv":["/bin/sh"]}"#[..],
+            &br#"{"name":42}"#[..],
+            &br#"{"timeout_secs":-1}"#[..],
+            &br#"{"idempotency_key":true}"#[..],
+            &b"not json"[..],
+        ] {
+            assert!(
+                matches!(
+                    checkpoint_restore(&req(body), &engine, &Caller::Host, "ckpt-1"),
+                    Err(Error::BadRequest(_))
+                ),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// `POST /kiri/registries` refreshes synchronously on the request thread
