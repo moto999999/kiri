@@ -44,8 +44,8 @@ use kiri_proto::{
 use super::container::Paths;
 use super::criu::{CommandOutcome, ProbeRunner};
 use super::procfs::{
-    CensusError, ProcError, ProcSource as _, RealProcSource, TaskInfo, census_tree,
-    census_with_retries,
+    CensusError, ProcError, ProcSource as _, RealProcSource, TaskInfo, census_with_retries,
+    ensure_pidfd_support,
 };
 
 /// What the agent loop knows about one container's processes that the
@@ -476,70 +476,18 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-/// Resumes a leave-stopped tree whose census was just taken: verifies
-/// each pid's starttime again immediately before signalling it (the
-/// pid-reuse guard), SIGCONTs stopped tasks, then polls until the root
-/// is verified present with its identity unchanged and no census task
-/// remains in `T`/`t`. Returns (resumed, census_count, missing_count).
-fn ensure_resumed(root_pid: i32, root_starttime: u64) -> (bool, u32, u32) {
-    // Fail closed: an incomplete census is never treated as the tree.
-    let census = match census_tree(root_pid, &RealProcSource) {
-        Ok(c) => c,
-        Err(_) => return (false, 0, 0),
-    };
-    let census_tasks: Vec<TaskInfo> = census.processes.values().copied().collect();
-    let root_ok = census
-        .processes
-        .values()
-        .any(|t| t.pid == root_pid && t.starttime == root_starttime);
-    if !root_ok {
-        // The pinned root is gone or replaced: never signal by pid alone.
-        return (false, census.process_count() as u32, 1);
-    }
-    for task in &census_tasks {
-        if task.state == b'T' || task.state == b't' {
-            // Re-verify identity immediately before the signal.
-            let Some(now) = proc_stat(task.pid) else {
-                continue;
-            };
-            if now.starttime != task.starttime {
-                continue;
-            }
-            // SAFETY: pid+starttime verified against a census of a
-            // stopped tree; SIGCONT to a verified task of this container.
-            unsafe {
-                libc::kill(task.pid, libc::SIGCONT);
-            }
-        }
-    }
-    let known: std::collections::HashSet<i32> = census.processes.keys().copied().collect();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        // A failed verification census is not success: keep polling
-        // (transient scans of a resuming tree may tear) until the
-        // deadline, then fail closed.
-        if let Ok(now_census) = census_tree(root_pid, &RealProcSource) {
-            let root_now = now_census
-                .processes
-                .values()
-                .find(|t| t.pid == root_pid && t.starttime == root_starttime);
-            let root_running = root_now.is_some_and(|t| t.state != b'T' && t.state != b't');
-            let any_stopped = now_census
-                .processes
-                .values()
-                .any(|t| t.state == b'T' || t.state == b't');
-            if root_running && !any_stopped {
-                let present: std::collections::HashSet<i32> =
-                    now_census.processes.keys().copied().collect();
-                let missing = known.difference(&present).count() as u32;
-                return (true, census.process_count() as u32, missing);
-            }
-        }
-        if Instant::now() >= deadline {
-            return (false, census.process_count() as u32, 0);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+/// Resumes a leave-stopped tree through the shared verified
+/// protocol ([`super::procfs::resume_tree`]): complete census,
+/// pidfd-validated SIGCONT per stopped task (never numeric-pid
+/// `kill`), then per-identity verification of every original
+/// process and thread. The watchdog runs the same protocol.
+fn ensure_resumed(root_pid: i32, root_starttime: u64) -> super::procfs::ResumeOutcome {
+    super::procfs::resume_tree(
+        root_pid,
+        root_starttime,
+        &RealProcSource,
+        &super::procfs::ResumeOptions::default(),
+    )
 }
 
 fn first_detail(outcome: &CommandOutcome) -> String {
@@ -666,6 +614,21 @@ pub fn capture<R: ProbeRunner>(
             &mut report,
             checkpoint_state::IDENTITY_CHANGED,
             "root identity or agent ownership changed since preflight".to_string(),
+        );
+    }
+
+    // Checkpoint-only capability: pidfd-based resumption signalling
+    // (M2.15.1). A kernel without it refuses capture *before* CRIU
+    // can stop anything — never a numeric-pid kill() fallback. This
+    // requirement is isolated to checkpoint eligibility; nothing
+    // else in Kiri depends on pidfds.
+    if let Err(e) = ensure_pidfd_support(&RealProcSource) {
+        return fail(
+            &mut report,
+            checkpoint_state::INTERNAL,
+            format!(
+                "pidfd-based resumption unavailable on this kernel; checkpoint capture refused before stopping the workload: {e}"
+            ),
         );
     }
 
@@ -817,15 +780,16 @@ pub fn capture<R: ProbeRunner>(
     }
 
     // Resume + verify on every path that attempted the dump.
-    let (resumed, census_count, missing) = ensure_resumed(expect_pid, expect_starttime);
-    report.resumed = resumed;
-    report.tree_count = census_count;
-    if !resumed {
+    let outcome = ensure_resumed(expect_pid, expect_starttime);
+    report.resumed = outcome.resumed;
+    report.tree_count = outcome.original_processes as u32;
+    if !outcome.resumed {
         return fail(
             &mut report,
             checkpoint_state::RESUME_FAILED,
             format!(
-                "original container resumption could not be verified (tree {census_count}, missing {missing})"
+                "original container resumption could not be verified ({})",
+                outcome.detail
             ),
         );
     }

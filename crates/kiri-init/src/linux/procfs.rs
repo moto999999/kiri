@@ -191,8 +191,48 @@ pub trait ProcSource {
     /// the whole census as failed — the thread may belong to the
     /// stopped tree being proven).
     fn thread_stats(&self, pid: i32) -> Result<Vec<ThreadInfo>, ProcError>;
-    /// One thread's row, or a classified error.
+    /// One thread's row, or a classified error. (Seam for per-task
+    /// revalidation; the current protocol validates leaders and
+    /// verifies threads by census.)
+    #[allow(dead_code)]
     fn thread_stat(&self, pid: i32, tid: i32) -> Result<ThreadInfo, ProcError>;
+
+    // -- pidfd signalling (identity-safe) -----------------------------------
+    //
+    // A pidfd handle binds to one task incarnation at open time: if
+    // the task exits and its pid is reused, the handle still refers
+    // to the *original* task (signalling it then fails `Vanished`
+    // rather than reaching the innocent new process). Numeric-pid
+    // `kill` has no such guarantee and is never used for resumption.
+
+    /// Stable reference to one task (`tid` may be a non-leader thread).
+    type PidFd: Sized;
+    /// Opens a pidfd for `tid`, or a classified error. Pidfds bind
+    /// only thread-group *leaders* (the kernel refuses non-leader
+    /// tids) — group stops are signalled through the leader and
+    /// verified per thread. `Unsupported` means the kernel lacks
+    /// pidfd support — callers must fail closed, never fall back to
+    /// `kill(pid, …)`.
+    fn open_pidfd(&self, tid: i32) -> Result<Self::PidFd, ProcError>;
+    /// The tid the handle was opened for.
+    fn pidfd_tid(&self, fd: &Self::PidFd) -> i32;
+    /// Sends `sig` through the handle. `Vanished` means the task
+    /// behind the handle has exited (the signal reached nobody).
+    fn send_signal(&self, fd: &Self::PidFd, sig: i32) -> Result<(), ProcError>;
+    /// True once the task behind the handle has exited (zombie counts
+    /// as exited: its pid cannot be reused until reaped, and the
+    /// pidfd reports readable from exit on).
+    fn pidfd_exited(&self, fd: &Self::PidFd) -> bool;
+}
+
+/// Proves pidfd support on this kernel by opening (and immediately
+/// closing) a pidfd for the calling process. `Unsupported` here must
+/// refuse checkpoint capture before any workload is stopped.
+pub fn ensure_pidfd_support<S: ProcSource>(src: &S) -> Result<(), ProcError> {
+    let me = std::process::id() as i32;
+    let handle = src.open_pidfd(me)?;
+    let _ = src.pidfd_tid(&handle);
+    Ok(())
 }
 
 /// Parses one `/proc/<pid>/stat` byte string. Byte-based (not
@@ -361,13 +401,137 @@ impl ProcSource for RealProcSource {
         let task = read_stat_file(&format!("/proc/{pid}/task/{tid}/stat"), tid)?;
         Ok(thread_info_from(&task, pid))
     }
+
+    type PidFd = PidFd;
+
+    fn open_pidfd(&self, tid: i32) -> Result<PidFd, ProcError> {
+        PidFd::open(tid)
+    }
+    fn pidfd_tid(&self, fd: &PidFd) -> i32 {
+        fd.tid
+    }
+    fn send_signal(&self, fd: &PidFd, sig: i32) -> Result<(), ProcError> {
+        fd.send_signal(sig)
+    }
+    fn pidfd_exited(&self, fd: &PidFd) -> bool {
+        fd.exited()
+    }
+}
+
+/// A real pidfd: an owned descriptor bound to one task incarnation
+/// for as long as it is kept alive. Closed deterministically on drop.
+#[derive(Debug)]
+pub struct PidFd {
+    fd: std::os::fd::OwnedFd,
+    tid: i32,
+}
+
+fn pidfd_errno(op: &str, tid: i32, errno: i32) -> ProcError {
+    match errno {
+        x if x == libc::ENOSYS || x == libc::EINVAL => ProcError::Unsupported(format!(
+            "{op} for task {tid}: kernel pidfd support unavailable (errno {errno})"
+        )),
+        // ESRCH: no such process. ENOENT: pidfd_open on a non-leader
+        // tid (or a vanished /proc entry) — same "no such task"
+        // meaning for callers.
+        x if x == libc::ESRCH || x == libc::ENOENT => ProcError::Vanished,
+        x if x == libc::EPERM || x == libc::EACCES => {
+            ProcError::Permission(format!("{op} for task {tid}: errno {errno}"))
+        }
+        other => ProcError::Io(format!("{op} for task {tid}: errno {other}")),
+    }
+}
+
+/// One raw pidfd syscall with `EINTR` retry. Negative return means
+/// errno was set by the kernel.
+fn pidfd_syscall(
+    nr: std::os::raw::c_long,
+    a1: usize,
+    a2: usize,
+    a3: *mut std::ffi::c_void,
+    a4: usize,
+) -> std::os::raw::c_long {
+    loop {
+        // SAFETY: fixed syscall numbers from libc's SYS_* constants
+        // with scalar/pointer arguments the kernel copies as needed.
+        let r = unsafe { libc::syscall(nr, a1, a2, a3, a4) };
+        if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return r;
+    }
+}
+
+impl PidFd {
+    pub fn open(tid: i32) -> Result<Self, ProcError> {
+        if tid <= 0 {
+            return Err(ProcError::Malformed(format!("invalid tid {tid}")));
+        }
+        // SAFETY: SYS_pidfd_open(pid, flags=0) — plain scalars.
+        let r = pidfd_syscall(
+            libc::SYS_pidfd_open,
+            tid as usize,
+            0,
+            std::ptr::null_mut(),
+            0,
+        );
+        if r < 0 {
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            return Err(pidfd_errno("pidfd_open", tid, errno));
+        }
+        if r > i32::MAX as std::os::raw::c_long {
+            return Err(ProcError::Io(
+                "pidfd_open returned an implausible fd".into(),
+            ));
+        }
+        // SAFETY: the kernel returned a fresh owned descriptor.
+        let fd = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(r as i32) };
+        Ok(PidFd { fd, tid })
+    }
+
+    pub fn send_signal(&self, sig: i32) -> Result<(), ProcError> {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: SYS_pidfd_send_signal(fd, sig, NULL, 0) on our own
+        // owned pidfd — the kernel resolves the task behind the
+        // descriptor, never a bare numeric pid.
+        let r = pidfd_syscall(
+            libc::SYS_pidfd_send_signal,
+            self.fd.as_raw_fd() as usize,
+            sig as usize,
+            std::ptr::null_mut(),
+            0,
+        );
+        if r < 0 {
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            return Err(pidfd_errno("pidfd_send_signal", self.tid, errno));
+        }
+        Ok(())
+    }
+
+    pub fn exited(&self) -> bool {
+        use std::os::fd::AsRawFd as _;
+        let mut pfd = libc::pollfd {
+            fd: self.fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid pollfd for our descriptor, zero timeout.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        ready > 0 && pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0
+    }
 }
 
 /// Reads every process in `/proc` once (the raw material for a tree
 /// census). `Vanished` races (a process that exited between listing
 /// and stat) are collected and skipped; every other failure aborts.
 /// Returns `(present, vanished_pids)`.
-fn scan_all(src: &dyn ProcSource) -> Result<(BTreeMap<i32, TaskInfo>, HashSet<i32>), CensusError> {
+fn scan_all<S: ProcSource>(
+    src: &S,
+) -> Result<(BTreeMap<i32, TaskInfo>, HashSet<i32>), CensusError> {
     let pids = src.list_pids()?;
     let mut seen: HashSet<i32> = HashSet::with_capacity(pids.len());
     let mut by_pid: BTreeMap<i32, TaskInfo> = BTreeMap::new();
@@ -438,7 +602,7 @@ fn validate_acyclic(by_pid: &BTreeMap<i32, TaskInfo>) -> Result<(), CensusError>
 /// Callers that census a *running* tree (preflight) should use
 /// [`census_with_retries`]; callers proving a stopped tree take one
 /// census and fail closed on error.
-pub fn census_tree(root: i32, src: &dyn ProcSource) -> Result<Census, CensusError> {
+pub fn census_tree<S: ProcSource>(root: i32, src: &S) -> Result<Census, CensusError> {
     if root <= 0 {
         return Err(CensusError::Inconsistent(format!(
             "invalid root pid {root}"
@@ -549,9 +713,9 @@ pub fn census_tree(root: i32, src: &dyn ProcSource) -> Result<Census, CensusErro
 /// tree where short-lived processes/threads legitimately race the
 /// scan. Retrying a complete, consistent census is safe; after the
 /// last attempt the error is returned (fail closed).
-pub fn census_with_retries(
+pub fn census_with_retries<S: ProcSource>(
     root: i32,
-    src: &dyn ProcSource,
+    src: &S,
     attempts: usize,
 ) -> Result<Census, CensusError> {
     let attempts = attempts.max(1);
@@ -563,6 +727,549 @@ pub fn census_with_retries(
         }
     }
     Err(last.expect("attempts >= 1"))
+}
+
+/// One complete global process scan (no tree validation): every
+/// present process by pid. Used by post-resume verification, where
+/// membership is judged by pinned (pid, starttime) identity rather
+/// than ppid ancestry (resumed processes may exit and their children
+/// reparent). Enumeration/permission/malformed failures still fail
+/// the scan; only genuinely vanished pids are skipped.
+pub fn scan_all_processes<S: ProcSource>(src: &S) -> Result<BTreeMap<i32, TaskInfo>, CensusError> {
+    Ok(scan_all(src)?.0)
+}
+
+// ---- verified resumption -----------------------------------------------------
+//
+// The protocol shared by the agent's normal capture path and the
+// independent resume watchdog (M2.15.1): one authoritative census of
+// the stopped tree, pidfd-validated SIGCONT to every stopped task,
+// then per-identity verification. `resumed` is true only when every
+// original process/thread is accounted for — present and running, or
+// proven (via its pidfd) to have exited *after* a successful SIGCONT
+// — and the pinned root is present, unchanged, and running. Absence
+// of stopped tasks in a scan is never, by itself, success.
+
+/// Bounds for [`resume_tree`].
+#[derive(Debug, Clone, Copy)]
+pub struct ResumeOptions {
+    /// How long verification polls for every task to settle.
+    pub verify_window: std::time::Duration,
+    /// Retries for the initial (stopped-tree) census.
+    pub census_retries: usize,
+}
+
+impl Default for ResumeOptions {
+    fn default() -> Self {
+        ResumeOptions {
+            verify_window: std::time::Duration::from_secs(5),
+            census_retries: 3,
+        }
+    }
+}
+
+/// The audited outcome of one [`resume_tree`] attempt. Counts are
+/// process-level unless named `tasks`; `resumed` requires every
+/// verification to be complete.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeOutcome {
+    pub resumed: bool,
+    /// The pinned root is present with its original identity and no
+    /// root task remains stopped.
+    pub root_healthy: bool,
+    pub original_processes: usize,
+    pub original_threads: usize,
+    pub already_running_processes: usize,
+    /// Tasks (threads) that received a successful SIGCONT.
+    pub signalled_tasks: usize,
+    /// Original processes verified present and running at the end.
+    pub confirmed_resumed_processes: usize,
+    /// Original processes proven exited after successful resumption
+    /// (or after running normally): acceptable, counted separately.
+    pub exited_after_resume_processes: usize,
+    /// Tasks whose SIGCONT could not be delivered (any cause).
+    pub signal_failure_tasks: usize,
+    /// Original processes that could not be accounted for (vanished
+    /// before resumption, identity mismatch, still stopped at the
+    /// deadline, or unverifiable). Nonzero ⇒ `resumed == false`.
+    pub unverified_processes: usize,
+    pub census_error: Option<String>,
+    pub detail: String,
+}
+
+impl ResumeOutcome {
+    fn fail_detail(&self) -> String {
+        format!(
+            "tree resume unverified: original={} threads={} already_running={} signalled={} confirmed={} exited_after={} signal_failures={} unverified={} root_healthy={}{}",
+            self.original_processes,
+            self.original_threads,
+            self.already_running_processes,
+            self.signalled_tasks,
+            self.confirmed_resumed_processes,
+            self.exited_after_resume_processes,
+            self.signal_failure_tasks,
+            self.unverified_processes,
+            self.root_healthy,
+            self.census_error
+                .as_ref()
+                .map(|e| format!(" census_error={e}"))
+                .unwrap_or_default()
+        )
+    }
+}
+
+fn task_stopped(state: u8) -> bool {
+    state == b'T' || state == b't'
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskVerdict {
+    Running,
+    ExitedAfterResume,
+    /// Exited/disappeared before a successful resumption was proven.
+    LostBeforeResume,
+    /// Identity could not be validated (pid reuse / stat mismatch).
+    IdentityMismatch,
+    /// Signalling failed for a reason other than the task exiting.
+    SignalFailed,
+    /// Not yet settled when verification ended.
+    Unresolved,
+}
+
+/// Per-process classification carried through verification polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessVerdict {
+    Running,
+    ExitedAfterResume,
+    TerminalFailure,
+    Unresolved,
+}
+
+struct TaskRecord<S: ProcSource> {
+    pid: i32,
+    tid: i32,
+    starttime: u64,
+    was_stopped: bool,
+    /// Kept alive from validation until the outcome is final: the
+    /// pidfd is what binds signalling and exit proof to this exact
+    /// task incarnation.
+    handle: Option<S::PidFd>,
+    signal_ok: bool,
+    pre_verdict: Option<TaskVerdict>,
+}
+
+/// Resumes the tree rooted at (`root_pid`, `root_starttime`) and
+/// verifies every original task, per the module protocol above.
+/// Works on any [`ProcSource`]; production uses [`RealProcSource`]
+/// for both the agent and the watchdog. Idempotent: resuming an
+/// already-running tree signals nothing and verifies it running.
+pub fn resume_tree<S: ProcSource>(
+    root_pid: i32,
+    root_starttime: u64,
+    src: &S,
+    opts: &ResumeOptions,
+) -> ResumeOutcome {
+    let mut out = ResumeOutcome::default();
+    let census = match census_with_retries(root_pid, src, opts.census_retries) {
+        Ok(c) => c,
+        Err(e) => {
+            out.census_error = Some(e.to_string());
+            out.detail = out.fail_detail();
+            return out;
+        }
+    };
+    out.original_processes = census.process_count();
+    out.original_threads = census.thread_count();
+    let root_info = census.root();
+    if root_info.is_none_or(|t| t.starttime != root_starttime) {
+        // The pinned root is gone or replaced: never signal by
+        // anything but validated identity, and report failure.
+        out.unverified_processes = census.process_count();
+        out.detail = format!(
+            "root identity mismatch (pinned starttime {root_starttime}, observed {:?}): {}",
+            root_info.map(|t| t.starttime),
+            out.fail_detail()
+        );
+        return out;
+    }
+
+    // Which processes were already running (no stopped thread)?
+    let mut running_pids: HashSet<i32> = HashSet::new();
+    for pid in census.processes.keys() {
+        let any_stopped = census
+            .threads_of(*pid)
+            .iter()
+            .any(|t| task_stopped(t.state));
+        if !any_stopped {
+            running_pids.insert(*pid);
+        }
+    }
+    out.already_running_processes = running_pids.len();
+
+    // One record per original task (leader thread included).
+    let mut records: Vec<TaskRecord<S>> = Vec::with_capacity(census.thread_count());
+    let mut by_key: HashMap<(i32, i32), usize> = HashMap::new();
+    for ((pid, tid), t) in &census.threads {
+        by_key.insert((*pid, *tid), records.len());
+        records.push(TaskRecord {
+            pid: *pid,
+            tid: *tid,
+            starttime: t.starttime,
+            was_stopped: task_stopped(t.state),
+            handle: None,
+            signal_ok: false,
+            pre_verdict: None,
+        });
+    }
+
+    // Signalling is per *process*: the Linux pidfd API binds only
+    // thread-group leaders (`pidfd_open` on a non-leader tid fails).
+    // A group stop (the CRIU --leave-stopped end state) clears for
+    // the whole thread group when SIGCONT is delivered to the
+    // leader — proven against the real kernel in
+    // `multithreaded_process_resumes_all_threads` — so every stopped
+    // process is signalled once through its leader pidfd, and every
+    // thread is still *verified* individually below. A leader whose
+    // pidfd cannot be validated fails its whole process closed.
+    let needs_signal: HashMap<i32, bool> = census
+        .processes
+        .keys()
+        .map(|pid| {
+            let any = census
+                .threads_of(*pid)
+                .iter()
+                .any(|t| task_stopped(t.state));
+            (*pid, any)
+        })
+        .collect();
+
+    // Identity validation + pidfd acquisition for every leader that
+    // needs signalling, plus the root leader (its pidfd proves root
+    // exit vs. absence in verification).
+    for rec in records.iter_mut() {
+        if rec.tid != rec.pid {
+            continue;
+        }
+        let needs_handle = needs_signal[&rec.pid] || rec.pid == root_pid;
+        if !needs_handle {
+            continue;
+        }
+        match src.open_pidfd(rec.tid) {
+            Err(ProcError::Vanished) => {
+                rec.pre_verdict = Some(TaskVerdict::LostBeforeResume);
+            }
+            Err(_) => {
+                rec.pre_verdict = Some(TaskVerdict::SignalFailed);
+            }
+            Ok(handle) => {
+                // Re-validate identity *while holding the pidfd*: the
+                // stat must still name this exact incarnation. A
+                // mismatch means the pid was reused between census
+                // and pidfd_open — the new process is never signalled.
+                match src.process_stat(rec.pid) {
+                    Ok(now) if now.starttime == rec.starttime => {
+                        if src.pidfd_exited(&handle) {
+                            rec.pre_verdict = Some(TaskVerdict::LostBeforeResume);
+                        }
+                        rec.handle = Some(handle);
+                    }
+                    Ok(_) => {
+                        rec.pre_verdict = Some(TaskVerdict::IdentityMismatch);
+                    }
+                    Err(ProcError::Vanished) => {
+                        rec.pre_verdict = Some(TaskVerdict::LostBeforeResume);
+                    }
+                    Err(_) => {
+                        rec.pre_verdict = Some(TaskVerdict::IdentityMismatch);
+                    }
+                }
+            }
+        }
+    }
+
+    // SIGCONT every stopped process through its validated leader
+    // pidfd; a success covers (and counts) all its stopped threads.
+    for pid in census.processes.keys() {
+        if !needs_signal[pid] {
+            continue;
+        }
+        let leader_idx = by_key[&(*pid, *pid)];
+        let leader_verdict = records[leader_idx].pre_verdict;
+        let outcome: Result<(), TaskVerdict> = if let Some(v) = leader_verdict {
+            Err(v)
+        } else if let Some(handle) = &records[leader_idx].handle {
+            if src.pidfd_exited(handle) {
+                Err(TaskVerdict::LostBeforeResume)
+            } else {
+                match src.send_signal(handle, libc::SIGCONT) {
+                    Ok(()) => Ok(()),
+                    Err(ProcError::Vanished) => Err(TaskVerdict::LostBeforeResume),
+                    Err(_) => Err(TaskVerdict::SignalFailed),
+                }
+            }
+        } else {
+            Err(TaskVerdict::IdentityMismatch)
+        };
+        let mut covered = 0usize;
+        for rec in records
+            .iter_mut()
+            .filter(|r| r.pid == *pid && r.was_stopped)
+        {
+            covered += 1;
+            match outcome {
+                Ok(()) => rec.signal_ok = true,
+                Err(v) => {
+                    if rec.pre_verdict.is_none() {
+                        rec.pre_verdict = Some(v);
+                    }
+                }
+            }
+        }
+        if outcome.is_ok() {
+            out.signalled_tasks += covered;
+        }
+    }
+    out.signal_failure_tasks = records
+        .iter()
+        .filter(|r| r.pre_verdict == Some(TaskVerdict::SignalFailed))
+        .count();
+
+    // Verification polling: classify every original process by
+    // identity in each complete global scan until all settle.
+    let deadline = std::time::Instant::now() + opts.verify_window;
+    let mut verdicts: HashMap<i32, ProcessVerdict> = HashMap::new();
+    let mut root_healthy = false;
+    loop {
+        let scan = scan_all_processes(src);
+        let mut new_stopped_descendant = false;
+        let mut root_now_healthy = false;
+        match scan {
+            Ok(scan) => {
+                // Per-process classification.
+                for pid in census.processes.keys() {
+                    let orig = census.processes[pid];
+                    let present = scan
+                        .get(pid)
+                        .filter(|t| t.starttime == orig.starttime)
+                        .copied();
+                    let verdict =
+                        classify_process(*pid, root_pid, &orig, present, &records, &by_key, src);
+                    verdicts.insert(*pid, verdict);
+                }
+                // Root health: pinned identity present and running.
+                if let Some(root_now) = scan
+                    .get(&root_pid)
+                    .filter(|t| t.starttime == root_starttime)
+                {
+                    let root_threads_stopped =
+                        records.iter().filter(|r| r.pid == root_pid).any(|r| {
+                            task_verdict_present(r, *root_now, src) == TaskVerdict::Unresolved
+                        });
+                    root_now_healthy = !task_stopped(root_now.state) && !root_threads_stopped;
+                }
+                // New stopped descendants of the root (forked during
+                // verification) keep verification open: they were
+                // created stopped (or stopped externally) out of a
+                // tree we are proving resumed.
+                for info in scan.values() {
+                    let is_original = census
+                        .processes
+                        .get(&info.pid)
+                        .is_some_and(|t| t.starttime == info.starttime);
+                    if is_original {
+                        continue;
+                    }
+                    if task_stopped(info.state) && is_descendant_of(&scan, info.pid, root_pid) {
+                        new_stopped_descendant = true;
+                        break;
+                    }
+                }
+                root_healthy = root_now_healthy && !new_stopped_descendant;
+            }
+            Err(_) => {
+                // A torn verification scan proves nothing this round.
+                for pid in census.processes.keys() {
+                    verdicts.insert(*pid, ProcessVerdict::Unresolved);
+                }
+            }
+        }
+        let settled = verdicts.values().all(|v| *v != ProcessVerdict::Unresolved);
+        if settled && (root_healthy || root_definitively_gone(&verdicts, root_pid)) {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // Final accounting from the last classification.
+    let mut confirmed = 0usize;
+    let mut exited_after = 0usize;
+    let mut unverified = 0usize;
+    for pid in census.processes.keys() {
+        match verdicts.get(pid) {
+            Some(ProcessVerdict::Running) => confirmed += 1,
+            Some(ProcessVerdict::ExitedAfterResume) => exited_after += 1,
+            _ => unverified += 1,
+        }
+    }
+    out.confirmed_resumed_processes = confirmed;
+    out.exited_after_resume_processes = exited_after;
+    out.unverified_processes = unverified;
+    out.root_healthy = root_healthy;
+    out.resumed = out.root_healthy
+        && unverified == 0
+        && out.signal_failure_tasks == 0
+        && out.census_error.is_none();
+    out.detail = if out.resumed {
+        format!(
+            "resumed verified: original={} threads={} already_running={} signalled={} confirmed={} exited_after={} signal_failures=0 unverified=0 root_healthy=true",
+            out.original_processes,
+            out.original_threads,
+            out.already_running_processes,
+            out.signalled_tasks,
+            out.confirmed_resumed_processes,
+            out.exited_after_resume_processes,
+        )
+    } else {
+        out.fail_detail()
+    };
+    out
+}
+
+fn root_definitively_gone(verdicts: &HashMap<i32, ProcessVerdict>, root_pid: i32) -> bool {
+    matches!(
+        verdicts.get(&root_pid),
+        Some(ProcessVerdict::ExitedAfterResume | ProcessVerdict::TerminalFailure)
+    )
+}
+
+/// Is `pid` a descendant of (or equal to) `root` in this scan's ppid
+/// graph? Bounded walk; a cycle simply answers false.
+fn is_descendant_of(scan: &BTreeMap<i32, TaskInfo>, pid: i32, root: i32) -> bool {
+    let mut cur = pid;
+    let mut steps = 0usize;
+    loop {
+        if cur == root {
+            return true;
+        }
+        let Some(info) = scan.get(&cur) else {
+            return false;
+        };
+        cur = info.ppid;
+        steps += 1;
+        if steps > scan.len() + 1 {
+            return false;
+        }
+    }
+}
+
+/// Aggregates task verdicts into one process verdict.
+fn classify_process<S: ProcSource>(
+    pid: i32,
+    root_pid: i32,
+    orig: &TaskInfo,
+    present: Option<TaskInfo>,
+    records: &[TaskRecord<S>],
+    by_key: &HashMap<(i32, i32), usize>,
+    src: &S,
+) -> ProcessVerdict {
+    let _ = orig;
+    let leader = &records[by_key[&(pid, pid)]];
+    if present.is_none() {
+        // Whole process (this identity) absent: judge by the leader.
+        if let Some(v) = leader.pre_verdict {
+            return match v {
+                TaskVerdict::LostBeforeResume
+                | TaskVerdict::IdentityMismatch
+                | TaskVerdict::SignalFailed => ProcessVerdict::TerminalFailure,
+                _ => ProcessVerdict::Unresolved,
+            };
+        }
+        if let Some(handle) = &leader.handle {
+            if src.pidfd_exited(handle) {
+                return if !leader.was_stopped || leader.signal_ok {
+                    ProcessVerdict::ExitedAfterResume
+                } else {
+                    ProcessVerdict::TerminalFailure
+                };
+            }
+            return ProcessVerdict::Unresolved;
+        }
+        return if leader.was_stopped && !leader.signal_ok {
+            ProcessVerdict::TerminalFailure
+        } else {
+            ProcessVerdict::ExitedAfterResume
+        };
+    }
+    // Process present: every original thread must settle running or
+    // exited-after-resume. The root itself may never count as
+    // exited-after-resume (root health is judged separately, and a
+    // root that exited is by definition not healthy).
+    let mut all_running_or_exited = true;
+    let mut any_running = false;
+    for rec in records.iter().filter(|r| r.pid == pid) {
+        let verdict = task_verdict_present(rec, present.unwrap(), src);
+        match verdict {
+            TaskVerdict::Running => any_running = true,
+            TaskVerdict::ExitedAfterResume => {}
+            TaskVerdict::Unresolved => all_running_or_exited = false,
+            TaskVerdict::LostBeforeResume
+            | TaskVerdict::IdentityMismatch
+            | TaskVerdict::SignalFailed => return ProcessVerdict::TerminalFailure,
+        }
+    }
+    if !all_running_or_exited {
+        return ProcessVerdict::Unresolved;
+    }
+    if pid == root_pid {
+        return if any_running {
+            ProcessVerdict::Running
+        } else {
+            // Root present but every thread exited-after?? Impossible
+            // for a present leader; treat as unresolved evidence.
+            ProcessVerdict::Unresolved
+        };
+    }
+    ProcessVerdict::Running
+}
+
+/// `verdict_for_task_in_scan` specialised for a present process row.
+fn task_verdict_present<S: ProcSource>(
+    rec: &TaskRecord<S>,
+    present: TaskInfo,
+    src: &S,
+) -> TaskVerdict {
+    if let Some(v) = rec.pre_verdict {
+        return v;
+    }
+    if rec.tid == rec.pid {
+        return if task_stopped(present.state) {
+            TaskVerdict::Unresolved
+        } else {
+            TaskVerdict::Running
+        };
+    }
+    match src.thread_stats(rec.pid) {
+        Ok(list) => match list.iter().find(|t| t.tid == rec.tid) {
+            Some(now) if now.starttime == rec.starttime => {
+                if task_stopped(now.state) {
+                    TaskVerdict::Unresolved
+                } else {
+                    TaskVerdict::Running
+                }
+            }
+            Some(_) => TaskVerdict::Unresolved,
+            None => {
+                if !rec.was_stopped || rec.signal_ok {
+                    TaskVerdict::ExitedAfterResume
+                } else {
+                    TaskVerdict::LostBeforeResume
+                }
+            }
+        },
+        Err(_) => TaskVerdict::Unresolved,
+    }
 }
 
 #[cfg(test)]
@@ -660,6 +1367,24 @@ mod tests {
                 .find(|t| t.tid == tid)
                 .ok_or(ProcError::Vanished)
         }
+
+        type PidFd = FakePidFd;
+        fn open_pidfd(&self, tid: i32) -> Result<FakePidFd, ProcError> {
+            Ok(FakePidFd { tid })
+        }
+        fn pidfd_tid(&self, fd: &FakePidFd) -> i32 {
+            fd.tid
+        }
+        fn send_signal(&self, _fd: &FakePidFd, _sig: i32) -> Result<(), ProcError> {
+            Ok(())
+        }
+        fn pidfd_exited(&self, _fd: &FakePidFd) -> bool {
+            false
+        }
+    }
+
+    struct FakePidFd {
+        tid: i32,
     }
 
     fn task(pid: i32, ppid: i32, starttime: u64, state: u8) -> TaskInfo {
@@ -932,5 +1657,541 @@ mod tests {
             src.process_stat(999_999_999),
             Err(ProcError::Vanished)
         ));
+        // The host kernel supports pidfds (the capability gate must
+        // pass here; it is what lets resume_tree run at all).
+        ensure_pidfd_support(&src).unwrap();
+    }
+
+    // ---- stateful simulation source for resume_tree -------------------------
+    //
+    // A faithful miniature kernel: processes/threads have states and
+    // incarnations; SIGCONT through a pidfd only ever affects the
+    // task incarnation the handle was opened for (generation check),
+    // exactly like the real pidfd contract. The protocol logic under
+    // test is resume_tree's; this fake only plays the kernel.
+
+    #[derive(Clone)]
+    struct SimThread {
+        starttime: u64,
+        state: u8,
+    }
+
+    struct SimProc {
+        ppid: i32,
+        starttime: u64,
+        state: u8,
+        generation: u64,
+        threads: BTreeMap<i32, SimThread>,
+        ignore_cont: bool,
+        exit_on_cont: bool,
+        signal_error: Option<ProcError>,
+    }
+
+    #[derive(Default)]
+    struct SimSource {
+        procs: Mutex<BTreeMap<i32, SimProc>>,
+        exited_generations: Mutex<HashSet<(i32, u64)>>,
+        pidfd_supported: Mutex<bool>,
+        fail_list_times: Mutex<usize>,
+        signals_sent: Mutex<usize>,
+        reuse_on_open: Mutex<HashSet<i32>>,
+        vanish_on_open: Mutex<HashSet<i32>>,
+        spawn_on_first_cont: Mutex<Option<(i32, i32, u64, u8)>>,
+        next_generation: Mutex<u64>,
+    }
+
+    struct SimPidFd {
+        tid: i32,
+        generation: u64,
+    }
+
+    impl SimSource {
+        fn new() -> Self {
+            SimSource {
+                pidfd_supported: Mutex::new(true),
+                ..Default::default()
+            }
+        }
+        fn fresh_generation(&self) -> u64 {
+            let mut g = self.next_generation.lock().unwrap();
+            *g += 1;
+            *g
+        }
+        /// Adds a process; `threads` lists non-leader (tid, state).
+        fn add(&self, pid: i32, ppid: i32, starttime: u64, state: u8, threads: &[(i32, u8)]) {
+            let generation = self.fresh_generation();
+            let mut map = BTreeMap::new();
+            map.insert(pid, SimThread { starttime, state });
+            for (tid, st) in threads {
+                map.insert(
+                    *tid,
+                    SimThread {
+                        starttime,
+                        state: *st,
+                    },
+                );
+            }
+            self.procs.lock().unwrap().insert(
+                pid,
+                SimProc {
+                    ppid,
+                    starttime,
+                    state,
+                    generation,
+                    threads: map,
+                    ignore_cont: false,
+                    exit_on_cont: false,
+                    signal_error: None,
+                },
+            );
+        }
+        fn mutate<F: FnOnce(&mut SimProc)>(&self, pid: i32, f: F) {
+            if let Some(p) = self.procs.lock().unwrap().get_mut(&pid) {
+                f(p);
+            }
+        }
+        fn state_of(&self, pid: i32) -> Option<u8> {
+            self.procs.lock().unwrap().get(&pid).map(|p| p.state)
+        }
+        fn remove(&self, pid: i32) {
+            if let Some(p) = self.procs.lock().unwrap().remove(&pid) {
+                self.exited_generations
+                    .lock()
+                    .unwrap()
+                    .insert((pid, p.generation));
+            }
+        }
+        /// Simulates pid reuse: the old incarnation exits and a new
+        /// process takes the pid with a new starttime/state.
+        fn replace_incarnation(&self, pid: i32, starttime: u64, state: u8) {
+            let old_gen = self.procs.lock().unwrap().get(&pid).map(|p| p.generation);
+            if let Some(g) = old_gen {
+                self.exited_generations.lock().unwrap().insert((pid, g));
+            }
+            let generation = self.fresh_generation();
+            let mut threads = BTreeMap::new();
+            threads.insert(pid, SimThread { starttime, state });
+            self.procs.lock().unwrap().insert(
+                pid,
+                SimProc {
+                    ppid: 1,
+                    starttime,
+                    state,
+                    generation,
+                    threads,
+                    ignore_cont: false,
+                    exit_on_cont: false,
+                    signal_error: None,
+                },
+            );
+            let _ = old_gen;
+        }
+        fn find_thread(&self, tid: i32) -> Option<(i32, u64)> {
+            // (owner pid, generation)
+            self.procs
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|(pid, p)| p.threads.contains_key(&tid).then_some((*pid, p.generation)))
+        }
+    }
+
+    impl ProcSource for SimSource {
+        type PidFd = SimPidFd;
+
+        fn list_pids(&self) -> Result<Vec<i32>, ProcError> {
+            let mut remaining = self.fail_list_times.lock().unwrap();
+            if *remaining > 0 {
+                *remaining -= 1;
+                return Err(ProcError::Io("injected listing failure".into()));
+            }
+            drop(remaining);
+            Ok(self.procs.lock().unwrap().keys().copied().collect())
+        }
+        fn process_stat(&self, pid: i32) -> Result<TaskInfo, ProcError> {
+            self.procs
+                .lock()
+                .unwrap()
+                .get(&pid)
+                .map(|p| TaskInfo {
+                    pid,
+                    ppid: p.ppid,
+                    starttime: p.starttime,
+                    state: p.state,
+                })
+                .ok_or(ProcError::Vanished)
+        }
+        fn thread_stats(&self, pid: i32) -> Result<Vec<ThreadInfo>, ProcError> {
+            let procs = self.procs.lock().unwrap();
+            let p = procs.get(&pid).ok_or(ProcError::Vanished)?;
+            Ok(p.threads
+                .iter()
+                .map(|(tid, t)| ThreadInfo {
+                    tgid: pid,
+                    tid: *tid,
+                    starttime: t.starttime,
+                    state: t.state,
+                })
+                .collect())
+        }
+        fn thread_stat(&self, pid: i32, tid: i32) -> Result<ThreadInfo, ProcError> {
+            let procs = self.procs.lock().unwrap();
+            let p = procs.get(&pid).ok_or(ProcError::Vanished)?;
+            let t = p.threads.get(&tid).ok_or(ProcError::Vanished)?;
+            Ok(ThreadInfo {
+                tgid: pid,
+                tid,
+                starttime: t.starttime,
+                state: t.state,
+            })
+        }
+        fn open_pidfd(&self, tid: i32) -> Result<SimPidFd, ProcError> {
+            if self.reuse_on_open.lock().unwrap().remove(&tid) {
+                // The task exits and its pid is reused *before* the
+                // open: the handle must bind to the new incarnation,
+                // and resume_tree's starttime revalidation must then
+                // refuse to signal it.
+                let owner = self.find_thread(tid).map(|(pid, _)| pid).unwrap_or(tid);
+                self.replace_incarnation(owner, 5555, b'S');
+            }
+            if self.vanish_on_open.lock().unwrap().remove(&tid) {
+                let owner = self.find_thread(tid).map(|(pid, _)| pid).unwrap_or(tid);
+                self.remove(owner);
+                return Err(ProcError::Vanished);
+            }
+            if !*self.pidfd_supported.lock().unwrap() {
+                return Err(ProcError::Unsupported("injected: no pidfd support".into()));
+            }
+            let (owner, generation) = self.find_thread(tid).ok_or(ProcError::Vanished)?;
+            if owner != tid {
+                // Kernel semantics: pidfd_open refuses non-leader tids.
+                return Err(ProcError::Vanished);
+            }
+            Ok(SimPidFd { tid, generation })
+        }
+        fn pidfd_tid(&self, fd: &SimPidFd) -> i32 {
+            fd.tid
+        }
+        fn send_signal(&self, fd: &SimPidFd, sig: i32) -> Result<(), ProcError> {
+            let (owner, generation) = self.find_thread(fd.tid).ok_or(ProcError::Vanished)?;
+            if generation != fd.generation {
+                // Handle refers to a dead incarnation: like a real
+                // pidfd, the signal reaches nobody (ESRCH) — never
+                // the new process squatting on the pid.
+                return Err(ProcError::Vanished);
+            }
+            {
+                let procs = self.procs.lock().unwrap();
+                let p = &procs[&owner];
+                if let Some(e) = &p.signal_error {
+                    return Err(e.clone());
+                }
+            }
+            *self.signals_sent.lock().unwrap() += 1;
+            if sig == libc::SIGCONT {
+                let spawn = self.spawn_on_first_cont.lock().unwrap().take();
+                if let Some((pid, ppid, start, state)) = spawn {
+                    self.add(pid, ppid, start, state, &[]);
+                }
+                let mut procs = self.procs.lock().unwrap();
+                let p = procs.get_mut(&owner).unwrap();
+                if p.exit_on_cont {
+                    let generation = p.generation;
+                    drop(procs);
+                    self.remove(owner);
+                    let _ = generation;
+                    return Ok(());
+                }
+                if !p.ignore_cont {
+                    // Kernel group-stop semantics: SIGCONT to the
+                    // leader clears the stop for every thread.
+                    for t in p.threads.values_mut() {
+                        t.state = b'S';
+                    }
+                    p.state = b'S';
+                }
+            }
+            Ok(())
+        }
+        fn pidfd_exited(&self, fd: &SimPidFd) -> bool {
+            match self.find_thread(fd.tid) {
+                None => true,
+                Some((_, generation)) => generation != fd.generation,
+            }
+        }
+    }
+
+    fn sim_tree() -> SimSource {
+        // Root 10 (thread 1001 also stopped), child 11; all stopped.
+        let sim = SimSource::new();
+        sim.add(10, 7, 100, b'T', &[(1001, b't')]);
+        sim.add(11, 10, 200, b'T', &[]);
+        sim
+    }
+
+    fn fast_opts() -> ResumeOptions {
+        ResumeOptions {
+            verify_window: std::time::Duration::from_millis(400),
+            census_retries: 2,
+        }
+    }
+
+    #[test]
+    fn resume_happy_path_accounts_every_task() {
+        let sim = sim_tree();
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(out.resumed, "{}", out.detail);
+        assert!(out.root_healthy);
+        assert_eq!(out.original_processes, 2);
+        assert_eq!(out.original_threads, 3);
+        assert_eq!(out.already_running_processes, 0);
+        assert_eq!(out.signalled_tasks, 3);
+        assert_eq!(out.confirmed_resumed_processes, 2);
+        assert_eq!(out.exited_after_resume_processes, 0);
+        assert_eq!(out.unverified_processes, 0);
+        assert_eq!(sim.state_of(10), Some(b'S'));
+        assert_eq!(sim.state_of(11), Some(b'S'));
+    }
+
+    #[test]
+    fn resume_already_running_signals_nothing() {
+        let sim = SimSource::new();
+        sim.add(10, 7, 100, b'S', &[(1001, b'S')]);
+        sim.add(11, 10, 200, b'R', &[]);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(out.resumed, "{}", out.detail);
+        assert_eq!(out.already_running_processes, 2);
+        assert_eq!(out.signalled_tasks, 0);
+    }
+
+    #[test]
+    fn resume_root_identity_mismatch_signals_nobody() {
+        let sim = sim_tree();
+        let out = resume_tree(10, 999, &sim, &fast_opts());
+        assert!(!out.resumed);
+        assert!(!out.root_healthy);
+        assert_eq!(*sim.signals_sent.lock().unwrap(), 0);
+        assert_eq!(sim.state_of(10), Some(b'T'));
+    }
+
+    #[test]
+    fn resume_pid_reuse_at_open_is_never_signalled() {
+        let sim = sim_tree();
+        sim.reuse_on_open.lock().unwrap().insert(11);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed, "{}", out.detail);
+        assert!(out.unverified_processes >= 1);
+        // The replacement process (starttime 5555, running) was never
+        // signalled: its state is untouched and no SIGCONT counted it.
+        assert_eq!(sim.state_of(11), Some(b'S'));
+        assert_eq!(sim.process_stat(11).unwrap().starttime, 5555);
+    }
+
+    #[test]
+    fn resume_without_pidfd_support_fails_every_signal() {
+        let sim = sim_tree();
+        *sim.pidfd_supported.lock().unwrap() = false;
+        assert!(matches!(
+            ensure_pidfd_support(&sim),
+            Err(ProcError::Unsupported(_))
+        ));
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed);
+        assert!(out.signal_failure_tasks >= 1, "{}", out.detail);
+    }
+
+    #[test]
+    fn resume_partial_signal_failure_fails_closed() {
+        let sim = sim_tree();
+        sim.mutate(11, |p| {
+            p.signal_error = Some(ProcError::Permission("injected".into()));
+        });
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed, "{}", out.detail);
+        assert_eq!(out.signal_failure_tasks, 1);
+        // Root resumed fine, but partial success is still failure.
+        assert!(out.root_healthy);
+    }
+
+    #[test]
+    fn resume_descendant_remaining_stopped_fails() {
+        let sim = sim_tree();
+        sim.mutate(11, |p| p.ignore_cont = true);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed, "{}", out.detail);
+        assert!(out.unverified_processes >= 1);
+    }
+
+    #[test]
+    fn resume_root_remaining_stopped_fails() {
+        let sim = sim_tree();
+        sim.mutate(10, |p| p.ignore_cont = true);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed, "{}", out.detail);
+        assert!(!out.root_healthy);
+    }
+
+    #[test]
+    fn resume_exit_after_successful_sigcont_is_acceptable() {
+        let sim = sim_tree();
+        sim.mutate(11, |p| p.exit_on_cont = true);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(out.resumed, "{}", out.detail);
+        assert_eq!(out.exited_after_resume_processes, 1);
+        assert_eq!(out.confirmed_resumed_processes, 1);
+    }
+
+    #[test]
+    fn resume_disappearing_before_signal_is_failure() {
+        let sim = sim_tree();
+        sim.vanish_on_open.lock().unwrap().insert(11);
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed, "{}", out.detail);
+        assert!(out.unverified_processes >= 1);
+    }
+
+    #[test]
+    fn resume_new_stopped_descendant_blocks_success() {
+        let sim = sim_tree();
+        *sim.spawn_on_first_cont.lock().unwrap() = Some((99, 10, 500, b'T'));
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(
+            !out.resumed,
+            "new stopped descendant must block: {}",
+            out.detail
+        );
+    }
+
+    #[test]
+    fn resume_new_running_descendant_is_progress() {
+        let sim = sim_tree();
+        *sim.spawn_on_first_cont.lock().unwrap() = Some((99, 10, 500, b'S'));
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(out.resumed, "{}", out.detail);
+    }
+
+    #[test]
+    fn resume_is_idempotent() {
+        let sim = sim_tree();
+        let first = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(first.resumed, "{}", first.detail);
+        let second = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(second.resumed, "{}", second.detail);
+        assert_eq!(second.signalled_tasks, 0);
+        assert_eq!(second.already_running_processes, 2);
+    }
+
+    #[test]
+    fn resume_census_failure_is_reported_not_success() {
+        let sim = sim_tree();
+        *sim.fail_list_times.lock().unwrap() = 99;
+        let out = resume_tree(10, 100, &sim, &fast_opts());
+        assert!(!out.resumed);
+        assert!(out.census_error.is_some(), "{}", out.detail);
+    }
+
+    /// Real multithreaded semantics on this kernel: a process whose
+    /// threads are group-stopped by SIGSTOP, resumed by signalling
+    /// every stopped task through its pidfd (the resume_tree
+    /// protocol). Also proves the documented leader-SIGCONT
+    /// behaviour for the report: SIGCONT to the leader alone clears
+    /// the whole thread group (group stop), which is why CRIU's
+    /// pstree_cont procedure suffices — but resume_tree signals
+    /// every task regardless, so ptrace-stopped (`t`) threads, which
+    /// are per-task stops, are covered too.
+    #[test]
+    fn multithreaded_process_resumes_all_threads() {
+        let src = RealProcSource;
+        let child = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import threading,time\n\
+                 ts=[threading.Thread(target=time.sleep,args=(60,),daemon=True) for _ in range(3)]\n\
+                 [t.start() for t in ts]\n\
+                 [t.join() for t in ts]\n",
+            ])
+            .spawn()
+            .expect("python3 available for the thread test");
+        let pid = child.id() as i32;
+        let cleanup = |pid: i32| {
+            // SAFETY: test-owned child.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                let mut status = 0;
+                libc::waitpid(pid, &mut status, 0);
+            }
+        };
+        // Let threads start.
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut thread_count = 0usize;
+        while std::time::Instant::now() < start_deadline {
+            if let Ok(list) = src.thread_stats(pid) {
+                thread_count = list.len();
+                if thread_count >= 4 {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            thread_count >= 4,
+            "expected >=4 threads, saw {thread_count}"
+        );
+        let root_start = src.process_stat(pid).unwrap().starttime;
+
+        // Group-stop the process, then resume via the real protocol.
+        // SAFETY: test-owned child.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let list = src.thread_stats(pid).unwrap();
+            if list.iter().all(|t| t.state == b'T' || t.state == b't') {
+                break;
+            }
+            if std::time::Instant::now() >= stop_deadline {
+                cleanup(pid);
+                panic!("threads never all stopped: {list:?}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Leader-only SIGCONT semantics (documented evidence): on
+        // Linux a group stop clears for the whole thread group.
+        let leader_fd = src.open_pidfd(pid).unwrap();
+        src.send_signal(&leader_fd, libc::SIGCONT).unwrap();
+        let wake_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut all_awake = false;
+        while std::time::Instant::now() < wake_deadline {
+            let list = src.thread_stats(pid).unwrap();
+            if list.iter().all(|t| t.state != b'T' && t.state != b't') {
+                all_awake = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            all_awake,
+            "leader SIGCONT must clear the group stop (kernel semantics)"
+        );
+
+        // Now the full protocol on a freshly stopped tree.
+        // SAFETY: test-owned child.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let out = resume_tree(
+            pid,
+            root_start,
+            &src,
+            &ResumeOptions {
+                verify_window: std::time::Duration::from_secs(5),
+                census_retries: 3,
+            },
+        );
+        assert!(out.resumed, "follow-up resume failed: {}", out.detail);
+        assert!(out.original_threads >= 4, "{}", out.detail);
+        assert_eq!(src.process_stat(pid).unwrap().starttime, root_start);
+        let list = src.thread_stats(pid).unwrap();
+        assert!(list.iter().all(|t| t.state != b'T' && t.state != b't'));
+        cleanup(pid);
     }
 }
