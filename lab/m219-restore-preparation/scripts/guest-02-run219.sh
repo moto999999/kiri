@@ -329,10 +329,10 @@ fi
 
 # ---------------------------------------------------------------------------
 prep_agent_pid() {
-  local g
-  g=$(pgrep -f "restore-guardian" | head -1 || true)
-  [ -n "$g" ] || return 1
-  python3 -c "import sys; print(open('/proc/$g/stat').read().rsplit(') ',1)[1].split()[1])"
+  # The prep agent is the live kiri-init with the bare binary as its
+  # exact cmdline (guardian/gated carry the restore-guardian arg;
+  # zombies show [kiri-init] and never match the exact string).
+  ps -eo pid=,stat=,args= | awk '$3=="/opt/m219/bin/kiri-init" && $2!~/Z/ {print $1; exit}'
 }
 echo "=== guardian selftest (real cgroupfs, root) ==="
 mkdir -p /sys/fs/cgroup/m219st 2>/dev/null || true
@@ -486,7 +486,7 @@ for _ in $(seq 1 3000); do
 done
 note "kill window=$HIT watchdog=${WD_PID:-none} root_state=$(state_of "$PID")"
 if [ "$HIT" = "criu-running" ] || [ "$HIT" = "stopped-window" ]; then
-  AGENT_PID=$(pgrep -x kiri-init | head -1 || true)
+  AGENT_PID=$(prep_agent_pid || true)
   kill -9 "$AGENT_PID" || fail "agent kill failed"
   sleep 8
   ST=$(state_of "$PID")
