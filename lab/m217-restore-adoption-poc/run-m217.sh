@@ -32,9 +32,17 @@ if [ "$NEED_KIRI" = "1" ] && [ "${M217_SKIP_BUILD:-0}" != "1" ]; then
 fi
 
 echo "=== VM bootstrap ==="
-if [ "${M217_FRESH:-0}" = "1" ] && [ -f "$OVERLAY" ]; then
-  echo "M217_FRESH=1: removing disposable overlay $OVERLAY"
-  rm -f "$OVERLAY"
+if [ "${M217_FRESH:-0}" = "1" ]; then
+  # A still-running QEMU from a KEEP_VM dev iteration would otherwise be
+  # reused by 20-start-vm.sh despite the overlay file being replaced.
+  if [ -f "$QEMU_PID" ] && kill -0 "$(cat "$QEMU_PID")" 2>/dev/null; then
+    echo "M217_FRESH=1: tearing down running VM first"
+    KIRI_LAB_APPROVED=1 "$LAB_ROOT/scripts/90-teardown.sh" || true
+  fi
+  if [ -f "$OVERLAY" ]; then
+    echo "M217_FRESH=1: removing disposable overlay $OVERLAY"
+    rm -f "$OVERLAY"
+  fi
 fi
 if [ ! -f "$OVERLAY" ]; then
   KIRI_LAB_APPROVED=1 "$LAB_ROOT/scripts/10-bootstrap-vm.sh" || exit 3

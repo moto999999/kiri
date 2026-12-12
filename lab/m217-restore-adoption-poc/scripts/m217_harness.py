@@ -66,6 +66,15 @@ def read_cgroup_rel(pid):
             return parts[2]
     return txt.strip()
 
+def _fdlinks(pid):
+    out = {}
+    for fd in ("0", "1", "2"):
+        try:
+            out[fd] = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except Exception as e:
+            out[fd] = f"ERR:{e}"
+    return out
+
 def census_all():
     """Complete /proc census. Returns (by_pid, errors, vanished).
     Vanished = entry disappeared mid-scan (recorded, not silently ok
@@ -806,7 +815,8 @@ class Agent:
             "tree": sorted(tree),
             "tree_detail": {str(p): {"ppid": by[p]["ppid"], "starttime": by[p]["starttime"],
                                      "state": by[p]["state"], "cgroup": by[p].get("cgroup"),
-                                     "cmdline": by[p].get("cmdline", "")[:120]} for p in sorted(tree)},
+                                     "cmdline": by[p].get("cmdline", "")[:120],
+                                     "fdlinks": _fdlinks(p)} for p in sorted(tree)},
             "helpers_in_dest": sorted(helpers),
             "criu_descendants": sorted(criu_desc_outside),
             "criu_desc_detail": {str(p): {"ppid": by[p]["ppid"], "starttime": by[p]["starttime"],
@@ -1395,6 +1405,9 @@ class Agent:
                         while time.monotonic() < deadline and self.guardian_pid not in self.reaped:
                             self.reap_generic(); time.sleep(0.01)
                 detail = {"final": final, "gev_criu_exited": gev, "criu_reap": reap_info,
+                          "out_buf_len": len(self.out_buf), "err_buf_len": len(self.err_buf),
+                          "err_buf_head": self.err_buf[:300].decode(errors="replace"),
+                          "out_buf_head": self.out_buf[:300].decode(errors="replace"),
                           "freeze_proof": proof, "registration_root": root,
                           "root_alive_after_final": root_alive, "root_ppid": root_ppid,
                           "counters_after": counters_after, "helper": helper_detail,
