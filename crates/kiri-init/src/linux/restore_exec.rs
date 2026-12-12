@@ -140,8 +140,13 @@ impl FaultHooks {
 #[derive(Debug, Clone, Copy)]
 enum HoldAction {
     SendRequest,
-    RespondBarrier { idx: usize, success: bool },
-    Thaw { after_idx: usize },
+    RespondBarrier {
+        idx: usize,
+        success: bool,
+    },
+    Thaw {
+        after_idx: usize,
+    },
     /// Test hook: delay the commit finalisation after the CRIU
     /// exit was consumed (agent-death-after-thaw evidence window).
     CommitReady,
@@ -309,7 +314,10 @@ impl RestoreExec {
         ];
         for cap in &facts.required_criu_caps {
             if !KNOWN_CAPS.contains(&cap.as_str()) {
-                return Err((stage, format!("unsupported required CRIU capability {cap:?}")));
+                return Err((
+                    stage,
+                    format!("unsupported required CRIU capability {cap:?}"),
+                ));
             }
         }
         log_event(&self.attempt(), &format!("probe-ok host_criu={host_v:?}"));
@@ -354,7 +362,10 @@ impl RestoreExec {
         self.criu_pidfd = RealProcSource.open_pidfd(pid).ok();
         let _ = rpc_stream.set_nonblocking(true);
         self.rpc = Some(CriuRpc::new(rpc_stream));
-        log_event(&self.attempt(), &format!("criu-spawned pid={pid} starttime={starttime} gated"));
+        log_event(
+            &self.attempt(),
+            &format!("criu-spawned pid={pid} starttime={starttime} gated"),
+        );
         Ok(())
     }
 
@@ -481,7 +492,11 @@ impl RestoreExec {
             external.push(format!("mnt[{label}]:{}", path.display()));
         }
         Ok(super::restore_criu::RestoreRequestParams {
-            images_dir: self.prepared.criu_images_dir().to_string_lossy().into_owned(),
+            images_dir: self
+                .prepared
+                .criu_images_dir()
+                .to_string_lossy()
+                .into_owned(),
             log_file: "restore.log".into(),
             root: self.prepared.rootfs_path().to_string_lossy().into_owned(),
             external,
@@ -553,7 +568,10 @@ impl RestoreExec {
         ctx.procs.insert(pid, proc);
         self.root = Some((pid, root_start));
         self.root_pidfd = RealProcSource.open_pidfd(pid).ok();
-        log_event(&self.attempt(), &format!("process-registered pid={pid} (restoring)"));
+        log_event(
+            &self.attempt(),
+            &format!("process-registered pid={pid} (restoring)"),
+        );
         Ok(())
     }
 
@@ -642,7 +660,9 @@ impl RestoreExec {
         if !pre_resume {
             log_event(
                 &self.attempt(),
-                &format!("post-restore-lsm apparmor={apparmor:?} selinux={selinux:?} (verified at pre-resume)"),
+                &format!(
+                    "post-restore-lsm apparmor={apparmor:?} selinux={selinux:?} (verified at pre-resume)"
+                ),
             );
             // Namespace shape below still applies at both barriers.
             let (apparmor, selinux) = (apparmor, selinux);
@@ -687,7 +707,10 @@ impl RestoreExec {
     fn do_respond_barrier(&mut self, idx: usize, success: bool) -> Result<(), String> {
         log_event(
             &self.attempt(),
-            &format!("respond script={} success={success}", super::restore_criu::NOTIFY_SEQUENCE[idx]),
+            &format!(
+                "respond script={} success={success}",
+                super::restore_criu::NOTIFY_SEQUENCE[idx]
+            ),
         );
         self.respond(success)?;
         if !success {
@@ -714,8 +737,7 @@ impl RestoreExec {
         if delay.is_zero() {
             self.thaw_dest()?;
         } else {
-            self.hold_until =
-                Some((Instant::now() + delay, HoldAction::Thaw { after_idx: idx }));
+            self.hold_until = Some((Instant::now() + delay, HoldAction::Thaw { after_idx: idx }));
         }
         Ok(())
     }
@@ -831,7 +853,10 @@ impl RestoreExec {
             Ok(true) if proven => {}
             other => {
                 self.degraded = true;
-                log_event(&attempt, &format!("empty-proof-incomplete: {other:?} proven={proven}"));
+                log_event(
+                    &attempt,
+                    &format!("empty-proof-incomplete: {other:?} proven={proven}"),
+                );
             }
         }
         // Remove any restoring registration without finish():
@@ -845,7 +870,10 @@ impl RestoreExec {
         }
         log_event(
             &attempt,
-            &format!("kill-txn-done degraded={} helpers_killed={}", self.degraded, self.helpers_killed),
+            &format!(
+                "kill-txn-done degraded={} helpers_killed={}",
+                self.degraded, self.helpers_killed
+            ),
         );
         self.awaiting = Awaiting::Finished;
         self.finished_report = Some(self.report());
@@ -865,7 +893,10 @@ impl RestoreExec {
         )?;
         for m in &members {
             if m.pid != root_pid && !restore_census::in_tree(&snap, root_pid, m.pid) {
-                return Err(format!("destination member {} outside adopted tree at commit", m.pid));
+                return Err(format!(
+                    "destination member {} outside adopted tree at commit",
+                    m.pid
+                ));
             }
         }
         // Escaped helper first (orphaned to us once CRIU exited;
@@ -914,12 +945,18 @@ impl RestoreExec {
             match action {
                 HoldAction::SendRequest => {
                     if let Err(e) = self.send_request() {
-                        self.fail_to_kill(restore_prep::STAGE_EXEC_RPC, format!("send request: {e}"));
+                        self.fail_to_kill(
+                            restore_prep::STAGE_EXEC_RPC,
+                            format!("send request: {e}"),
+                        );
                     }
                 }
                 HoldAction::RespondBarrier { idx, success } => {
                     if let Err(e) = self.do_respond_barrier(idx, success) {
-                        self.fail_to_kill(restore_prep::STAGE_EXEC_RPC, format!("barrier respond: {e}"));
+                        self.fail_to_kill(
+                            restore_prep::STAGE_EXEC_RPC,
+                            format!("barrier respond: {e}"),
+                        );
                     }
                 }
                 HoldAction::Thaw { .. } => {
@@ -989,10 +1026,7 @@ impl RestoreExec {
                 Ok(Some(r)) => r,
                 Ok(None) => return, // would-block: loop serves others
                 Err(e) => {
-                    self.fail_to_kill(
-                        restore_prep::STAGE_EXEC_RPC,
-                        format!("RPC receive: {e}"),
-                    );
+                    self.fail_to_kill(restore_prep::STAGE_EXEC_RPC, format!("RPC receive: {e}"));
                     return;
                 }
             },
@@ -1006,7 +1040,10 @@ impl RestoreExec {
             self.criu_success = resp.success;
             log_event(
                 &self.attempt(),
-                &format!("final-response success={} pid={:?}", resp.success, resp.restore_pid),
+                &format!(
+                    "final-response success={} pid={:?}",
+                    resp.success, resp.restore_pid
+                ),
             );
             if let Some(rp) = resp.restore_pid
                 && let Some((root_pid, _)) = self.root
@@ -1022,7 +1059,10 @@ impl RestoreExec {
                 self.fail(
                     restore_prep::STAGE_EXEC_RPC,
                     restore_prep::ERR_EXECUTION_FAILED,
-                    format!("CRIU reported failure: {}", resp.cr_errmsg.as_deref().unwrap_or("")),
+                    format!(
+                        "CRIU reported failure: {}",
+                        resp.cr_errmsg.as_deref().unwrap_or("")
+                    ),
                 );
             }
             self.awaiting = Awaiting::CriuExit;
@@ -1045,7 +1085,10 @@ impl RestoreExec {
                 return;
             }
         };
-        log_event(&self.attempt(), &format!("notify {script} pid={:?}", resp.notify_pid));
+        log_event(
+            &self.attempt(),
+            &format!("notify {script} pid={:?}", resp.notify_pid),
+        );
         let idx = match self.tracker.on(&script) {
             Ok(i) => i,
             Err(e) => {
@@ -1071,7 +1114,11 @@ impl RestoreExec {
                         }
                     }
                     Err(e) => {
-                        self.fail(restore_prep::STAGE_EXEC_POST_RESTORE, restore_prep::ERR_EXECUTION_FAILED, e);
+                        self.fail(
+                            restore_prep::STAGE_EXEC_POST_RESTORE,
+                            restore_prep::ERR_EXECUTION_FAILED,
+                            e,
+                        );
                         // Negative post-restore: CRIU aborts; thaw
                         // so it can, then prove emptiness (CriuExit
                         // with failed=true routes to KillTxn).
@@ -1104,9 +1151,16 @@ impl RestoreExec {
                         }
                     }
                     Err(e) => {
-                        self.fail(restore_prep::STAGE_EXEC_PRE_RESUME, restore_prep::ERR_EXECUTION_FAILED, e);
+                        self.fail(
+                            restore_prep::STAGE_EXEC_PRE_RESUME,
+                            restore_prep::ERR_EXECUTION_FAILED,
+                            e,
+                        );
                         if let Err(e2) = self.respond(false) {
-                            log_event(&self.attempt(), &format!("negative pre-resume send failed: {e2}"));
+                            log_event(
+                                &self.attempt(),
+                                &format!("negative pre-resume send failed: {e2}"),
+                            );
                         }
                         self.awaiting = Awaiting::KillTxn;
                     }
@@ -1126,7 +1180,10 @@ impl RestoreExec {
                         self.awaiting = Awaiting::CriuExit;
                     }
                 } else if let Err(e) = self.respond(true) {
-                    self.fail_to_kill(restore_prep::STAGE_EXEC_RPC, format!("respond {script}: {e}"));
+                    self.fail_to_kill(
+                        restore_prep::STAGE_EXEC_RPC,
+                        format!("respond {script}: {e}"),
+                    );
                 }
             }
         }
@@ -1143,7 +1200,10 @@ impl RestoreExec {
             return;
         }
         let Some((cpid, cstart)) = self.criu else {
-            self.fail_to_kill(restore_prep::STAGE_EXEC_CRIU_EXIT, "CRIU identity missing".into());
+            self.fail_to_kill(
+                restore_prep::STAGE_EXEC_CRIU_EXIT,
+                "CRIU identity missing".into(),
+            );
             return;
         };
         let peeked = self
@@ -1160,7 +1220,10 @@ impl RestoreExec {
                 log_event(&self.attempt(), &format!("criu-exited code={code}"));
                 if !self.failed && self.final_seen && self.criu_success {
                     let delay = self.hooks.pause_before("before-commit");
-                    if !delay.is_zero() && self.hold_until.is_none() && self.criu_exit_held.is_none() {
+                    if !delay.is_zero()
+                        && self.hold_until.is_none()
+                        && self.criu_exit_held.is_none()
+                    {
                         self.criu_exit_held = Some(code);
                         self.hold_until = Some((Instant::now() + delay, HoldAction::CommitReady));
                         log_event(&self.attempt(), "commit-hold (test hook)");
@@ -1245,7 +1308,13 @@ fn classify_dest_members(
         } else if restore_census::in_tree(snap, root_pid, m.pid) {
             // workload descendant: fine
         } else if criu_desc.contains(&m.pid) {
-            log_event(attempt, &format!("census-helper-in-dest pid={} starttime={}", m.pid, m.starttime));
+            log_event(
+                attempt,
+                &format!(
+                    "census-helper-in-dest pid={} starttime={}",
+                    m.pid, m.starttime
+                ),
+            );
         } else {
             return Err(format!(
                 "foreign process {} (starttime {}) in destination cgroup",
@@ -1316,7 +1385,7 @@ fn check_status_fields(
             return Err(format!(
                 "root groups mismatch: got {groups:?} want {:?}",
                 other.as_ref().map(|v| v.len())
-            ))
+            ));
         }
     }
     expect("CapEff", cap("CapEff:")?, facts.sec_cap_eff)?;
@@ -1338,7 +1407,11 @@ fn check_status_fields(
         .map_err(|_| "Seccomp unparsable".to_string())?;
     match facts.sec_seccomp_mode {
         Some(w) if w == secmode => {}
-        other => return Err(format!("seccomp mode mismatch: got {secmode} want {other:?}")),
+        other => {
+            return Err(format!(
+                "seccomp mode mismatch: got {secmode} want {other:?}"
+            ));
+        }
     }
     let secfilters: u32 = need("Seccomp_filters:")?
         .trim()
@@ -1349,7 +1422,7 @@ fn check_status_fields(
         other => {
             return Err(format!(
                 "seccomp filter count mismatch: got {secfilters} want {other:?}"
-            ))
+            ));
         }
     }
     Ok(())
@@ -1440,7 +1513,9 @@ fn apparmor_profile(label: &Option<String>) -> Option<String> {
         .unwrap_or(label);
     if !name.is_empty()
         && name.len() <= 128
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
     {
         Some(name.to_string())
     } else {
@@ -1533,19 +1608,34 @@ mod tests {
         assert!(check_status_fields(STATUS, &f).unwrap_err().contains("uid"));
         let mut f = facts();
         f.sec_cap_eff = Some(0);
-        assert!(check_status_fields(STATUS, &f).unwrap_err().contains("CapEff"));
+        assert!(
+            check_status_fields(STATUS, &f)
+                .unwrap_err()
+                .contains("CapEff")
+        );
         let mut f = facts();
         f.sec_groups = Some(vec![0]);
         assert!(check_status_fields(STATUS, &f).is_err());
         let mut f = facts();
         f.sec_no_new_privs = Some(false);
-        assert!(check_status_fields(STATUS, &f).unwrap_err().contains("NoNewPrivs"));
+        assert!(
+            check_status_fields(STATUS, &f)
+                .unwrap_err()
+                .contains("NoNewPrivs")
+        );
         let mut f = facts();
         f.sec_seccomp_filters = Some(2);
-        assert!(check_status_fields(STATUS, &f).unwrap_err().contains("seccomp filter"));
+        assert!(
+            check_status_fields(STATUS, &f)
+                .unwrap_err()
+                .contains("seccomp filter")
+        );
         let mut f = facts();
         f.sec_cap_bnd = None;
-        assert!(check_status_fields(STATUS, &f).is_err(), "missing fact aborts");
+        assert!(
+            check_status_fields(STATUS, &f).is_err(),
+            "missing fact aborts"
+        );
         // Malformed status fails closed too.
         assert!(check_status_fields("Uid:\tx\n", &facts()).is_err());
     }
@@ -1553,7 +1643,12 @@ mod tests {
     #[test]
     fn classify_members_accepts_tree_and_helpers_rejects_foreign() {
         use super::super::procfs::TaskInfo;
-        let task = |pid: i32, ppid: i32| TaskInfo { pid, ppid, starttime: pid as u64, state: b'R' };
+        let task = |pid: i32, ppid: i32| TaskInfo {
+            pid,
+            ppid,
+            starttime: pid as u64,
+            state: b'R',
+        };
         let snap: restore_census::Snapshot = [
             (100, task(100, 1)),   // agent
             (200, task(200, 100)), // criu

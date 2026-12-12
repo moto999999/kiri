@@ -18,7 +18,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::procfs::{CensusError, PidFd, ProcError, ProcSource, RealProcSource, TaskInfo, scan_all_processes};
+use super::procfs::{
+    CensusError, PidFd, ProcError, ProcSource, RealProcSource, TaskInfo, scan_all_processes,
+};
 
 /// The cgroup-v2 path of a process from its `/proc/<pid>/cgroup`
 /// content (`0::/some/path` line), if present.
@@ -78,7 +80,11 @@ pub fn cgroup_members(
     Ok(out)
 }
 
-pub fn cgroup_members_real(snap: &Snapshot, dir: &Path, root: &Path) -> Result<Vec<TaskInfo>, String> {
+pub fn cgroup_members_real(
+    snap: &Snapshot,
+    dir: &Path,
+    root: &Path,
+) -> Result<Vec<TaskInfo>, String> {
     cgroup_members(snap, dir, root, &read_process_cgroup)
 }
 
@@ -124,9 +130,7 @@ pub struct Tracked {
 /// pid was reused between census and pin — the entry is dropped,
 /// never signalled). Tasks that already exited (`Vanished` from
 /// either step) are reported in `gone`, not tracked.
-pub fn track_identities(
-    wanted: &[(i32, u64)],
-) -> Result<(Vec<Tracked>, Vec<(i32, u64)>), String> {
+pub fn track_identities(wanted: &[(i32, u64)]) -> Result<(Vec<Tracked>, Vec<(i32, u64)>), String> {
     let src = RealProcSource;
     let mut tracked = Vec::new();
     let mut gone = Vec::new();
@@ -140,7 +144,11 @@ pub fn track_identities(
             Err(e) => return Err(format!("pidfd_open {pid}: {e}")),
         };
         match src.process_stat(pid) {
-            Ok(now) if now.starttime == starttime => tracked.push(Tracked { pid, starttime, pidfd }),
+            Ok(now) if now.starttime == starttime => tracked.push(Tracked {
+                pid,
+                starttime,
+                pidfd,
+            }),
             Ok(_) => {
                 gone.push((pid, starttime));
             }
@@ -263,7 +271,10 @@ pub fn kill_and_prove(
             Ok(s) => s,
             Err(_) => {
                 if Instant::now() >= deadline {
-                    return KillProof { proven: false, killed };
+                    return KillProof {
+                        proven: false,
+                        killed,
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -308,13 +319,20 @@ pub fn kill_and_prove(
         let untracked: Vec<(i32, u64)> = wanted
             .iter()
             .copied()
-            .filter(|(pid, start)| !tracked.iter().any(|t| t.pid == *pid && t.starttime == *start))
+            .filter(|(pid, start)| {
+                !tracked
+                    .iter()
+                    .any(|t| t.pid == *pid && t.starttime == *start)
+            })
             .collect();
         match track_identities(&untracked) {
             Ok((mut fresh, _gone)) => tracked.append(&mut fresh),
             Err(_) => {
                 if Instant::now() >= deadline {
-                    return KillProof { proven: false, killed };
+                    return KillProof {
+                        proven: false,
+                        killed,
+                    };
                 }
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
@@ -365,9 +383,9 @@ pub fn kill_and_prove(
                                 Ok(m) if m.iter().all(|i| i.pid == rp || in_tree(&s2, rp, i.pid))
                             );
                         let subtree_clear = match criu {
-                            Some((cpid, _)) => descendants(&s2, cpid)
-                                .iter()
-                                .all(|p| in_tree(&s2, rp, *p)),
+                            Some((cpid, _)) => {
+                                descendants(&s2, cpid).iter().all(|p| in_tree(&s2, rp, *p))
+                            }
                             None => true,
                         };
                         members_ok && subtree_clear
@@ -376,11 +394,17 @@ pub fn kill_and_prove(
                 },
             };
             if proven {
-                return KillProof { proven: true, killed };
+                return KillProof {
+                    proven: true,
+                    killed,
+                };
             }
         }
         if Instant::now() >= deadline {
-            return KillProof { proven: false, killed };
+            return KillProof {
+                proven: false,
+                killed,
+            };
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -391,14 +415,19 @@ mod tests {
     use super::*;
 
     fn task(pid: i32, ppid: i32, start: u64) -> TaskInfo {
-        TaskInfo { pid, ppid, starttime: start, state: b'R' }
+        TaskInfo {
+            pid,
+            ppid,
+            starttime: start,
+            state: b'R',
+        }
     }
 
     #[test]
     fn descendants_follow_ppid_links_and_exclude_root() {
         let snap: Snapshot = [
             (1, task(1, 0, 10)),
-            (100, task(100, 1, 11)), // agent
+            (100, task(100, 1, 11)),   // agent
             (200, task(200, 100, 12)), // criu (agent child)
             (201, task(201, 200, 13)), // criu helper
             (202, task(202, 201, 14)), // helper's child
@@ -408,16 +437,23 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(descendants(&snap, 200), BTreeSet::from([201, 202]));
-        assert!(!descendants(&snap, 200).contains(&300), "restored root is a sibling, not a helper");
+        assert!(
+            !descendants(&snap, 200).contains(&300),
+            "restored root is a sibling, not a helper"
+        );
         assert!(in_tree(&snap, 300, 301));
         assert!(!in_tree(&snap, 300, 200));
     }
 
     #[test]
     fn cgroup_membership_selects_by_v2_path() {
-        let snap: Snapshot = [(10, task(10, 1, 1)), (11, task(11, 1, 2)), (12, task(12, 1, 3))]
-            .into_iter()
-            .collect();
+        let snap: Snapshot = [
+            (10, task(10, 1, 1)),
+            (11, task(11, 1, 2)),
+            (12, task(12, 1, 3)),
+        ]
+        .into_iter()
+        .collect();
         let read = |pid: i32| -> Result<String, std::io::Error> {
             Ok(match pid {
                 10 => "0::/agent/restore-a1\n".to_string(),
@@ -440,14 +476,20 @@ mod tests {
     fn cgroup_membership_fails_closed_on_unreadable_member() {
         let snap: Snapshot = [(10, task(10, 1, 1))].into_iter().collect();
         let read = |_pid: i32| -> Result<String, std::io::Error> {
-            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "nope"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "nope",
+            ))
         };
         assert!(cgroup_members(&snap, Path::new("/x"), Path::new("/"), &read).is_err());
     }
 
     #[test]
     fn cgroup_rel_shapes() {
-        assert_eq!(cgroup_rel(Path::new("/sys/fs/cgroup"), Path::new("/sys/fs/cgroup")), "/");
+        assert_eq!(
+            cgroup_rel(Path::new("/sys/fs/cgroup"), Path::new("/sys/fs/cgroup")),
+            "/"
+        );
         assert_eq!(
             cgroup_rel(Path::new("/sys/fs/cgroup/a/b"), Path::new("/sys/fs/cgroup")),
             "/a/b"
