@@ -19,6 +19,7 @@ mod localtime;
 mod net;
 mod netlink;
 mod pid1;
+mod procfs;
 mod relay;
 mod rmtree;
 mod roots;

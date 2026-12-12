@@ -30,7 +30,6 @@
 //! unconfirmed rather than success. A detached resume watchdog is a
 //! possible future hardening, not present in v1.
 
-use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
@@ -44,6 +43,10 @@ use kiri_proto::{
 
 use super::container::Paths;
 use super::criu::{CommandOutcome, ProbeRunner};
+use super::procfs::{
+    CensusError, ProcError, ProcSource as _, RealProcSource, TaskInfo, census_tree,
+    census_with_retries,
+};
 
 /// What the agent loop knows about one container's processes that the
 /// `/proc` census cannot prove by itself: which pid is the container
@@ -65,15 +68,6 @@ pub struct ContainerView {
     pub all_roots: Vec<i32>,
 }
 
-/// One `/proc` census row.
-#[derive(Debug, Clone, Copy)]
-struct TaskInfo {
-    pid: i32,
-    ppid: i32,
-    starttime: u64,
-    state: u8,
-}
-
 fn sanitize(text: &str, max: usize) -> String {
     let cleaned: String = text
         .chars()
@@ -82,56 +76,18 @@ fn sanitize(text: &str, max: usize) -> String {
     cleaned[..cleaned.floor_char_boundary(max)].to_string()
 }
 
-/// Reads `/proc/<pid>/stat`: ppid (field 4), starttime (field 22),
-/// state (field 3). The comm in parentheses may contain spaces, so
-/// parsing resumes after the last `) `.
-fn proc_stat(pid: i32) -> Option<TaskInfo> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest = text.rsplit_once(") ")?.1;
-    let mut fields = rest.split(' ');
-    let state = fields.next()?.as_bytes().first().copied()?;
-    let ppid: i32 = fields.next()?.parse().ok()?;
-    // Fields 5..=21 are fields.next() x17; starttime is field 22,
-    // i.e. index 19 of the post-comm split (state is index 0).
-    let starttime: u64 = fields.nth(17)?.parse().ok()?;
-    Some(TaskInfo {
-        pid,
-        ppid,
-        starttime,
-        state,
-    })
+/// Classified single-process stat against the real `/proc`. Callers
+/// that need the distinction (vanished vs. uninspectable) use this;
+/// the lossy [`proc_stat`] shim remains for test helpers.
+fn proc_stat_classified(pid: i32) -> Result<TaskInfo, ProcError> {
+    RealProcSource.process_stat(pid)
 }
 
-/// Every descendant of `root` (root included) from one `/proc` scan.
-fn proc_census(root: i32) -> Vec<TaskInfo> {
-    let mut by_pid: HashMap<i32, TaskInfo> = HashMap::new();
-    let Ok(entries) = fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    for entry in entries.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-            continue;
-        };
-        if let Some(info) = proc_stat(pid) {
-            by_pid.insert(pid, info);
-        }
-    }
-    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
-    for info in by_pid.values() {
-        children.entry(info.ppid).or_default().push(info.pid);
-    }
-    let mut out = Vec::new();
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        let Some(info) = by_pid.get(&pid).copied() else {
-            continue;
-        };
-        out.push(info);
-        if let Some(kids) = children.get(&pid) {
-            stack.extend(kids.iter().copied());
-        }
-    }
-    out
+/// Lossy stat shim for test helpers (any failure is `None`). Census
+/// and identity decisions use [`proc_stat_classified`] /
+/// [`census_tree`] instead (M2.15.1: no silent partial census).
+fn proc_stat(pid: i32) -> Option<TaskInfo> {
+    proc_stat_classified(pid).ok()
 }
 
 fn ns_inode(pid: i32, ns: &str) -> Option<u64> {
@@ -409,17 +365,42 @@ pub fn preflight(
         report.detail = "agent has no live container root process".to_string();
         return report;
     };
-    let Some(root) = proc_stat(root_pid) else {
-        report.state = checkpoint_state::NOT_FOUND;
-        report.detail = "container root vanished from /proc".to_string();
-        return report;
+    let root = match proc_stat_classified(root_pid) {
+        Ok(root) => root,
+        Err(ProcError::Vanished) => {
+            report.state = checkpoint_state::NOT_FOUND;
+            report.detail = "container root vanished from /proc".to_string();
+            return report;
+        }
+        Err(e) => {
+            // Present but uninspectable is not "not found": ambiguous
+            // identity must fail closed as an internal preflight error.
+            report.state = checkpoint_state::INTERNAL;
+            report.detail = sanitize(&format!("container root cannot be inspected: {e}"), 512);
+            return report;
+        }
     };
     report.root_pid = root_pid as u32;
     report.root_starttime = root.starttime;
     report.root_ppid = root.ppid.max(0) as u32;
     report.root_state = root.state;
-    let census = proc_census(root_pid);
-    report.tree_count = census.len() as u32;
+    // Running tree: short-lived processes may race the scan, so a
+    // torn first census retries; a census that never completes
+    // consistently is an internal failure, never a partial count.
+    let census = match census_with_retries(root_pid, &RealProcSource, 3) {
+        Ok(c) => c,
+        Err(CensusError::RootMissing) => {
+            report.state = checkpoint_state::NOT_FOUND;
+            report.detail = "container root vanished from /proc census".to_string();
+            return report;
+        }
+        Err(e) => {
+            report.state = checkpoint_state::INTERNAL;
+            report.detail = sanitize(&format!("process census incomplete: {e}"), 512);
+            return report;
+        }
+    };
+    report.tree_count = census.process_count() as u32;
     report.ns_codes = ns_codes(root_pid, &view.all_roots);
     let mut mount_flags = classify_mounts(root_pid, engine_id);
     let upper = paths.containers.join(engine_id).join("upper");
@@ -501,18 +482,21 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 /// is verified present with its identity unchanged and no census task
 /// remains in `T`/`t`. Returns (resumed, census_count, missing_count).
 fn ensure_resumed(root_pid: i32, root_starttime: u64) -> (bool, u32, u32) {
-    let census = proc_census(root_pid);
-    if census.is_empty() {
-        return (false, 0, 0);
-    }
+    // Fail closed: an incomplete census is never treated as the tree.
+    let census = match census_tree(root_pid, &RealProcSource) {
+        Ok(c) => c,
+        Err(_) => return (false, 0, 0),
+    };
+    let census_tasks: Vec<TaskInfo> = census.processes.values().copied().collect();
     let root_ok = census
-        .iter()
+        .processes
+        .values()
         .any(|t| t.pid == root_pid && t.starttime == root_starttime);
     if !root_ok {
         // The pinned root is gone or replaced: never signal by pid alone.
-        return (false, census.len() as u32, 1);
+        return (false, census.process_count() as u32, 1);
     }
-    for task in &census {
+    for task in &census_tasks {
         if task.state == b'T' || task.state == b't' {
             // Re-verify identity immediately before the signal.
             let Some(now) = proc_stat(task.pid) else {
@@ -528,25 +512,31 @@ fn ensure_resumed(root_pid: i32, root_starttime: u64) -> (bool, u32, u32) {
             }
         }
     }
-    let known: std::collections::HashSet<i32> = census.iter().map(|t| t.pid).collect();
+    let known: std::collections::HashSet<i32> = census.processes.keys().copied().collect();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let now_census = proc_census(root_pid);
-        let root_now = now_census
-            .iter()
-            .find(|t| t.pid == root_pid && t.starttime == root_starttime);
-        let root_running = root_now.is_some_and(|t| t.state != b'T' && t.state != b't');
-        let any_stopped = now_census
-            .iter()
-            .any(|t| t.state == b'T' || t.state == b't');
-        if root_running && !any_stopped {
-            let present: std::collections::HashSet<i32> =
-                now_census.iter().map(|t| t.pid).collect();
-            let missing = known.difference(&present).count() as u32;
-            return (true, census.len() as u32, missing);
+        // A failed verification census is not success: keep polling
+        // (transient scans of a resuming tree may tear) until the
+        // deadline, then fail closed.
+        if let Ok(now_census) = census_tree(root_pid, &RealProcSource) {
+            let root_now = now_census
+                .processes
+                .values()
+                .find(|t| t.pid == root_pid && t.starttime == root_starttime);
+            let root_running = root_now.is_some_and(|t| t.state != b'T' && t.state != b't');
+            let any_stopped = now_census
+                .processes
+                .values()
+                .any(|t| t.state == b'T' || t.state == b't');
+            if root_running && !any_stopped {
+                let present: std::collections::HashSet<i32> =
+                    now_census.processes.keys().copied().collect();
+                let missing = known.difference(&present).count() as u32;
+                return (true, census.process_count() as u32, missing);
+            }
         }
         if Instant::now() >= deadline {
-            return (false, census.len() as u32, 0);
+            return (false, census.process_count() as u32, 0);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -650,16 +640,27 @@ pub fn capture<R: ProbeRunner>(
     };
 
     // Identity pin: the exact process the host froze eligibility for.
-    let identity_ok = view.root_pid == Some(expect_pid)
-        && view.exec_count == 0
-        && proc_stat(expect_pid).is_some_and(|t| {
-            t.starttime == expect_starttime && t.ppid == std::process::id() as i32
-        });
+    // Classified: a vanished root proves nothing was stopped by us
+    // (resumed=true), but an uninspectable root cannot be proven
+    // unstopped either (resumed=false, fatal downstream).
+    let (identity_ok, root_stat) = match proc_stat_classified(expect_pid) {
+        Ok(t) => (
+            view.root_pid == Some(expect_pid)
+                && view.exec_count == 0
+                && t.starttime == expect_starttime
+                && t.ppid == std::process::id() as i32,
+            Ok(t),
+        ),
+        Err(e) => (false, Err(e)),
+    };
     if !identity_ok {
         // Nothing was stopped by us; resumed stays true unless the tree
-        // is currently stopped for another reason we cannot explain.
-        if let Some(t) = proc_stat(expect_pid) {
-            report.resumed = t.state != b'T' && t.state != b't';
+        // is currently stopped (or cannot be inspected) for another
+        // reason we cannot explain.
+        match &root_stat {
+            Ok(t) => report.resumed = t.state != b'T' && t.state != b't',
+            Err(ProcError::Vanished) => report.resumed = true,
+            Err(_) => report.resumed = false,
         }
         return fail(
             &mut report,
@@ -1170,8 +1171,12 @@ mod tests {
             .unwrap();
         let root_pid = root_child.id() as i32;
         std::thread::sleep(Duration::from_millis(150));
-        let census = proc_census(root_pid);
-        assert!(census.len() >= 2, "fake tree needs a child: {census:?}");
+        let census = census_with_retries(root_pid, &RealProcSource, 5)
+            .expect("fake tree census must complete");
+        assert!(
+            census.process_count() >= 2,
+            "fake tree needs a child: {census:?}"
+        );
         let starttime = proc_stat(root_pid).unwrap().starttime;
         let view = ContainerView {
             root_pid: Some(root_pid),
@@ -1189,7 +1194,7 @@ mod tests {
             },
             run_etc,
             engine_id: "c1".to_string(),
-            children: census.iter().map(|t| t.pid).collect(),
+            children: census.processes.keys().copied().collect(),
         };
         // The sh child handle must not be waited twice; forget it (the
         // Drop impl reaps by pid).
