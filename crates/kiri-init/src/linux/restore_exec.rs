@@ -1387,6 +1387,19 @@ fn check_status_fields_deferred(
         .find_map(|l| l.strip_prefix("Seccomp:"))
         .and_then(|v| v.trim().parse().ok())
         .or(filled.sec_seccomp_mode);
+    // Supplementary groups are applied in the same late stage
+    // (VM-observed both present and absent at post-restore).
+    filled.sec_groups = Some(
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix("Groups:"))
+            .map(|v| {
+                v.split_whitespace()
+                    .filter_map(|g| g.parse().ok())
+                    .collect::<Vec<u32>>()
+            })
+            .unwrap_or_default(),
+    );
     filled.sec_seccomp_filters = status
         .lines()
         .find_map(|l| l.strip_prefix("Seccomp_filters:"))
