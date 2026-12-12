@@ -597,7 +597,7 @@ pub fn prepare_checkpoint_restore(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::daemon::cri::checkpoint::*;
     use crate::daemon::cri::checkpoint_registry::StagedPublication;
@@ -649,7 +649,7 @@ mod tests {
         }
     }
 
-    fn base_v1(id: &str) -> CheckpointManifest {
+    pub(crate) fn base_v1(id: &str) -> CheckpointManifest {
         let layer = format!("sha256:{}", "d".repeat(64));
         CheckpointManifest {
             format_version: FORMAT_VERSION_V1,
@@ -725,7 +725,7 @@ mod tests {
         }
     }
 
-    fn eligible_v2(id: &str) -> CheckpointManifestV2 {
+    pub(crate) fn eligible_v2(id: &str) -> CheckpointManifestV2 {
         let v1 = base_v1(id);
         let mut m = CheckpointManifestV2 {
             format_version: FORMAT_VERSION_V2,
@@ -840,7 +840,7 @@ mod tests {
         m
     }
 
-    fn fill(staged: &StagedPublication) {
+    pub(crate) fn fill(staged: &StagedPublication) {
         staged.write_payload("rootfs/upper.tar", UPPER).unwrap();
         staged.write_payload("external/etc-hostname", HOSTNAME).unwrap();
         staged.write_payload("external/etc-hosts", HOSTS).unwrap();
@@ -849,7 +849,7 @@ mod tests {
         fs::write(criu.join("core-1.img"), CRIU_IMG).unwrap();
     }
 
-    fn open_registry(name: &str) -> (PathBuf, Arc<CheckpointRegistry>) {
+    pub(crate) fn open_registry(name: &str) -> (PathBuf, Arc<CheckpointRegistry>) {
         let root = std::env::temp_dir().join(format!("kiri-m219-prepare-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
@@ -858,7 +858,7 @@ mod tests {
         (root, registry)
     }
 
-    fn publish_v2(registry: &Arc<CheckpointRegistry>, id: &str, m: CheckpointManifestV2) {
+    pub(crate) fn publish_v2(registry: &Arc<CheckpointRegistry>, id: &str, m: CheckpointManifestV2) {
         let staged = registry.begin_publication(id).unwrap();
         fill(&staged);
         staged.commit(ParsedManifest::V2(m)).unwrap();

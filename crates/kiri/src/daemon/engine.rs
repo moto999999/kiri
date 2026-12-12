@@ -3097,8 +3097,9 @@ pub struct Engine {
     checkpoint_registry: Arc<super::cri::checkpoint_registry::CheckpointRegistry>,
     /// Whether the privileged checkpoint-restore administrative API is
     /// enabled (M2.21). Parsed once at boot from
-    /// `KIRI_CHECKPOINT_RESTORE`; disabled by default.
-    checkpoint_restore_enabled: bool,
+    /// `KIRI_CHECKPOINT_RESTORE`; disabled by default. An atomic
+    /// only so tests can flip it per engine (the `#[cfg(test)]` seam).
+    checkpoint_restore_enabled: std::sync::atomic::AtomicBool,
 }
 
 /// Whether checkpoint restore is enabled for this daemon process:
@@ -3317,7 +3318,7 @@ impl Engine {
             uplink: Mutex::new(serde_json::Value::Null),
             volume_sizes_cache,
             checkpoint_registry,
-            checkpoint_restore_enabled: checkpoint_restore_enabled(),
+            checkpoint_restore_enabled: std::sync::atomic::AtomicBool::new(checkpoint_restore_enabled()),
         });
         let _ = engine.me.set(Arc::downgrade(&engine));
         engine.start_syncer();
@@ -5121,7 +5122,16 @@ impl Engine {
     /// Whether the checkpoint-restore administrative API is enabled
     /// in this daemon process (M2.21; parsed once at boot).
     pub fn checkpoint_restore_enabled(&self) -> bool {
+        self.checkpoint_restore_enabled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Test seam: flips the parsed-at-boot restore gate for one
+    /// engine (the env var is process-global; tests must not race
+    /// on it). Never compiled into production builds.
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_restore_enabled_for_test(&self, enabled: bool) {
         self.checkpoint_restore_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The shared checkpoint artifact registry (M2.21).
