@@ -2374,7 +2374,7 @@ mod tests {
         let guest = std::thread::spawn(move || {
             let mut frame = Vec::new();
             let mut out = Vec::new();
-            let mut pong = |peer_file: &mut File, out: &mut Vec<u8>, id: u64| {
+            let pong = |peer_file: &mut File, out: &mut Vec<u8>, id: u64| {
                 out.clear();
                 Msg::Pong(0).encode(out);
                 kiri_proto::stamp_request_id(out, id);

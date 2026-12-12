@@ -54,12 +54,19 @@
 //! `.lock` serialises them across processes sharing one Store root
 //! (Kiri's image Store already assumes multiple processes can open
 //! one root — its index lock file is the precedent). Read/use leases
-//! are in-process RAII ([`ArtifactLease`]): deletion refuses a
-//! leased artifact, and a lease cannot survive a daemon restart, so
-//! a stale lease never blocks deletion forever. Cross-process
-//! readers that already opened payloads keep working through an
-//! unpublish rename (POSIX open-file semantics); that rename — not
-//! the recursive removal — is the visibility transition.
+//! are in-process RAII ([`ArtifactLease`]) whose counts are keyed by
+//! the canonical registry root in a process-global table (M2.22):
+//! every instance opened over the same root in this process — the
+//! Engine's shared registry, a capture call's fresh instance — shares
+//! one lease table, so a lease taken through any instance refuses
+//! deletion through every other. (Before M2.22 the table was
+//! per-instance and a second instance could delete under a live
+//! lease; the `.lock` flock never covered lease lifetime, only each
+//! delete's own critical section.) A lease still cannot survive a
+//! daemon restart, so a stale lease never blocks deletion forever.
+//! Cross-process readers that already opened payloads keep working
+//! through an unpublish rename (POSIX open-file semantics); that
+//! rename — not the recursive removal — is the visibility transition.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -319,9 +326,35 @@ impl CommitReceipt {
 
 // ---- RAII lease --------------------------------------------------------------
 
+/// Process-global lease tables, keyed by canonical registry root
+/// (M2.22 §9). Every `CheckpointRegistry` opened over the same root
+/// in this process shares the table for that root; different roots
+/// never share counts. An entry is kept for the process lifetime
+/// (one Store root in a daemon; test roots are unique), even at
+/// count zero — removing it would race a concurrent opener handing
+/// out a second table for the same root.
+static LEASE_TABLES: std::sync::LazyLock<
+    Mutex<HashMap<PathBuf, Arc<Mutex<HashMap<String, usize>>>>>,
+> = std::sync::LazyLock::new(Mutex::default);
+
+fn shared_lease_table(root: &Path) -> Arc<Mutex<HashMap<String, usize>>> {
+    // Canonicalize so alternate spellings (symlinked or `..`-bearing
+    // paths) of one root share a table. The layout exists by the time
+    // this runs, so canonicalize should succeed; fall back to the
+    // path as given rather than failing construction.
+    let key = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut tables = LEASE_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    tables
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+        .clone()
+}
+
 /// A read/use lease on one committed artifact. While any lease is
 /// held, [`CheckpointRegistry::delete`] refuses that id with
-/// [`RegistryError::Leased`]. Released exactly once on drop — every
+/// [`RegistryError::Leased`] — through any registry instance over the
+/// same root in this process (the lease table is keyed by root, see
+/// [`shared_lease_table`]). Released exactly once on drop — every
 /// error/cancellation path included — and incapable of surviving a
 /// daemon restart (the table is in-memory), so a stale lease never
 /// blocks deletion forever.
@@ -364,6 +397,8 @@ pub struct CheckpointRegistry {
     /// that order, and never held across payload *writing* (staging
     /// I/O happens on the caller's `StagedPublication`).
     mutex: Mutex<()>,
+    /// Lease counts for this root, shared process-wide across every
+    /// instance over the same root (see [`shared_lease_table`]).
     leases: Arc<Mutex<HashMap<String, usize>>>,
     ops: Arc<dyn RegistryFsOps>,
 }
@@ -401,7 +436,7 @@ impl CheckpointRegistry {
         root: PathBuf,
         ops: Arc<dyn RegistryFsOps>,
     ) -> Result<Self, RegistryError> {
-        let registry = CheckpointRegistry {
+        let mut registry = CheckpointRegistry {
             staging_root: root.join(STAGING_DIR),
             deleting_root: root.join(DELETING_DIR),
             lock_file: root.join(LOCK_FILE_NAME),
@@ -411,6 +446,9 @@ impl CheckpointRegistry {
             ops,
         };
         registry.ensure_layout()?;
+        // Now the root exists and canonicalizes: adopt the shared
+        // per-root lease table (M2.22), replacing the placeholder.
+        registry.leases = shared_lease_table(&registry.root.clone());
         Ok(registry)
     }
 
@@ -642,8 +680,28 @@ impl CheckpointRegistry {
 
     /// Acquires a read/use lease on a committed, fully validated
     /// checkpoint. The lease is RAII: drop releases it on every path.
+    /// The count is registered under the registry decision lock (the
+    /// same lock [`delete`](Self::delete) checks it under) after
+    /// re-confirming the artifact is still committed, so a delete
+    /// racing this acquisition either wins first (this lease then
+    /// fails `NotFound`) or sees the incremented count and refuses —
+    /// never both a granted lease and a deleted tree. Lock order is
+    /// registry lock before lease table everywhere.
     pub fn acquire_lease(&self, checkpoint_id: &str) -> Result<ArtifactLease, RegistryError> {
         self.read(checkpoint_id)?;
+        let _lock = self.lock_registry()?;
+        let path = self.root.join(checkpoint_id);
+        match path.symlink_metadata() {
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Err(corrupt(format!("{checkpoint_id}: not a plain directory")));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(RegistryError::NotFound(checkpoint_id.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         *leases.entry(checkpoint_id.to_string()).or_insert(0) += 1;
         Ok(ArtifactLease {
@@ -2247,6 +2305,72 @@ mod tests {
             registry.delete("ckpt-leased"),
             Err(RegistryError::NotFound(_))
         ));
+        cleanup(&root);
+    }
+
+    /// M2.22 §9 regression: a lease taken through one registry instance
+    /// must block deletion through another instance over the same root
+    /// (capture opens a fresh registry per call; the Engine holds its
+    /// own shared one). Lease counts are keyed by the store root, not
+    /// by instance.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lease_through_one_instance_blocks_deletion_through_another() {
+        let (root, registry_a) = open_registry("leases-xinst");
+        publish(&registry_a, "ckpt-xinst");
+        let registry_b = Arc::new(
+            CheckpointRegistry::open_at(registry_a.root().to_path_buf()).unwrap(),
+        );
+        // Lease through A, delete through B: refused, and B sees the count.
+        let lease_a = registry_a.acquire_lease("ckpt-xinst").unwrap();
+        assert_eq!(registry_b.lease_count("ckpt-xinst"), 1);
+        assert!(matches!(
+            registry_b.delete("ckpt-xinst"),
+            Err(RegistryError::Leased(_))
+        ));
+        assert_eq!(registry_b.list().unwrap().valid_ids(), ["ckpt-xinst"]);
+        drop(lease_a);
+        // Lease through B, delete through A: refused the other way too.
+        let lease_b = registry_b.acquire_lease("ckpt-xinst").unwrap();
+        assert_eq!(registry_a.lease_count("ckpt-xinst"), 1);
+        assert!(matches!(
+            registry_a.delete("ckpt-xinst"),
+            Err(RegistryError::Leased(_))
+        ));
+        drop(lease_b);
+        assert_eq!(registry_a.lease_count("ckpt-xinst"), 0);
+        registry_b.delete("ckpt-xinst").unwrap();
+        assert!(registry_a.list().unwrap().valid.is_empty());
+        cleanup(&root);
+    }
+
+    /// Concurrent cross-instance delete attempts while a lease is held
+    /// all refuse; the artifact stays valid until the lease is dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_cross_instance_deletes_all_refuse_while_leased() {
+        let (root, registry_a) = open_registry("leases-xconc");
+        publish(&registry_a, "ckpt-xconc");
+        let registry_b = Arc::new(
+            CheckpointRegistry::open_at(registry_a.root().to_path_buf()).unwrap(),
+        );
+        let _lease = registry_a.acquire_lease("ckpt-xconc").unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = registry_b.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..5 {
+                    assert!(matches!(
+                        b.delete("ckpt-xconc"),
+                        Err(RegistryError::Leased(_))
+                    ));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(registry_b.list().unwrap().valid_ids(), ["ckpt-xconc"]);
         cleanup(&root);
     }
 
