@@ -35,7 +35,8 @@ judge_agent_die() {
   gpid=$(python3 - "$gres" <<'PY' 2>/dev/null || echo ""
 import json,sys
 for ln in open(sys.argv[1]):
-    o=json.loads(ln)
+    try: o=json.loads(ln)
+    except Exception: continue
     if o.get("event")=="HELLO_GUARDIAN":
         print(o.get("pid")); break
 PY
@@ -49,7 +50,10 @@ import json,sys,re
 name,gres,alog,statef,mode,outp=sys.argv[1:7]
 events=[]
 try:
-    events=[json.loads(x) for x in open(gres)]
+    events=[]
+    for x in open(gres):
+        try: events.append(json.loads(x))
+        except Exception: continue  # FASTSTOP text lines share the file
 except Exception as e:
     print(f"JUDGE {name} no guardian result: {e}"); sys.exit(1)
 rec=[e for e in events if e.get("event")=="RECOVERY_DONE"]
