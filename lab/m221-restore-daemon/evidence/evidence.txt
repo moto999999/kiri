@@ -1,0 +1,27 @@
+P0 ckpt=ckpt-ed4792692275543f1bd6 src=e735a3ff293e8fb81d296191ba2964f4815e8be5e68a65f24bc051190ada4be0 pre_state=20 art_before=45cb13f41ea0aecd5594dd140c5017d63a093342ce555713a2660506e0f82455
+P1 disabled-gate http=403 body={"message":"checkpoint restore is disabled on this daemon (enable with KIRI_CHECKPOINT_RESTORE=1 and restart Kiri)"}
+P2 http=201 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"84acafd6ad37631689b217c5dc3e076c27fe822085d11cf93cf60cca837e6402","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-restored","Restored":true,"Status":"running"}
+P2 newid=84acafd6ad37631689b217c5dc3e076c27fe822085d11cf93cf60cca837e6402 newpid=14297 agent=14269 ppid=14269
+P3 restored upper state=30 pre=20
+P4 exec http=409 body={"message":"exec into restored container 21031e7389cb is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"}
+P4 normal exec http=201
+P6 wait body={"Error":null,"StatusCode":137} kill_http=204
+P8 retry http=201 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"84acafd6ad37631689b217c5dc3e076c27fe822085d11cf93cf60cca837e6402","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-restored","Restored":true,"Status":"exited"}
+P9 dup-name http=409 body={"message":"checkpoint restore failed (checkpoint_restore_name_conflict): Conflict. The container name \"/m221-restored\" is already in use by container \"84acafd6ad37631689b217c5dc3e076c27fe822085d11cf93cf60cca837e6402\". You have to remove (or rename) that container to be able to reuse that name."}
+P11 restore#3 http=201 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"afc6d6864893fe46d2e4e848af91f0aec35179cecb836c41e668723c4453b471","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-restored3","Restored":true,"Status":"running"}
+P11 after daemon restart restored3 state=exited
+P12 after daemon restart polrestored state=running (fresh start from Spec, not checkpoint resumption)
+P13 ineligible http=409 body={"message":"checkpoint restore failed (checkpoint_restore_ineligible): checkpoint is not restore-eligible (unsupported_network_mode)"}
+artifact hash before failure-injection phases: 45cb13f41ea0aecd5594dd140c5017d63a093342ce555713a2660506e0f82455 (before=45cb13f41ea0aecd5594dd140c5017d63a093342ce555713a2660506e0f82455)
+baseline workloads after source cleanup: 0
+P14 attempt1 http=201 intent_phase=published inspect=exited workloads=2 agent_killed=14855 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"92e6428faba4d3a0fdab8eda974c8da9b4bbe34a85cb28114ca632aceff10e80","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-ak1","Restored":true,"Status":"running"}
+P14 attempt2 http=201 intent_phase=published inspect=exited workloads=2 agent_killed=15177 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"a764688d8c1dcb98ad23bee79746466b5d634e710e91ad77bd1a54e068f635ce","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-ak2","Restored":true,"Status":"running"}
+P14 attempt3 http=201 intent_phase=published inspect=exited workloads=2 agent_killed=15329 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"daa285690511f222e15236a9d5e3ca82e4be4ff0eeae5908eaf5d2dc292fce79","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-ak3","Restored":true,"Status":"running"}
+P15 attempt1 http=500 guardian=15504 intent_phase=degraded body={"message":"checkpoint restore failed (restore_execution_failed): agent restore failed (stage 12) (container 38bae5d824a5) [cleanup degraded: resources retained for reconciliation]"}
+P15 attempt1 workloads_after=0
+P16 daemon=15430 http=201 (curl client of a killed daemon)
+P16 after 3s guardian=none agent=none workloads=0
+P16 after daemon restart intent_phase=published inspect_m221-dd=exited workloads=0
+P16 token retry http=201 body={"CheckpointId":"ckpt-ed4792692275543f1bd6","Degraded":false,"Id":"93d71df30c6cb48eb795e40d001a54c1589bdfa47c509fbd5a85a98765783023","Limitations":["exec into a restored container is not supported yet: original seccomp profile cannot be reconstructed exactly from the checkpoint artifact"],"Name":"m221-dd","Restored":true,"Status":"exited"}
+P17 art_before=45cb13f41ea0aecd5594dd140c5017d63a093342ce555713a2660506e0f82455 art_after=45cb13f41ea0aecd5594dd140c5017d63a093342ce555713a2660506e0f82455
+P17 corrupt http=400 body={"message":"checkpoint restore failed (checkpoint_restore_corrupt): checkpoint artifact failed validation"}

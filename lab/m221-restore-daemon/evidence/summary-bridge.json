@@ -1,0 +1,13 @@
+{
+ "checkpoint_id": "ckpt-c65101f54ef68226661a",
+ "eligible": false,
+ "engine_container_id": "b84860f960c85d2e13af62121dab9ac07b5606ac7e57cbd340bd4df619fc00ba",
+ "hashes_ok": true,
+ "layers": [
+  "sha256:b8a0be017687db8af7a7a22b2819b90e9aa2176c48fbd23a5f4e9d231346a9bb"
+ ],
+ "reasons": [
+  "unsupported_network_mode",
+  "unknown_network_shape"
+ ]
+}

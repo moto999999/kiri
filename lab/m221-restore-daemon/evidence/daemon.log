@@ -1,0 +1,186 @@
+2026-12-12T20:36:27.776Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:36:27.779Z INFO  AppArmor: containers run under the kiri-default profile ms=3
+2026-12-12T20:36:27.779Z INFO  image mirror for builds port=47391
+2026-12-12T20:36:27.780Z INFO  engine ready version=0.0.0 ms=8 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:36:27.780Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:36:27.780Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:36:27.789Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:36:27.789Z INFO  CRI streaming server ready bind=http://127.0.0.1:44821
+2026-12-12T20:36:28.918Z INFO  image import id=ad0545f18c3d name=m221counter:v1
+2026-12-12T20:36:28.940Z INFO  VM booted ms=12 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:36:29.090Z INFO  container create id=e735a3ff293e name=m221-src image=m221counter:v1
+2026-12-12T20:36:29.113Z INFO  container start id=e735a3ff293e name=m221-src image=m221counter:v1
+2026-12-12T20:36:33.294Z INFO  CRI container checkpoint captured checkpoint_id=ckpt-ed4792692275543f1bd6 engine_container_id=e735a3ff293e8fb81d296191ba2964f4815e8be5e68a65f24bc051190ada4be0 criu_files=36 criu_bytes=138879
+2026-12-12T20:36:33.392Z INFO  engine shutting down signal=15
+2026-12-12T20:36:33.392Z INFO  CRI server stopped
+2026-12-12T20:36:33.392Z INFO  VM stopping for shutdown
+2026-12-12T20:36:35.415Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:36:35.415Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:36:35.415Z INFO  image mirror for builds port=47391
+2026-12-12T20:36:35.415Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:36:35.415Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:36:35.415Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:36:35.422Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:36:35.422Z INFO  CRI streaming server ready bind=http://127.0.0.1:37619
+2026-12-12T20:36:36.414Z WARN  request failed method=POST path=/kiri/checkpoints/ckpt-ed4792692275543f1bd6/restore status=403
+2026-12-12T20:36:36.422Z INFO  engine shutting down signal=15
+2026-12-12T20:36:36.422Z INFO  CRI server stopped
+2026-12-12T20:36:36.422Z INFO  VM stopping for shutdown
+2026-12-12T20:36:38.445Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:36:38.445Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:36:38.445Z INFO  image mirror for builds port=47391
+2026-12-12T20:36:38.445Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:36:38.446Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:36:38.446Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:36:38.447Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:36:38.447Z INFO  CRI streaming server ready bind=http://127.0.0.1:41937
+2026-12-12T20:36:40.463Z INFO  VM booted ms=18 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:36:40.489Z INFO  container create id=84acafd6ad37 name=m221-restored image=m221counter:v1
+2026-12-12T20:36:40.690Z INFO  container start id=84acafd6ad37 name=m221-restored image=m221counter:v1
+2026-12-12T20:36:43.852Z INFO  container create id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:44.072Z INFO  container start id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:44.117Z WARN  request failed method=POST path=/containers/21031e7389cb1d5ebcc48753ba38a67d38d3af32010a78b9c1f203e8aaa7edfc/exec status=409
+2026-12-12T20:36:44.124Z INFO  container create id=3158e52498b6 name=m221-normal image=m221counter:v1
+2026-12-12T20:36:44.141Z INFO  container start id=3158e52498b6 name=m221-normal image=m221counter:v1
+2026-12-12T20:36:47.331Z WARN  container exited id=3158e52498b6 name=m221-normal image=m221counter:v1 exit_code=137
+2026-12-12T20:36:47.331Z INFO  container destroy id=3158e52498b6 name=m221-normal image=m221counter:v1
+2026-12-12T20:36:47.336Z INFO  container kill id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:52.337Z WARN  container exited id=21031e7389cb name=m221-restored2 image=m221counter:v1 exit_code=137
+2026-12-12T20:36:52.337Z INFO  container stop id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:52.359Z INFO  container start id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:55.381Z INFO  container kill id=84acafd6ad37 name=m221-restored image=m221counter:v1
+2026-12-12T20:36:55.382Z WARN  container exited id=84acafd6ad37 name=m221-restored image=m221counter:v1 exit_code=137
+2026-12-12T20:36:55.404Z WARN  container exited id=21031e7389cb name=m221-restored2 image=m221counter:v1 exit_code=137
+2026-12-12T20:36:55.404Z INFO  container destroy id=21031e7389cb name=m221-restored2 image=m221counter:v1
+2026-12-12T20:36:55.466Z WARN  request failed method=POST path=/kiri/checkpoints/ckpt-ed4792692275543f1bd6/restore status=409
+2026-12-12T20:36:55.488Z INFO  container create id=afc6d6864893 name=m221-restored3 image=m221counter:v1
+2026-12-12T20:36:55.610Z ERROR checkpoint restore execute call failed; reconciling via agent facts container=afc6d6864893 error_kind=Other error=expected RestoreExecuteReport, got Stats(Stats { uptime_ns: 84655818667, mem_total_kib: 4009156, mem_available_kib: 3531396, agent_rss_kib: 4812, mem_used_kib: 6884, mem_stall: 0, oom_kills: 0, mem_balloon_kib: None, mem_committed_kib: Some(341540) })
+2026-12-12T20:36:55.681Z WARN  checkpoint restore facts reconciliation query failed container=afc6d6864893 attempt=0 error=expected CheckpointFactsReport, got RestoreExecute(RestoreExecuteReportOwned { ok: true, error_code: "", stage: 17, detail: "adopted", degraded: false, attempt_id: "attempt-aaa7004d2b5b71d8bb03491b", checkpoint_id: "ckpt-ed4792692275543f1bd6", new_container_id: "afc6d6864893fe46d2e4e848af91f0aec35179cecb836c41e668723c4453b471", root_pid: 14577, root_starttime: 8462, criu_pid: 14574, criu_exit_code: 0, helpers_killed: 0, criu_success: true })
+2026-12-12T20:36:55.935Z INFO  container start id=afc6d6864893 name=m221-restored3 image=m221counter:v1
+2026-12-12T20:36:55.955Z INFO  engine shutting down signal=15
+2026-12-12T20:36:55.955Z INFO  CRI server stopped
+2026-12-12T20:36:55.955Z INFO  VM stopping for shutdown
+2026-12-12T20:36:56.970Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:36:56.970Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:36:56.970Z INFO  image mirror for builds port=47391
+2026-12-12T20:36:56.971Z INFO  engine ready version=0.0.0 ms=5 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:36:56.971Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:36:56.971Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:36:56.973Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:36:56.973Z INFO  CRI streaming server ready bind=http://127.0.0.1:36701
+2026-12-12T20:37:00.002Z INFO  VM booted ms=15 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:00.016Z INFO  container start id=afc6d6864893 name=m221-restored3 image=m221counter:v1
+2026-12-12T20:37:02.037Z INFO  container kill id=afc6d6864893 name=m221-restored3 image=m221counter:v1
+2026-12-12T20:37:02.038Z WARN  container exited id=afc6d6864893 name=m221-restored3 image=m221counter:v1 exit_code=137
+2026-12-12T20:37:02.042Z INFO  container destroy id=afc6d6864893 name=m221-restored3 image=m221counter:v1
+2026-12-12T20:37:02.048Z INFO  container create id=fea18595f576 name=m221-always image=m221counter:v1
+2026-12-12T20:37:02.066Z INFO  container start id=fea18595f576 name=m221-always image=m221counter:v1
+2026-12-12T20:37:05.234Z INFO  CRI container checkpoint captured checkpoint_id=ckpt-f83507cf6921acd82ea6 engine_container_id=fea18595f576ee39719c10524139f25c352c4f01e67d7443e566fd0f40c9cb8c criu_files=36 criu_bytes=138895
+2026-12-12T20:37:05.285Z INFO  container create id=c265cd15ba16 name=m221-polrestored image=m221counter:v1
+2026-12-12T20:37:05.485Z INFO  container start id=c265cd15ba16 name=m221-polrestored image=m221counter:v1
+2026-12-12T20:37:05.502Z INFO  engine shutting down signal=15
+2026-12-12T20:37:05.502Z INFO  CRI server stopped
+2026-12-12T20:37:05.502Z INFO  VM stopping for shutdown
+2026-12-12T20:37:06.518Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:06.518Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:06.518Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:06.534Z INFO  VM booted ms=16 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:06.544Z INFO  container start id=c265cd15ba16 name=m221-polrestored image=m221counter:v1
+2026-12-12T20:37:06.546Z INFO  container start id=fea18595f576 name=m221-always image=m221counter:v1
+2026-12-12T20:37:06.546Z INFO  engine ready version=0.0.0 ms=33 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:06.547Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:06.547Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:06.549Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:06.550Z INFO  CRI streaming server ready bind=http://127.0.0.1:33467
+2026-12-12T20:37:08.557Z INFO  container kill id=c265cd15ba16 name=m221-polrestored image=m221counter:v1
+2026-12-12T20:37:08.557Z WARN  container exited id=c265cd15ba16 name=m221-polrestored image=m221counter:v1 exit_code=137
+2026-12-12T20:37:08.560Z INFO  container destroy id=c265cd15ba16 name=m221-polrestored image=m221counter:v1
+2026-12-12T20:37:08.568Z INFO  container create id=b84860f960c8 name=m221-bridge image=m221counter:v1
+2026-12-12T20:37:08.626Z INFO  container start id=b84860f960c8 name=m221-bridge image=m221counter:v1
+2026-12-12T20:37:11.806Z INFO  CRI container checkpoint captured checkpoint_id=ckpt-c65101f54ef68226661a engine_container_id=b84860f960c85d2e13af62121dab9ac07b5606ac7e57cbd340bd4df619fc00ba criu_files=36 criu_bytes=131355
+2026-12-12T20:37:11.844Z WARN  request failed method=POST path=/kiri/checkpoints/ckpt-c65101f54ef68226661a/restore status=409
+2026-12-12T20:37:11.848Z WARN  container exited id=b84860f960c8 name=m221-bridge image=m221counter:v1 exit_code=137
+2026-12-12T20:37:11.849Z INFO  container destroy id=b84860f960c8 name=m221-bridge image=m221counter:v1
+2026-12-12T20:37:11.858Z INFO  container destroy id=e735a3ff293e name=m221-src image=m221counter:v1
+2026-12-12T20:37:11.864Z WARN  container exited id=fea18595f576 name=m221-always image=m221counter:v1 exit_code=137
+2026-12-12T20:37:11.864Z INFO  container destroy id=fea18595f576 name=m221-always image=m221counter:v1
+2026-12-12T20:37:12.897Z INFO  container create id=92e6428faba4 name=m221-ak1 image=m221counter:v1
+2026-12-12T20:37:13.080Z INFO  container start id=92e6428faba4 name=m221-ak1 image=m221counter:v1
+2026-12-12T20:37:13.185Z ERROR the VM stopped unexpectedly console=/var/lib/kiri-lab-home/.kiri/logs/guest-console.log
+2026-12-12T20:37:13.220Z INFO  engine shutting down signal=15
+2026-12-12T20:37:13.220Z INFO  CRI server stopped
+2026-12-12T20:37:13.220Z INFO  VM stopping for shutdown
+2026-12-12T20:37:15.243Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:15.243Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:15.243Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:15.243Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:15.243Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:15.244Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:15.245Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:15.245Z INFO  CRI streaming server ready bind=http://127.0.0.1:41687
+2026-12-12T20:37:17.258Z INFO  container destroy id=92e6428faba4 name=m221-ak1 image=m221counter:v1
+2026-12-12T20:37:17.259Z WARN  removing container log failed dir=/var/lib/kiri/containers/92e6428faba4d3a0fdab8eda974c8da9b4bbe34a85cb28114ca632aceff10e80 error=Device or resource busy (os error 16)
+2026-12-12T20:37:17.276Z INFO  VM booted ms=13 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:17.295Z INFO  container create id=a764688d8c1d name=m221-ak2 image=m221counter:v1
+2026-12-12T20:37:17.498Z INFO  container start id=a764688d8c1d name=m221-ak2 image=m221counter:v1
+2026-12-12T20:37:17.678Z ERROR the VM stopped unexpectedly console=/var/lib/kiri-lab-home/.kiri/logs/guest-console.log
+2026-12-12T20:37:17.709Z INFO  engine shutting down signal=15
+2026-12-12T20:37:17.709Z INFO  CRI server stopped
+2026-12-12T20:37:17.709Z INFO  VM stopping for shutdown
+2026-12-12T20:37:19.732Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:19.732Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:19.732Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:19.732Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:19.733Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:19.733Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:19.734Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:19.734Z INFO  CRI streaming server ready bind=http://127.0.0.1:32789
+2026-12-12T20:37:21.748Z INFO  container destroy id=a764688d8c1d name=m221-ak2 image=m221counter:v1
+2026-12-12T20:37:21.749Z WARN  removing container log failed dir=/var/lib/kiri/containers/a764688d8c1dcb98ad23bee79746466b5d634e710e91ad77bd1a54e068f635ce error=Device or resource busy (os error 16)
+2026-12-12T20:37:21.766Z INFO  VM booted ms=14 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:21.791Z INFO  container create id=daa285690511 name=m221-ak3 image=m221counter:v1
+2026-12-12T20:37:21.967Z INFO  container start id=daa285690511 name=m221-ak3 image=m221counter:v1
+2026-12-12T20:37:22.267Z ERROR the VM stopped unexpectedly console=/var/lib/kiri-lab-home/.kiri/logs/guest-console.log
+2026-12-12T20:37:22.300Z INFO  engine shutting down signal=15
+2026-12-12T20:37:22.300Z INFO  CRI server stopped
+2026-12-12T20:37:22.300Z INFO  VM stopping for shutdown
+2026-12-12T20:37:24.324Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:24.324Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:24.324Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:24.324Z INFO  engine ready version=0.0.0 ms=5 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:24.324Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:24.324Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:24.326Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:24.326Z INFO  CRI streaming server ready bind=http://127.0.0.1:36733
+2026-12-12T20:37:26.340Z INFO  container destroy id=daa285690511 name=m221-ak3 image=m221counter:v1
+2026-12-12T20:37:26.340Z WARN  removing container log failed dir=/var/lib/kiri/containers/daa285690511f222e15236a9d5e3ca82e4be4ff0eeae5908eaf5d2dc292fce79 error=Device or resource busy (os error 16)
+2026-12-12T20:37:26.357Z INFO  VM booted ms=14 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:26.379Z INFO  container create id=38bae5d824a5 name=m221-gd1 image=m221counter:v1
+2026-12-12T20:37:26.461Z ERROR request failed method=POST path=/kiri/checkpoints/ckpt-ed4792692275543f1bd6/restore status=500
+2026-12-12T20:37:27.489Z INFO  container destroy id=38bae5d824a5 name=m221-gd1 image=m221counter:v1
+2026-12-12T20:37:27.519Z INFO  container create id=93d71df30c6c name=m221-dd image=m221counter:v1
+2026-12-12T20:37:27.718Z INFO  container start id=93d71df30c6c name=m221-dd image=m221counter:v1
+2026-12-12T20:37:32.951Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:32.951Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:32.951Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:32.951Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:32.952Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:32.952Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:32.953Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:32.953Z INFO  CRI streaming server ready bind=http://127.0.0.1:39579
+2026-12-12T20:37:34.988Z INFO  VM booted ms=0 cpus=4 memory_mib=2048 shared_nat=false
+2026-12-12T20:37:35.006Z INFO  container destroy id=93d71df30c6c name=m221-dd image=m221counter:v1
+2026-12-12T20:37:35.014Z WARN  request failed method=POST path=/kiri/checkpoints/ckpt-ed4792692275543f1bd6/restore status=400
+2026-12-12T20:37:35.031Z INFO  engine shutting down signal=15
+2026-12-12T20:37:35.032Z INFO  CRI server stopped
+2026-12-12T20:37:35.032Z INFO  VM stopping for shutdown
+2026-12-12T20:37:35.042Z INFO  the VM stopped
+2026-12-12T20:37:37.053Z INFO  image store checked ms=0 repairs=0
+2026-12-12T20:37:37.053Z INFO  AppArmor: containers run under the kiri-default profile ms=0
+2026-12-12T20:37:37.053Z INFO  image mirror for builds port=47391
+2026-12-12T20:37:37.053Z INFO  engine ready version=0.0.0 ms=4 socket=unix:///run/kiri/docker.sock
+2026-12-12T20:37:37.054Z INFO  HTTPS for container domains port=443 trusted=false
+2026-12-12T20:37:37.054Z INFO  container domains on http://<name>.kiri.localhost
+2026-12-12T20:37:37.055Z INFO  CRI server ready socket=unix:///run/kiri/cri.sock
+2026-12-12T20:37:37.055Z INFO  CRI streaming server ready bind=http://127.0.0.1:33151
+2026-12-12T20:37:38.055Z INFO  container destroy id=84acafd6ad37 name=m221-restored image=m221counter:v1

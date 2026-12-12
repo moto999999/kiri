@@ -6579,6 +6579,15 @@ impl Engine {
         self.lock().containers.get(id).map(|c| c.name.clone())
     }
 
+    /// The container's current lifecycle status word (restore API
+    /// response for an idempotent retry after the container exited).
+    pub fn container_status_word(&self, id: &str) -> Option<&'static str> {
+        self.lock()
+            .containers
+            .get(id)
+            .map(|c| c.status.as_str())
+    }
+
     /// Advances a restore intent's phase and persists it durably.
     /// `attempt_id`/`root_pid` are recorded when non-empty/non-zero;
     /// `error_code` replaces the stored code when non-empty.

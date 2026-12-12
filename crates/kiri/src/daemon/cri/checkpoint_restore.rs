@@ -840,12 +840,50 @@ pub fn restore_checkpoint(
         Err(io_err) => {
             // Lost response / link failure. The agent may have
             // committed: reconcile through a facts query (never by
-            // executing again under this token).
-            if let Ok(facts) = agent.facts(&id)
-                && facts.state == checkpoint_state::OK
-                && facts.root_pid > 0
-            {
-                return match engine.publish_restored_container(&id, facts.root_pid) {
+            // executing again under this token). The commit report
+            // can race this error path, so the query retries briefly.
+            crate::diag::error!(
+                "checkpoint restore execute call failed; reconciling via agent facts",
+                container = &id[..12.min(id.len())],
+                error_kind = format!("{:?}", io_err.kind()),
+                error = io_err.to_string(),
+            );
+            // The agent answers the execute only at commit but keeps
+            // serving other calls meanwhile, while VmLink matches
+            // replies positionally (FIFO): a concurrent call's reply
+            // (e.g. the CPU meter's Stats) can be delivered to this
+            // execute call, and the real execute report then lands on
+            // the next caller. The first facts queries may therefore
+            // fail with type mismatches while the queue resyncs; the
+            // retry loop absorbs that (VM-observed, M2.21 §7).
+            let mut found_pid = 0;
+            for attempt in 0..6 {
+                match agent.facts(&id) {
+                    Ok(facts) if facts.state == checkpoint_state::OK && facts.root_pid > 0 => {
+                        found_pid = facts.root_pid;
+                        break;
+                    }
+                    Ok(facts) => {
+                        crate::diag::warn!(
+                            "checkpoint restore facts reconciliation: no live root yet",
+                            container = &id[..12.min(id.len())],
+                            attempt = attempt,
+                            state = facts.state,
+                        );
+                    }
+                    Err(e) => {
+                        crate::diag::warn!(
+                            "checkpoint restore facts reconciliation query failed",
+                            container = &id[..12.min(id.len())],
+                            attempt = attempt,
+                            error = e.to_string(),
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if found_pid > 0 {
+                return match engine.publish_restored_container(&id, found_pid) {
                     Ok(()) => Ok(outcome(engine, &id, &request.checkpoint_id, true, false)),
                     Err(e) => Err(RestoreError::new(
                         "checkpoint_restore_persistence_failed",
@@ -866,6 +904,25 @@ pub fn restore_checkpoint(
                 Ok(d) => !(d.ok && !d.degraded),
                 Err(_) => true,
             };
+            if degraded
+                && let Ok(facts) = agent.facts(&id)
+                && facts.state == checkpoint_state::OK
+                && facts.root_pid > 0
+            {
+                // The discard could not prove cleanup because the
+                // agent had in fact committed: publish, never hide.
+                return match engine.publish_restored_container(&id, facts.root_pid) {
+                    Ok(()) => Ok(outcome(engine, &id, &request.checkpoint_id, true, true)),
+                    Err(e) => Err(RestoreError::new(
+                        "checkpoint_restore_persistence_failed",
+                        RestoreErrorKind::Io,
+                        format!(
+                            "the agent committed the restore but publishing it could not be persisted ({e:?}); retry with the same token"
+                        ),
+                    )
+                    .with_container(&id, true)),
+                };
+            }
             Err(fail_intent(
                 engine,
                 &id,
@@ -944,6 +1001,7 @@ mod tests {
         discard_report: RestorePrepareDiscardReportOwned,
         execute_io_err: bool,
         facts: CheckpointFactsReportOwned,
+        facts_seq: Mutex<std::collections::VecDeque<CheckpointFactsReportOwned>>,
         lease_probe: Option<(Arc<CheckpointRegistry>, String)>,
         lease_during_prepare: Mutex<Option<usize>>,
         lease_during_execute: Mutex<Option<usize>>,
@@ -1000,6 +1058,7 @@ mod tests {
                 },
                 execute_io_err: false,
                 facts: facts_report(checkpoint_state::NOT_FOUND, 0),
+                facts_seq: Mutex::new(std::collections::VecDeque::new()),
                 lease_probe: None,
                 lease_during_prepare: Mutex::new(None),
                 lease_during_execute: Mutex::new(None),
@@ -1088,6 +1147,9 @@ mod tests {
         }
         fn facts(&self, _container_id: &str) -> io::Result<CheckpointFactsReportOwned> {
             self.calls.lock().unwrap().push("facts".into());
+            if let Some(next) = self.facts_seq.lock().unwrap().pop_front() {
+                return Ok(next);
+            }
             Ok(self.facts.clone())
         }
     }
@@ -1460,6 +1522,29 @@ mod tests {
                 .phase,
             RestorePhase::Degraded
         );
+    }
+
+    #[test]
+    fn lost_response_reconciles_when_facts_arrive_late() {
+        // The execute reply is lost and the first facts queries race
+        // the commit; a later query finds the adopted root.
+        let mut agent = FakeAgent::new();
+        agent.execute_io_err = true;
+        agent
+            .facts_seq
+            .lock()
+            .unwrap()
+            .push_back(facts_report(checkpoint_state::NOT_FOUND, 0));
+        agent
+            .facts_seq
+            .lock()
+            .unwrap()
+            .push_back(facts_report(checkpoint_state::OK, 556));
+        let f = fixture_with("lostlate", eligible_v2("ckpt-1"), agent);
+        let out = run(&f, &request("ckpt-1")).unwrap();
+        assert!(out.reconciled);
+        assert_eq!(f.agent.count("execute"), 1);
+        assert_eq!(f.engine.restore_intent(&out.container_id).unwrap().root_pid, 556);
     }
 
     #[test]

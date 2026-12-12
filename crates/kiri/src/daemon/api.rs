@@ -1777,7 +1777,7 @@ fn checkpoint_restore(
         "Id": outcome.container_id,
         "Name": outcome.name,
         "CheckpointId": outcome.checkpoint_id,
-        "Status": "running",
+        "Status": engine.container_status_word(&outcome.container_id).unwrap_or("running"),
         "Restored": true,
         "Degraded": outcome.degraded,
         "Limitations": RESTORED_LIMITATIONS,

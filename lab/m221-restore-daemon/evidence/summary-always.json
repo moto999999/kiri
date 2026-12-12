@@ -1,0 +1,10 @@
+{
+ "checkpoint_id": "ckpt-f83507cf6921acd82ea6",
+ "eligible": true,
+ "engine_container_id": "fea18595f576ee39719c10524139f25c352c4f01e67d7443e566fd0f40c9cb8c",
+ "hashes_ok": true,
+ "layers": [
+  "sha256:b8a0be017687db8af7a7a22b2819b90e9aa2176c48fbd23a5f4e9d231346a9bb"
+ ],
+ "reasons": []
+}
