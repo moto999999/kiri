@@ -22,6 +22,9 @@ SOCK=/run/kiri/docker.sock
 CRI=/run/kiri/cri.sock
 M=/tmp/m219
 mkdir -p "$M/logs" "$M/state"
+# Kept-VM reruns: stale exports/summaries from a previous run must
+# not poison this one (checkpoint export refuses to overwrite).
+rm -f "$M"/checkpoint-*.tar "$M"/kill.tar "$M/state"/summary-*.json
 FAIL=0
 note() { echo "M219: $*"; }
 fail() { echo "M219-FAIL: $*"; FAIL=1; }
@@ -338,7 +341,7 @@ sleep 1
 # Hold mode: inspect prepared state from outside while it lives.
 PREP hold "$ELIGIBLE_CKPT" m219-restored-1 25 600 > "$M/logs/prep-hold.log" 2>&1 &
 PREPPID=$!
-for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-hold.log" 2>/dev/null && break; sleep 0.5; done
+for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-hold.log" 2>/dev/null && break; kill -0 $PREPPID 2>/dev/null || break; sleep 0.5; done
 grep -q PREPARED_HOLDING "$M/logs/prep-hold.log" || { cat "$M/logs/prep-hold.log"; fail "prepare-hold never reached holding state"; }
 cat "$M/logs/prep-hold.log" | tee -a "$M/logs/prep-inspect.log"
 AGENTPID=$(pgrep -n -x kiri-init || true)
@@ -391,7 +394,7 @@ note "cgroup attempt1=$CG1 attempt2=$CG2"
 echo "=== agent SIGKILL during hold -> startup cleanup ==="
 PREP keep "$ELIGIBLE_CKPT" m219-killed-1 0 600 > "$M/logs/prep-keep.log" 2>&1 &
 KEEPPID=$!
-for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-keep.log" 2>/dev/null && break; sleep 0.5; done
+for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-keep.log" 2>/dev/null && break; kill -0 $KEEPPID 2>/dev/null || break; sleep 0.5; done
 grep -q PREPARED_HOLDING "$M/logs/prep-keep.log" || { cat "$M/logs/prep-keep.log"; fail "keep-mode never holding"; }
 KILLAGENT=$(pgrep -n -x kiri-init || true)
 note "killing prep agent $KILLAGENT (SIGKILL) with attempt held"
