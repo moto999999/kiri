@@ -328,6 +328,12 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+prep_agent_pid() {
+  local g
+  g=$(pgrep -f "restore-guardian" | head -1 || true)
+  [ -n "$g" ] || return 1
+  python3 -c "import sys; print(open('/proc/$g/stat').read().rsplit(') ',1)[1].split()[1])"
+}
 echo "=== guardian selftest (real cgroupfs, root) ==="
 mkdir -p /sys/fs/cgroup/m219st 2>/dev/null || true
 /opt/m219/bin/kiri-init restore-guardian-selftest /sys/fs/cgroup/m219st 2>&1 | tee "$M/logs/guardian-selftest.log"
@@ -344,7 +350,7 @@ PREPPID=$!
 for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-hold.log" 2>/dev/null && break; kill -0 $PREPPID 2>/dev/null || break; sleep 0.5; done
 grep -q PREPARED_HOLDING "$M/logs/prep-hold.log" || { cat "$M/logs/prep-hold.log"; fail "prepare-hold never reached holding state"; }
 cat "$M/logs/prep-hold.log" | tee -a "$M/logs/prep-inspect.log"
-AGENTPID=$(pgrep -n -x kiri-init || true)
+AGENTPID=$(prep_agent_pid || pgrep -n -x kiri-init || true)
 note "prep agent pid=$AGENTPID"
 echo "--- ps tree (agent/guardian/gated) ---" | tee -a "$M/logs/prep-inspect.log"
 ps -eo pid,ppid,stat,comm,args 2>/dev/null | grep -E "kiri-init|restore-guardian" | grep -v grep | tee -a "$M/logs/prep-inspect.log" || true
@@ -356,7 +362,8 @@ for f in hostname hosts resolv.conf; do
   [ -f "/run/kiri/m219-restored-1/$f" ] || fail "etc staging $f missing"
 done
 note "etc staged: $(ls /run/kiri/m219-restored-1/ 2>/dev/null)"
-CG=$(find /sys/fs/cgroup -name 'restore-attempt-*' -type d 2>/dev/null | head -1)
+ATTEMPT=$(grep -o 'attempt=attempt-[A-Za-z0-9_-]*' "$M/logs/prep-hold.log" | head -1 | cut -d= -f2)
+CG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
 note "prepared cgroup: $CG"
 [ -n "$CG" ] || fail "prepared cgroup not found"
 if [ -n "$CG" ]; then
@@ -378,7 +385,8 @@ wait $PREPPID; PRC=$?
 grep -q DISCARDED "$M/logs/prep-hold.log" && [ "$PRC" = "0" ] || fail "hold+discard client failed rc=$PRC"
 [ ! -e /var/lib/kiri/containers/m219-restored-1 ] || fail "base leaked after discard"
 [ ! -e /run/kiri/m219-restored-1 ] || fail "etc staging leaked after discard"
-LEFTCG=$(find /sys/fs/cgroup -name 'restore-attempt-*' -type d 2>/dev/null | head -1)
+LEFTATTEMPT=$(grep -o 'attempt=attempt-[A-Za-z0-9_-]*' "$M/logs/prep-hold.log" | head -1 | cut -d= -f2)
+CG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
 [ -z "$LEFTCG" ] || fail "cgroup leaked after discard: $LEFTCG"
 note "PASS hold+discard clean"
 
@@ -396,7 +404,7 @@ PREP keep "$ELIGIBLE_CKPT" m219-killed-1 0 600 > "$M/logs/prep-keep.log" 2>&1 &
 KEEPPID=$!
 for _ in $(seq 1 600); do grep -q PREPARED_HOLDING "$M/logs/prep-keep.log" 2>/dev/null && break; kill -0 $KEEPPID 2>/dev/null || break; sleep 0.5; done
 grep -q PREPARED_HOLDING "$M/logs/prep-keep.log" || { cat "$M/logs/prep-keep.log"; fail "keep-mode never holding"; }
-KILLAGENT=$(pgrep -n -x kiri-init || true)
+KILLAGENT=$(prep_agent_pid || pgrep -n -x kiri-init || true)
 note "killing prep agent $KILLAGENT (SIGKILL) with attempt held"
 kill -9 "$KILLAGENT" 2>/dev/null || true
 sleep 2
@@ -411,7 +419,8 @@ grep -q DISCARD_OK "$M/logs/prep-after-kill.log" || fail "discard after kill fai
 [ ! -e /var/lib/kiri/containers/m219-killed-1 ] || fail "killed attempt base leaked past startup cleanup"
 LEFTOK=""; for d in /var/lib/kiri/restore-prepare/*/; do [ -e "$d" ] && LEFTOK="$LEFTOK $d"; done
 [ -z "$LEFTOK" ] || fail "stale staging leaked past startup cleanup:$LEFTOK"
-LEFTCG=$(find /sys/fs/cgroup -name 'restore-attempt-*' -type d 2>/dev/null | head -1)
+LEFTATTEMPT=$(grep -o 'attempt=attempt-[A-Za-z0-9_-]*' "$M/logs/prep-hold.log" | head -1 | cut -d= -f2)
+CG=$(find /sys/fs/cgroup -name "restore-$ATTEMPT" -type d 2>/dev/null | head -1)
 [ -z "$LEFTCG" ] || fail "killed attempt cgroup leaked: $LEFTCG"
 note "PASS agent-kill hold cleanup"
 
@@ -441,7 +450,7 @@ for _ in $(seq 1 3000); do
   sleep 0.02
 done
 note "big-copy kill window: $HIT"
-BIGAGENT=$(pgrep -n -x kiri-init || true)
+BIGAGENT=$(prep_agent_pid || pgrep -n -x kiri-init || true)
 [ -n "$BIGAGENT" ] && kill -9 "$BIGAGENT" 2>/dev/null || true
 wait $BIGPID 2>/dev/null; echo "big prep client rc=$?" | tee -a "$M/logs/prep-big-kill.log"
 sleep 2
@@ -460,7 +469,7 @@ echo "=== watchdog regression (agent SIGKILL during stopped dump) ==="
 start_stack || { echo "STACK_FAILED_WD"; exit 4; }
 mk_container m219-kill m219counter:v1 none ""
 require_agent >/dev/null || { echo "AGENT_FAILED_WD"; exit 4; }
-dd if=/dev/zero of="$UPPER/bigfile.bin" bs=1M count=256 status=none || fail "bigfile write"
+dd if=/dev/zero of="$UPPER/bigfile.bin" bs=1M count=512 status=none || fail "bigfile write"
 sync
 PRE_STATE=$(cat "$UPPER/state.txt" 2>/dev/null || echo 0)
 BEFORE=$(artifacts_now)
@@ -470,8 +479,12 @@ HIT=""; WD_PID=""
 for _ in $(seq 1 3000); do
   if ! kill -0 "$CLIENT_BG" 2>/dev/null; then HIT="client-done"; break; fi
   WDP=$(pgrep -f checkpoint-resume-watchdog | head -1 || true)
-  if [ -n "$WDP" ] && pgrep -f "criu dump --tree $PID " >/dev/null; then HIT="criu-running"; WD_PID=$WDP; break; fi
-  sleep 0.01
+  if [ -n "$WDP" ]; then
+    STNOW=$(state_of "$PID")
+    case "$STNOW" in T|t) HIT="stopped-window"; WD_PID=$WDP; break;; esac
+    if pgrep -f "criu dump --tree $PID " >/dev/null; then HIT="criu-running"; WD_PID=$WDP; break; fi
+  fi
+  sleep 0.005
 done
 note "kill window=$HIT watchdog=${WD_PID:-none} root_state=$(state_of "$PID")"
 if [ "$HIT" = "criu-running" ]; then

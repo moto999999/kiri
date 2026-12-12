@@ -392,6 +392,10 @@ pub struct GuardianClient {
     stream: Option<UnixStream>,
     child_pid: i32,
     pidfd: OwnedFd,
+    /// Pid of the gated CLONE_PARENT child (reaped by us, the agent,
+    /// after abort: until reaped it lingers as a zombie in the
+    /// destination cgroup and blocks its removal).
+    gated_pid: Option<i32>,
     #[allow(dead_code)]
     attempt_id: String,
     gate_prepared: bool,
@@ -476,14 +480,18 @@ impl GuardianHandle for GuardianClient {
             return Ok(());
         }
         if self.stream.is_some() {
-            match self.roundtrip("ABORT") {
+            let result = match self.roundtrip("ABORT") {
                 Ok(r) if r == "ABORTED" => {
                     self.gate_prepared = false;
                     Ok(())
                 }
                 Ok(r) => Err(format!("guardian abort refused: {r}")),
                 Err(e) => Err(e),
-            }
+            };
+            // Reap regardless of reply shape: a SIGKILLed gated
+            // child is a zombie of ours until now.
+            self.reap_gated();
+            result
         } else {
             Ok(())
         }
@@ -494,6 +502,7 @@ impl GuardianHandle for GuardianClient {
             return Ok(());
         }
         self.disarmed = true;
+        self.reap_gated();
         if let Some(mut stream) = self.stream.take() {
             let _ = stream.write_all(b"DISARM\n");
             let _ = stream.flush();
@@ -617,6 +626,7 @@ impl RealGuardianOps {
             stream: Some(stream),
             child_pid,
             pidfd,
+            gated_pid: None,
             attempt_id: attempt_id.to_string(),
             gate_prepared: false,
             disarmed: false,
@@ -652,12 +662,39 @@ impl GuardianOps for RealGuardianOps {
 }
 
 impl GuardianClient {
+    /// Reaps the gated CLONE_PARENT child (our own child by
+    /// construction). Called after guardian ABORTED: the guardian
+    /// confirmed exit via pidfd, but the zombie remains ours to
+    /// reap — and keeps the destination cgroup populated until we
+    /// do. ECHILD (the loop's generic reap beat us) is success.
+    fn reap_gated(&mut self) {
+        let Some(pid) = self.gated_pid.take() else {
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut status: libc::c_int = 0;
+            // SAFETY: waitpid on our gated child.
+            let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if ret > 0 || ret < 0 {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn prepare_gate_impl(&mut self) -> Result<(), String> {
         if self.gate_prepared {
             return Ok(());
         }
         match self.roundtrip("PREPARE") {
             Ok(r) if r.starts_with("GATE_READY ") => {
+                self.gated_pid = r
+                    .strip_prefix("GATE_READY ")
+                    .and_then(|s| s.trim().parse::<i32>().ok());
                 self.gate_prepared = true;
                 Ok(())
             }

@@ -1355,6 +1355,31 @@ pub fn cleanup_stale_restore(paths: &Paths, cgroups: &dyn CgroupCtl, run_etc_roo
             );
         }
     }
+    // Orphan sweep: destination cgroups whose attempt record is
+    // already gone (e.g. a discard that removed staging but could
+    // not yet remove the cgroup). Still proof-gated: populated or
+    // unprovable cgroups are left and logged, never forced.
+    if let Ok(entries) = fs::read_dir(&paths.cgroup) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.starts_with("restore-attempt-") {
+                continue;
+            }
+            let cg = entry.path();
+            match cgroups.empty_proof(&cg, &paths.cgroup_root) {
+                Ok(true) => {
+                    let _ = cgroups.remove(&cg);
+                }
+                _ => {
+                    eprintln!(
+                        "kiri-init: restore-prepare cleanup: orphan cgroup {} not proven empty; leaving it",
+                        cg.display()
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
