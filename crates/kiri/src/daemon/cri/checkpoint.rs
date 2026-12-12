@@ -35,8 +35,28 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-/// The only artifact format version this build reads or writes.
-pub const FORMAT_VERSION: u32 = 1;
+/// Format version 1 (M2.13): readable/exportable forever; new captures
+/// are never written in this version, and a future restore must reject
+/// it with `restore_format_unsupported` before any CRIU invocation.
+pub const FORMAT_VERSION_V1: u32 = 1;
+/// Format version 2 (M2.18): the capture contract new artifacts use.
+pub const FORMAT_VERSION_V2: u32 = 2;
+/// The artifact format version new captures are written in.
+pub const FORMAT_VERSION: u32 = FORMAT_VERSION_V2;
+/// Restore-eligibility policy version persisted in v2 artifacts
+/// (`eligibility.policy_version`). Bumped whenever the restore
+/// evaluator's rules change, so a persisted verdict can be told apart
+/// from one computed under different rules.
+pub const RESTORE_POLICY_VERSION: u32 = 1;
+/// CRIU restore capabilities a v2 artifact requires of its restore
+/// host (M2.17-proven RPC features). These are *requirements*, never a
+/// claim about what any host supports; a future restore must check
+/// them against a live trusted probe, not against this list.
+pub const REQUIRED_CRIU_RESTORE_CAPABILITIES: [&str; 3] = [
+    "swrk-restore-sibling",
+    "inherit-fd",
+    "external-mounts",
+];
 
 /// Largest accepted serialized manifest. Checked before parsing, so an
 /// oversized artifact is refused before any allocation proportional to
@@ -48,6 +68,14 @@ pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
 pub const MAX_RESOURCES: usize = 256;
 pub const MAX_LAYERS: usize = 64;
 pub const MAX_CAPABILITIES: usize = 32;
+/// Bounds for the v2 per-file CRIU inventory and destination spec.
+pub const MAX_CRIU_FILES: usize = 4096;
+pub const MAX_ARGV: usize = 256;
+pub const MAX_ENV_VARS: usize = 256;
+pub const MAX_SPEC_TEXT: usize = 8192;
+pub const MAX_SUPPLEMENTARY_GROUPS: usize = 256;
+pub const MAX_SECURITY_LABEL: usize = 256;
+pub const MAX_LOG_CONFIG_ENTRIES: usize = 32;
 
 /// Bounds for artifact-relative paths (spec §3.2).
 pub const MAX_ARTIFACT_PATH_LEN: usize = 512;
@@ -365,6 +393,492 @@ pub struct CriuImageSet {
     pub file_count: u32,
 }
 
+// ---- format version 2 (M2.18) ---------------------------------------------
+//
+// V2 keeps every v1 field's meaning (no silent reinterpretation) and adds
+// the facts a future restore needs but v1 cannot express: stdio pipe
+// identities, the destination Engine spec subset, authoritative
+// capture-time process security facts, explicit network mode/shape,
+// honest file-lock state, per-file CRIU integrity, the CRIU restore
+// capabilities the artifact requires, and a persisted restore-eligibility
+// verdict. See `docs/native-cri/checkpoint-artifact-format.md` §2.5+.
+
+/// V2 runtime identity. The capture-time agent protocol is recorded for
+/// diagnosis only (`capture_agent_protocol`): it is informational and
+/// must never be compared for equality against a restore host's current
+/// protocol (M2.18 §11 — the v1 equality trap).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeIdentityV2 {
+    pub kiri_version: String,
+    pub build_id: String,
+    /// `kiri_proto::PROTOCOL` at capture. Informational only.
+    pub capture_agent_protocol: u16,
+}
+
+/// One CRIU image file in the v2 per-file inventory: artifact-relative
+/// path under `criu/`, exact size, and streaming SHA-256. Files are
+/// recorded in strictly ascending path order, complete: an inventory
+/// that silently omits a staged file is structurally invalid here and
+/// fails registry verification, never a partial publish.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CriuImageFile {
+    pub path: String,
+    pub size_bytes: u64,
+    /// Bare 64-char lowercase hex SHA-256.
+    pub sha256: String,
+}
+
+/// The v2 CRIU image set: aggregate count/size retained for quick
+/// validation, plus the complete per-file inventory that is the actual
+/// integrity contract (§10 of the M2.18 task).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CriuImageSetV2 {
+    pub path: String,
+    pub total_size_bytes: u64,
+    pub file_count: u32,
+    /// Complete inventory, strictly ascending by path, non-empty.
+    pub files: Vec<CriuImageFile>,
+}
+
+/// What one output stream (stdout/stderr) is, as sampled from the actual
+/// captured process FD inside the stopped window. `Unknown` means the
+/// identity could not be proven (vanished/unreadable/inconsistent) and
+/// is never replaced with a fabricated value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    Pipe,
+    DevNull,
+    Tty,
+    Other,
+    Closed,
+    Unknown,
+}
+
+impl StreamKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            StreamKind::Pipe => "pipe",
+            StreamKind::DevNull => "dev_null",
+            StreamKind::Tty => "tty",
+            StreamKind::Other => "other",
+            StreamKind::Closed => "closed",
+            StreamKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// One output stream's identity: kind plus the pipe inode when (and only
+/// when) the kind is `Pipe` — the CRIU `inherit_fd` key a future restore
+/// maps to a fresh pipe. Zero is never a valid inode here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamIdentity {
+    pub kind: StreamKind,
+    pub pipe_inode: Option<u64>,
+}
+
+/// Stdin classification at capture. Open stdin (`Pipe`, and any other
+/// live source) is recorded honestly but is restore-ineligible in the
+/// initial subset: recording a pipe inode does not make stdin restorable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StdinKind {
+    DevNull,
+    Closed,
+    Pipe,
+    Unsupported,
+    Unknown,
+}
+
+impl StdinKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            StdinKind::DevNull => "dev_null",
+            StdinKind::Closed => "closed",
+            StdinKind::Pipe => "pipe",
+            StdinKind::Unsupported => "unsupported",
+            StdinKind::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdinIdentity {
+    pub kind: StdinKind,
+    /// Recorded when the pipe identity could be proven; never fabricated.
+    pub pipe_inode: Option<u64>,
+}
+
+/// Stdio identity of the captured root process (M2.18 §5): exact CRIU
+/// pipe identities for stdout/stderr, an explicit stdin form, and TTY
+/// semantics determined independently of pipe detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StdioIdentity {
+    pub stdin: StdinIdentity,
+    pub stdout: StreamIdentity,
+    pub stderr: StreamIdentity,
+    /// True when the container used TTY/console semantics. Only `false`
+    /// is in the initial restore subset.
+    pub tty: bool,
+}
+
+/// Explicit Engine network mode (M2.18 §8, fixing v1 finding G12): an
+/// independently owned netns alone proves nothing, since a bridged
+/// container also owns its namespace. `Container`/`Custom` carry the
+/// mode target as given (a container id or network name), recorded for
+/// provenance — never as a host resource selector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
+pub enum NetworkMode {
+    None,
+    Bridge,
+    Host,
+    Container(String),
+    Custom(String),
+}
+
+impl NetworkMode {
+    pub fn code(&self) -> &'static str {
+        match self {
+            NetworkMode::None => "none",
+            NetworkMode::Bridge => "bridge",
+            NetworkMode::Host => "host",
+            NetworkMode::Container(_) => "container",
+            NetworkMode::Custom(_) => "custom",
+        }
+    }
+}
+
+/// Whether an established TCP connection was proven present/absent in
+/// the container's network namespace during the stopped window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstablishedTcp {
+    Present,
+    AbsentProven,
+    Unknown,
+}
+
+/// Independently verified network-namespace shape at capture (§8):
+/// ownership by inode comparison, interface presence and loopback-only
+/// shape from the root process's net namespace, and established-TCP
+/// state. Every fact is `Option`/`Unknown` when it could not be proven;
+/// absent evidence is never reported as a safe shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkShape {
+    pub netns_ownership: NamespaceOwnership,
+    pub interface_count: Option<u32>,
+    pub loopback_only: Option<bool>,
+    pub established_tcp: EstablishedTcp,
+}
+
+/// Network facts: the explicit configured mode plus the verified shape.
+/// The two must agree for restore eligibility (`none` + own namespace +
+/// loopback-only); disagreement is ineligible, never resolved by
+/// trusting either side alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkFacts {
+    pub mode: NetworkMode,
+    pub shape: NetworkShape,
+}
+
+/// Cgroup/resource limits of the destination spec (Engine `Limits`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DestinationLimits {
+    pub memory_max_bytes: u64,
+    pub cpu_quota: i64,
+    pub cpu_period: u32,
+    pub cpu_weight: u32,
+    pub pids_max: u32,
+    pub shm_size: u64,
+    pub memory_swap: i64,
+    pub nano_cpus: i64,
+    pub cpu_shares: u64,
+}
+
+/// Restart policy of the destination spec (Engine `RestartPolicy`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestartPolicySpec {
+    pub name: String,
+    pub max_retries: u32,
+}
+
+/// Log configuration of the destination spec (Engine `LogConfig`):
+/// driver kind plus bounded options. Values are workload configuration,
+/// classified sensitive like argv/env and never logged raw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogConfigSpec {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub config: std::collections::BTreeMap<String, String>,
+}
+
+/// The minimum Engine `Spec` a future restore needs to construct and
+/// manage a new restored container identity with correct lifecycle and
+/// restart behavior (M2.18 §6). Every field is justified in the spec
+/// doc; mounts/volumes/devices are deliberately excluded (they are
+/// eligibility-rejecting resources recorded in `resources`, and a
+/// restore in the initial subset never recreates them).
+///
+/// Sensitivity: `argv` and `env` can contain secrets. They are stored
+/// only inside the existing protected artifact boundary (0700/0600,
+/// same as every payload), are required because the Engine record for a
+/// restored container must reproduce the original's command and
+/// environment for inspect/restart correctness, and must never be
+/// logged raw (capture, tests, and errors carry reason codes, never
+/// values). No encryption or cryptographic authenticity is claimed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DestinationSpec {
+    /// Entrypoint + cmd merged exactly as the agent received them.
+    pub argv: Vec<String>,
+    /// `KEY=value` entries exactly as configured. Sensitive.
+    pub env: Vec<String>,
+    /// Absolute working directory.
+    pub cwd: String,
+    /// Configured user as given (`""` = runtime default). Resolved ids
+    /// live in [`SecurityContext`] (agent-proven actuals win).
+    pub user: String,
+    pub hostname: String,
+    pub domainname: String,
+    pub limits: DestinationLimits,
+    pub restart_policy: RestartPolicySpec,
+    pub tty: bool,
+    pub open_stdin: bool,
+    pub privileged: bool,
+    /// Applied capability bitmask (Engine `Spec.caps`); 0 = default set.
+    pub caps: u64,
+    pub cap_add: Vec<String>,
+    pub cap_drop: Vec<String>,
+    /// `--security-opt` entries as given.
+    pub security_opt: Vec<String>,
+    pub log_config: LogConfigSpec,
+    pub stop_signal: Option<u32>,
+    pub stop_timeout_s: Option<i64>,
+    pub readonly_rootfs: bool,
+    /// Engine `Spec.pid_mode` as given ("" = own PID namespace).
+    pub pid_mode: String,
+    /// `--init` as given; `Some(true)` is restore-ineligible.
+    pub init: Option<bool>,
+}
+
+/// Seccomp mode of the captured root process (`status.Seccomp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeccompMode {
+    Disabled,
+    Strict,
+    Filter,
+}
+
+/// Authoritative capture-time security facts read from the actual root
+/// process (`/proc/<pid>/status`, `/proc/<pid>/attr/current`) inside the
+/// stopped window — never from caller-supplied `Spec` values (M2.18 §7).
+///
+/// Every field is `Option`: `None` means unknown (missing, malformed,
+/// or permission-denied `/proc` data in that run — a permission error
+/// is not an empty label, and a missing field is not a safe default).
+/// An `Some("")` LSM label means known-unconfined. Unknown security
+/// state is restore-ineligible; no field here cryptographically
+/// authenticates CRIU-restored credentials (a future restore verifies
+/// restored creds against these recorded facts and kills on mismatch).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecurityContext {
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub supplementary_gids: Option<Vec<u32>>,
+    pub cap_effective: Option<u64>,
+    pub cap_permitted: Option<u64>,
+    pub cap_inheritable: Option<u64>,
+    pub cap_bounding: Option<u64>,
+    pub cap_ambient: Option<u64>,
+    pub no_new_privs: Option<bool>,
+    pub seccomp_mode: Option<SeccompMode>,
+    pub seccomp_filter_count: Option<u32>,
+    /// AppArmor label (`""` = known unconfined, `None` = unknown).
+    pub apparmor_label: Option<String>,
+    /// SELinux label (`""` = known none, `None` = unknown).
+    pub selinux_label: Option<String>,
+}
+
+impl SecurityContext {
+    /// True when every fact was proven. The only eligible state.
+    pub fn is_complete(&self) -> bool {
+        self.uid.is_some()
+            && self.gid.is_some()
+            && self.supplementary_gids.is_some()
+            && self.cap_effective.is_some()
+            && self.cap_permitted.is_some()
+            && self.cap_inheritable.is_some()
+            && self.cap_bounding.is_some()
+            && self.cap_ambient.is_some()
+            && self.no_new_privs.is_some()
+            && self.seccomp_mode.is_some()
+            && self.seccomp_filter_count.is_some()
+            && self.apparmor_label.is_some()
+            && self.selinux_label.is_some()
+    }
+}
+
+/// File-lock evidence at capture (M2.18 §9). `AbsentProven` may be
+/// claimed only with a complete proof (see the capture report for why
+/// M2.18 never claims it: a `/proc/locks` snapshot cannot prove the
+/// absence of OFD locks or locks without a visible holder PID, and no
+/// `filelocks.img` proves nothing). Only `AbsentProven` could ever pass
+/// the initial restore eligibility rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileLockState {
+    Present,
+    AbsentProven,
+    Unknown,
+}
+
+/// One stable restore-rejection reason (§12). `code()` is the durable
+/// wire form persisted in [`RestoreEligibility`]; codes are never
+/// renamed, only added. Reasons carry no workload values (no env, argv,
+/// or label text) so a verdict can be split/logged safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreRejectReason {
+    SharedNamespace,
+    HostNamespace,
+    UnknownNamespaceOwnership,
+    UnsupportedNetworkMode,
+    UnknownNetworkShape,
+    EstablishedTcpPresent,
+    EstablishedTcpUnknown,
+    UnsupportedTty,
+    UnsupportedStdin,
+    UnsupportedStdoutPipeIdentity,
+    UnsupportedStderrPipeIdentity,
+    UnsupportedBindMount,
+    UnsupportedVolume,
+    UnsupportedDevice,
+    UnsupportedInitSupervisor,
+    PrivilegedContainer,
+    FileLocksPresent,
+    FileLocksUnknown,
+    IncompleteSecurityFacts,
+    IncompleteSpecMetadata,
+    UnsupportedArchitecture,
+    UnsupportedCgroupMode,
+    UnsupportedCriuVersion,
+}
+
+impl RestoreRejectReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            RestoreRejectReason::SharedNamespace => "shared_namespace",
+            RestoreRejectReason::HostNamespace => "host_namespace",
+            RestoreRejectReason::UnknownNamespaceOwnership => "unknown_namespace_ownership",
+            RestoreRejectReason::UnsupportedNetworkMode => "unsupported_network_mode",
+            RestoreRejectReason::UnknownNetworkShape => "unknown_network_shape",
+            RestoreRejectReason::EstablishedTcpPresent => "established_tcp_present",
+            RestoreRejectReason::EstablishedTcpUnknown => "established_tcp_unknown",
+            RestoreRejectReason::UnsupportedTty => "unsupported_tty",
+            RestoreRejectReason::UnsupportedStdin => "unsupported_stdin",
+            RestoreRejectReason::UnsupportedStdoutPipeIdentity => {
+                "unsupported_stdout_pipe_identity"
+            }
+            RestoreRejectReason::UnsupportedStderrPipeIdentity => {
+                "unsupported_stderr_pipe_identity"
+            }
+            RestoreRejectReason::UnsupportedBindMount => "unsupported_bind_mount",
+            RestoreRejectReason::UnsupportedVolume => "unsupported_volume",
+            RestoreRejectReason::UnsupportedDevice => "unsupported_device",
+            RestoreRejectReason::UnsupportedInitSupervisor => "unsupported_init_supervisor",
+            RestoreRejectReason::PrivilegedContainer => "privileged_container",
+            RestoreRejectReason::FileLocksPresent => "file_locks_present",
+            RestoreRejectReason::FileLocksUnknown => "file_locks_unknown",
+            RestoreRejectReason::IncompleteSecurityFacts => "incomplete_security_facts",
+            RestoreRejectReason::IncompleteSpecMetadata => "incomplete_spec_metadata",
+            RestoreRejectReason::UnsupportedArchitecture => "unsupported_architecture",
+            RestoreRejectReason::UnsupportedCgroupMode => "unsupported_cgroup_mode",
+            RestoreRejectReason::UnsupportedCriuVersion => "unsupported_criu_version",
+        }
+    }
+}
+
+/// The persisted capture-time restore-eligibility verdict (§12):
+/// result, complete stable reason set, and the policy version that
+/// produced it. `eligible` is exactly `reasons.is_empty()` (checked
+/// structurally). A future restore must re-evaluate from the recorded
+/// facts rather than blindly trusting this persisted copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreEligibility {
+    pub policy_version: u32,
+    pub eligible: bool,
+    pub reasons: Vec<RestoreRejectReason>,
+}
+
+/// One format-version-2 checkpoint artifact manifest (M2.18 §4).
+/// Shares every v1 sub-meaning; adds the §5–§12 facts. Unknown fields
+/// are rejected exactly as in v1 (`deny_unknown_fields` everywhere).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointManifestV2 {
+    pub format_version: u32,
+    pub checkpoint_id: String,
+    pub origin_instance_id: String,
+    pub container_id: String,
+    pub engine_container_id: Option<String>,
+    pub cri_container_id: Option<String>,
+    pub created_at_unix_ns: u64,
+    pub runtime: RuntimeIdentityV2,
+    pub criu: CriuIdentity,
+    pub kernel_release: String,
+    pub architecture: String,
+    pub cgroup_mode: CgroupMode,
+    pub process_tree: ProcessTreeIdentity,
+    pub namespaces: NamespaceInventory,
+    pub capture: CaptureInfo,
+    pub image: ImageIdentity,
+    pub rootfs: RootfsSnapshot,
+    pub criu_images: CriuImageSetV2,
+    pub resources: Vec<ResourceDescriptor>,
+    /// Stdio pipe identities and TTY semantics (§5).
+    pub stdio: StdioIdentity,
+    /// Engine spec subset for the destination identity (§6).
+    pub destination_spec: DestinationSpec,
+    /// Authoritative process security facts (§7).
+    pub security: SecurityContext,
+    /// Explicit network mode + verified shape (§8).
+    pub network: NetworkFacts,
+    /// Honest file-lock evidence (§9).
+    pub file_locks: FileLockState,
+    /// CRIU restore capabilities THIS artifact requires of a restore
+    /// host (artifact-fact). Distinct from `criu.build_capabilities`
+    /// (capture-observed, informational) and from what a restore host
+    /// must demonstrate live at restore time (§11).
+    pub required_criu_restore_capabilities: Vec<String>,
+    /// Capture-time eligibility verdict (§12).
+    pub eligibility: RestoreEligibility,
+    pub state: ArtifactState,
+}
+
+/// A parsed manifest of either supported format version. Version
+/// selection happens on the `format_version` gate before any
+/// version-specific deserialization (staged parse, §2.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedManifest {
+    V1(CheckpointManifest),
+    V2(CheckpointManifestV2),
+}
+
 /// One artifact-internal file: where it lives (artifact-relative only),
 /// how big it is, and its integrity checksum (spec §3.2/§5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +1070,11 @@ impl RegistryRecord {
     pub fn matches_manifest(&self, manifest: &CheckpointManifest) -> bool {
         self.checkpoint_id == manifest.checkpoint_id && self.state == manifest.state
     }
+
+    /// As [`Self::matches_manifest`], for either format version.
+    pub fn matches_parsed(&self, manifest: &ParsedManifest) -> bool {
+        self.checkpoint_id == manifest.checkpoint_id() && self.state == manifest.state()
+    }
 }
 
 /// SHA-256 of `bytes` as lowercase hex — the one checksum this format
@@ -616,7 +1135,7 @@ impl fmt::Display for ManifestError {
             ManifestError::UnsupportedFormatVersion { found } => {
                 write!(
                     f,
-                    "unsupported checkpoint format version {found} (this build reads version {FORMAT_VERSION})"
+                    "unsupported checkpoint format version {found} (this build reads versions {FORMAT_VERSION_V1} and {FORMAT_VERSION_V2})"
                 )
             }
             ManifestError::MalformedJson(why) => write!(f, "malformed checkpoint manifest: {why}"),
@@ -641,7 +1160,7 @@ impl fmt::Display for ManifestError {
             ManifestError::UnsupportedSnapshotFormat(format) => {
                 write!(
                     f,
-                    "unsupported rootfs snapshot format {format:?} for format version {FORMAT_VERSION}"
+                    "unsupported rootfs snapshot format {format:?} for format versions {FORMAT_VERSION_V1} and {FORMAT_VERSION_V2}"
                 )
             }
             ManifestError::InconsistentRootfsLayers => {
@@ -680,8 +1199,13 @@ pub struct HostCompatibility {
     /// Whether `criu check` passed on this host. Modelled separately
     /// from the version, per spec §2.3/§6.4.
     pub criu_check_passed: bool,
-    /// Host `kiri_proto::PROTOCOL`.
+    /// Host `kiri_proto::PROTOCOL`. Consulted only for v1 artifacts
+    /// (legacy equality); v2 capture protocol is informational (§11).
     pub proto_protocol: u16,
+    /// CRIU restore capabilities this host demonstrably offers right
+    /// now (live trusted probe). A v2 artifact's
+    /// `required_criu_restore_capabilities` must be a subset.
+    pub criu_restore_capabilities: Vec<String>,
     /// This daemon instance's identity.
     pub origin_instance_id: String,
 }
@@ -722,6 +1246,12 @@ pub enum CompatibilityError {
     ProtocolMismatch {
         manifest: u16,
         host: u16,
+    },
+    /// The host's live probe does not offer a restore capability this
+    /// artifact requires (v2 only). The token is a requirement name,
+    /// checked against live host facts — never a manifest claim.
+    MissingCriuRestoreCapability {
+        capability: String,
     },
     ProvenanceMismatch {
         manifest: String,
@@ -784,6 +1314,12 @@ impl fmt::Display for CompatibilityError {
                     "kiri-proto protocol mismatch: artifact {manifest}, host {host}"
                 )
             }
+            CompatibilityError::MissingCriuRestoreCapability { capability } => {
+                write!(
+                    f,
+                    "this host does not offer required CRIU restore capability {capability:?}"
+                )
+            }
             CompatibilityError::ProvenanceMismatch { manifest, host } => {
                 write!(
                     f,
@@ -817,7 +1353,10 @@ impl CheckpointManifest {
         let found = match value.get("format_version") {
             None => "missing".to_string(),
             Some(v) => match v.as_u64().filter(|n| *n <= u32::MAX as u64) {
-                Some(FORMAT_VERSION64) => {
+                // `CheckpointManifest::from_bytes` is the v1-specific
+                // parser (kept for v1 callers/tests); version dispatch
+                // across formats lives in `ParsedManifest::from_bytes`.
+                Some(n) if n == FORMAT_VERSION_V1 as u64 => {
                     let manifest: CheckpointManifest = serde_json::from_value(value)
                         .map_err(|e| ManifestError::MalformedJson(e.to_string()))?;
                     manifest.validate()?;
@@ -840,7 +1379,7 @@ impl CheckpointManifest {
     /// failure wins, no filesystem/clock/host access. A manifest built
     /// in memory and a manifest parsed from bytes face identical rules.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.format_version != FORMAT_VERSION {
+        if self.format_version != FORMAT_VERSION_V1 {
             return Err(ManifestError::UnsupportedFormatVersion {
                 found: self.format_version.to_string(),
             });
@@ -1186,8 +1725,632 @@ impl CheckpointManifest {
     }
 }
 
-/// The `u64` form of [`FORMAT_VERSION`] for the parse-time gate.
-const FORMAT_VERSION64: u64 = FORMAT_VERSION as u64;
+impl CheckpointManifestV2 {
+    /// The v1 view of the shared fields: identical rules, so v2
+    /// structurally enforces exactly what v1 enforces for every field
+    /// both versions share (no silent reinterpretation). Only the
+    /// version stamp, the renamed protocol field, and the aggregate
+    /// CRIU census are synthesized for this view.
+    fn v1_view(&self) -> CheckpointManifest {
+        CheckpointManifest {
+            format_version: FORMAT_VERSION_V1,
+            checkpoint_id: self.checkpoint_id.clone(),
+            origin_instance_id: self.origin_instance_id.clone(),
+            container_id: self.container_id.clone(),
+            engine_container_id: self.engine_container_id.clone(),
+            cri_container_id: self.cri_container_id.clone(),
+            created_at_unix_ns: self.created_at_unix_ns,
+            runtime: RuntimeIdentity {
+                kiri_version: self.runtime.kiri_version.clone(),
+                build_id: self.runtime.build_id.clone(),
+                proto_protocol: self.runtime.capture_agent_protocol,
+            },
+            criu: self.criu.clone(),
+            kernel_release: self.kernel_release.clone(),
+            architecture: self.architecture.clone(),
+            cgroup_mode: self.cgroup_mode,
+            process_tree: self.process_tree.clone(),
+            namespaces: self.namespaces.clone(),
+            capture: self.capture.clone(),
+            image: self.image.clone(),
+            rootfs: self.rootfs.clone(),
+            criu_images: CriuImageSet {
+                path: self.criu_images.path.clone(),
+                total_size_bytes: self.criu_images.total_size_bytes,
+                file_count: self.criu_images.file_count,
+            },
+            resources: self.resources.clone(),
+            state: self.state,
+        }
+    }
+
+    /// Serializes compactly; callers must [`validate`](Self::validate)
+    /// first (same rule as v1).
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        serde_json::to_vec(self).map_err(|e| ManifestError::MalformedJson(e.to_string()))
+    }
+
+    /// Pure structural validation for v2: shared-fields rules via the
+    /// v1 view, then every v2-only rule. Fixed order, first failure
+    /// wins, no I/O. Finally, the persisted eligibility verdict must
+    /// equal the verdict recomputed from the recorded facts — a v2
+    /// artifact whose stored verdict disagrees with its own facts is
+    /// structurally invalid, never "trusted".
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        if self.format_version != FORMAT_VERSION_V2 {
+            return Err(ManifestError::UnsupportedFormatVersion {
+                found: self.format_version.to_string(),
+            });
+        }
+        self.v1_view().validate()?;
+
+        // Stdio shape: pipe ⇒ proven non-zero inode; non-pipe ⇒ no inode.
+        for (field, stream) in [
+            ("stdio.stdout", self.stdio.stdout),
+            ("stdio.stderr", self.stdio.stderr),
+        ] {
+            match (stream.kind, stream.pipe_inode) {
+                (StreamKind::Pipe, Some(inode)) if inode != 0 => {}
+                (StreamKind::Pipe, _) => {
+                    return Err(invalid(
+                        field,
+                        "a pipe stream must record its proven non-zero pipe inode",
+                    ));
+                }
+                (_, Some(_)) => {
+                    return Err(invalid(field, "only a pipe stream may record a pipe inode"));
+                }
+                (_, None) => {}
+            }
+        }
+        match (self.stdio.stdin.kind, self.stdio.stdin.pipe_inode) {
+            (_, Some(0)) => {
+                return Err(invalid(
+                    "stdio.stdin.pipe_inode",
+                    "pipe inode 0 is not a real pipe identity",
+                ));
+            }
+            // A pipe stdin's inode is recorded when proven and stays
+            // `None` (unknown, eligibility-rejecting) when not; the
+            // kind carries the fact, never a fabricated zero.
+            _ => {}
+        }
+        if self.stdio.tty != self.destination_spec.tty {
+            return Err(invalid(
+                "stdio.tty",
+                "recorded TTY semantics disagree with the destination spec",
+            ));
+        }
+
+        // Destination spec bounds (sensitive values are NOT echoed in
+        // reasons: lengths/counts only, never the text).
+        let spec = &self.destination_spec;
+        if spec.argv.is_empty() || spec.argv.len() > MAX_ARGV {
+            return Err(invalid(
+                "destination_spec.argv",
+                format!("argv length is outside 1..={MAX_ARGV}"),
+            ));
+        }
+        for entry in spec.argv.iter().chain(spec.env.iter()) {
+            if entry.len() > MAX_SPEC_TEXT || entry.chars().any(char::is_control) {
+                return Err(invalid(
+                    "destination_spec",
+                    "an argv/env entry exceeds the text bound or contains controls",
+                ));
+            }
+        }
+        if spec.env.len() > MAX_ENV_VARS {
+            return Err(invalid(
+                "destination_spec.env",
+                format!("{} env entries over the {MAX_ENV_VARS} limit", spec.env.len()),
+            ));
+        }
+        if !spec.cwd.starts_with('/') {
+            return Err(invalid("destination_spec.cwd", "cwd must be absolute"));
+        }
+        check_text_or_empty("destination_spec.user", &spec.user, 128)?;
+        check_text_or_empty("destination_spec.hostname", &spec.hostname, 256)?;
+        check_text_or_empty("destination_spec.domainname", &spec.domainname, 256)?;
+        check_text_or_empty("destination_spec.pid_mode", &spec.pid_mode, 512)?;
+        match &self.network.mode {
+            NetworkMode::Container(target) | NetworkMode::Custom(target) => {
+                check_text_or_empty("network.mode.target", target, 128)?;
+                if target.is_empty() {
+                    return Err(invalid(
+                        "network.mode.target",
+                        "container/custom modes must name their target",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if spec.cap_add.len() > MAX_CAPABILITIES || spec.cap_drop.len() > MAX_CAPABILITIES {
+            return Err(invalid(
+                "destination_spec",
+                "cap_add/cap_drop exceed the capability limit",
+            ));
+        }
+        for token in spec.cap_add.iter().chain(spec.cap_drop.iter()) {
+            validate_capability("destination_spec.capabilities", token)?;
+        }
+        if spec.security_opt.len() > MAX_RESOURCES
+            || spec
+                .security_opt
+                .iter()
+                .any(|s| s.len() > MAX_SPEC_TEXT || s.chars().any(char::is_control))
+        {
+            return Err(invalid(
+                "destination_spec.security_opt",
+                "security options exceed their bounds",
+            ));
+        }
+        check_text("destination_spec.log_config.type", &spec.log_config.kind, 64)?;
+        if spec.log_config.config.len() > MAX_LOG_CONFIG_ENTRIES {
+            return Err(invalid(
+                "destination_spec.log_config",
+                "log config exceeds the entry limit",
+            ));
+        }
+        for (k, v) in &spec.log_config.config {
+            check_text_or_empty("destination_spec.log_config.key", k, 128)?;
+            if v.len() > MAX_SPEC_TEXT || v.chars().any(char::is_control) {
+                return Err(invalid(
+                    "destination_spec.log_config",
+                    "a log config value exceeds its bounds",
+                ));
+            }
+        }
+        check_text_or_empty(
+            "destination_spec.restart_policy.name",
+            &spec.restart_policy.name,
+            64,
+        )?;
+
+        // Security bounds.
+        if let Some(groups) = &self.security.supplementary_gids
+            && groups.len() > MAX_SUPPLEMENTARY_GROUPS
+        {
+            return Err(invalid(
+                "security.supplementary_gids",
+                format!("{} groups over the {MAX_SUPPLEMENTARY_GROUPS} limit", groups.len()),
+            ));
+        }
+        for (field, label) in [
+            ("security.apparmor_label", &self.security.apparmor_label),
+            ("security.selinux_label", &self.security.selinux_label),
+        ] {
+            if let Some(label) = label {
+                if label.len() > MAX_SECURITY_LABEL || label.chars().any(char::is_control) {
+                    return Err(invalid(field, "label exceeds its bounds"));
+                }
+            }
+        }
+
+        // Per-file CRIU inventory: complete, bounded, strictly
+        // ascending unique paths under criu/, aggregate-consistent.
+        let files = &self.criu_images.files;
+        if files.is_empty() || files.len() > MAX_CRIU_FILES {
+            return Err(invalid(
+                "criu_images.files",
+                format!("file count is outside 1..={MAX_CRIU_FILES}"),
+            ));
+        }
+        if files.len() as u32 != self.criu_images.file_count {
+            return Err(invalid(
+                "criu_images.file_count",
+                "aggregate file_count disagrees with the per-file inventory",
+            ));
+        }
+        let mut total: u64 = 0;
+        let mut previous: Option<&str> = None;
+        for file in files {
+            validate_artifact_relative_path("criu_images.files.path", &file.path)?;
+            if !file.path.starts_with("criu/") {
+                return Err(invalid(
+                    "criu_images.files.path",
+                    format!("path {:?} is not under the criu/ prefix", file.path),
+                ));
+            }
+            if previous.is_some_and(|p| file.path.as_str() <= p) {
+                return Err(invalid(
+                    "criu_images.files.path",
+                    "inventory paths must be unique and strictly ascending",
+                ));
+            }
+            previous = Some(file.path.as_str());
+            validate_checksum_hex("criu_images.files.sha256", &file.sha256)?;
+            total = total.checked_add(file.size_bytes).ok_or_else(|| {
+                invalid("criu_images.total_size_bytes", "inventory size overflows u64")
+            })?;
+        }
+        if total != self.criu_images.total_size_bytes {
+            return Err(invalid(
+                "criu_images.total_size_bytes",
+                "aggregate total disagrees with the per-file inventory",
+            ));
+        }
+
+        // Required restore capabilities: capability tokens, unique.
+        if self.required_criu_restore_capabilities.len() > MAX_CAPABILITIES {
+            return Err(invalid(
+                "required_criu_restore_capabilities",
+                "capability list exceeds the limit",
+            ));
+        }
+        let mut required = HashSet::new();
+        for capability in &self.required_criu_restore_capabilities {
+            validate_capability("required_criu_restore_capabilities", capability)?;
+            if !required.insert(capability.as_str()) {
+                return Err(invalid(
+                    "required_criu_restore_capabilities",
+                    format!("duplicate capability {capability:?}"),
+                ));
+            }
+        }
+
+        // Persisted verdict shape + agreement with recomputation.
+        let verdict = &self.eligibility;
+        if verdict.policy_version != RESTORE_POLICY_VERSION {
+            return Err(invalid(
+                "eligibility.policy_version",
+                format!(
+                    "policy version {} is not understood (this build evaluates policy {RESTORE_POLICY_VERSION})",
+                    verdict.policy_version
+                ),
+            ));
+        }
+        if verdict.eligible != verdict.reasons.is_empty() {
+            return Err(invalid(
+                "eligibility",
+                "eligible must hold exactly when no rejection reasons are recorded",
+            ));
+        }
+        if verdict.reasons.len() > 64 {
+            return Err(invalid(
+                "eligibility.reasons",
+                "reason list exceeds its bound",
+            ));
+        }
+        let recomputed = self.restore_eligibility();
+        if recomputed != *verdict {
+            return Err(invalid(
+                "eligibility",
+                "persisted verdict disagrees with the verdict recomputed from the recorded facts",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The pure restore-eligibility evaluator over this manifest's
+    /// recorded facts (§12). Deterministic, fixed reason order,
+    /// duplicates impossible by construction. Host-dependent facts
+    /// (live kernel/CRIU match) are compatibility checks, not part of
+    /// this capture-time verdict.
+    pub fn restore_eligibility(&self) -> RestoreEligibility {
+        use RestoreRejectReason as R;
+        let mut reasons: Vec<R> = Vec::new();
+        let mut reject = |r: R| {
+            if !reasons.contains(&r) {
+                reasons.push(r);
+            }
+        };
+        // Process topology: standalone own pid/net/ipc only.
+        for reference in [
+            &self.namespaces.pid,
+            &self.namespaces.net,
+            &self.namespaces.ipc,
+        ] {
+            match reference.ownership {
+                NamespaceOwnership::Own => {}
+                NamespaceOwnership::Shared | NamespaceOwnership::Joined => {
+                    reject(R::SharedNamespace)
+                }
+                NamespaceOwnership::Host => reject(R::HostNamespace),
+                NamespaceOwnership::Unknown => reject(R::UnknownNamespaceOwnership),
+            }
+        }
+        // Network: explicit mode is authoritative (G12) — a bridged
+        // container owns its namespace yet is ineligible — and the
+        // verified shape (own ns, loopback-only) must agree.
+        if self.network.mode != NetworkMode::None {
+            reject(R::UnsupportedNetworkMode);
+        }
+        match self.network.shape.netns_ownership {
+            NamespaceOwnership::Own => {}
+            NamespaceOwnership::Shared | NamespaceOwnership::Joined => {
+                reject(R::SharedNamespace)
+            }
+            NamespaceOwnership::Host => reject(R::HostNamespace),
+            NamespaceOwnership::Unknown => reject(R::UnknownNamespaceOwnership),
+        }
+        if self.network.shape.loopback_only != Some(true) {
+            reject(R::UnknownNetworkShape);
+        }
+        match self.network.shape.established_tcp {
+            EstablishedTcp::Present => reject(R::EstablishedTcpPresent),
+            EstablishedTcp::Unknown => reject(R::EstablishedTcpUnknown),
+            EstablishedTcp::AbsentProven => {}
+        }
+        // Resource posture from the typed inventory.
+        for resource in &self.resources {
+            match resource.kind {
+                ResourceKind::BindMount => reject(R::UnsupportedBindMount),
+                ResourceKind::Volume => reject(R::UnsupportedVolume),
+                ResourceKind::Device => reject(R::UnsupportedDevice),
+                ResourceKind::InitHostFile => reject(R::UnsupportedInitSupervisor),
+                ResourceKind::Tty | ResourceKind::DevConsole => reject(R::UnsupportedTty),
+                _ => {}
+            }
+        }
+        if self.destination_spec.init == Some(true) {
+            reject(R::UnsupportedInitSupervisor);
+        }
+        if self.destination_spec.privileged {
+            reject(R::PrivilegedContainer);
+        }
+        // Stdio: only false-TTY, proven dev_null/closed stdin, and
+        // proven pipe identities for both outputs are in the subset.
+        if self.stdio.tty {
+            reject(R::UnsupportedTty);
+        }
+        match self.stdio.stdin.kind {
+            StdinKind::DevNull | StdinKind::Closed => {}
+            _ => reject(R::UnsupportedStdin),
+        }
+        match (self.stdio.stdout.kind, self.stdio.stdout.pipe_inode) {
+            (StreamKind::Pipe, Some(inode)) if inode != 0 => {}
+            _ => reject(R::UnsupportedStdoutPipeIdentity),
+        }
+        match (self.stdio.stderr.kind, self.stdio.stderr.pipe_inode) {
+            (StreamKind::Pipe, Some(inode)) if inode != 0 => {}
+            _ => reject(R::UnsupportedStderrPipeIdentity),
+        }
+        // File locks: only a proven absence passes (§9).
+        match self.file_locks {
+            FileLockState::AbsentProven => {}
+            FileLockState::Present => reject(R::FileLocksPresent),
+            FileLockState::Unknown => reject(R::FileLocksUnknown),
+        }
+        // Security completeness.
+        if !self.security.is_complete() {
+            reject(R::IncompleteSecurityFacts);
+        }
+        // Architecture / cgroup / CRIU floor as artifact facts.
+        if !SUPPORTED_ARCHITECTURES.contains(&self.architecture.as_str()) {
+            reject(R::UnsupportedArchitecture);
+        }
+        if self.cgroup_mode != CgroupMode::V2 {
+            reject(R::UnsupportedCgroupMode);
+        }
+        if !CriuVersion::parse(&self.criu.version).is_ok_and(|v| v.meets_security_floor()) {
+            reject(R::UnsupportedCriuVersion);
+        }
+        RestoreEligibility {
+            policy_version: RESTORE_POLICY_VERSION,
+            eligible: reasons.is_empty(),
+            reasons,
+        }
+    }
+
+    /// V2 compatibility with a host (§11): format version is handled by
+    /// the parser; kernel/architecture/cgroup equality and the CRIU
+    /// floor remain. The capture-time agent protocol is informational
+    /// and is never compared. The artifact's required CRIU restore
+    /// capabilities must be offered by the host's live probe.
+    pub fn validate_compatibility(
+        &self,
+        host: &HostCompatibility,
+    ) -> Result<(), CompatibilityError> {
+        self.validate()
+            .map_err(CompatibilityError::InvalidManifest)?;
+        if !SUPPORTED_ARCHITECTURES.contains(&self.architecture.as_str()) {
+            return Err(CompatibilityError::UnsupportedArchitecture(
+                self.architecture.clone(),
+            ));
+        }
+        if !SUPPORTED_ARCHITECTURES.contains(&host.architecture.as_str()) {
+            return Err(CompatibilityError::UnsupportedArchitecture(
+                host.architecture.clone(),
+            ));
+        }
+        if self.architecture != host.architecture {
+            return Err(CompatibilityError::ArchitectureMismatch {
+                manifest: self.architecture.clone(),
+                host: host.architecture.clone(),
+            });
+        }
+        if self.kernel_release != host.kernel_release {
+            return Err(CompatibilityError::KernelMismatch {
+                manifest: self.kernel_release.clone(),
+                host: host.kernel_release.clone(),
+            });
+        }
+        if self.cgroup_mode != CgroupMode::V2 || host.cgroup_mode != CgroupMode::V2 {
+            return Err(CompatibilityError::CgroupModeMismatch {
+                manifest: format!("{:?}", self.cgroup_mode),
+                host: format!("{:?}", host.cgroup_mode),
+            });
+        }
+        let manifest_criu =
+            CriuVersion::parse(&self.criu.version).map_err(CompatibilityError::InvalidManifest)?;
+        if !manifest_criu.meets_security_floor() {
+            return Err(CompatibilityError::ManifestCriuBelowSecurityFloor {
+                version: manifest_criu,
+            });
+        }
+        if !host.criu_version.meets_security_floor() {
+            return Err(CompatibilityError::HostCriuBelowSecurityFloor {
+                version: host.criu_version,
+            });
+        }
+        if host.criu_version < manifest_criu {
+            return Err(CompatibilityError::HostCriuOlderThanManifest {
+                manifest: manifest_criu,
+                host: host.criu_version,
+            });
+        }
+        if !host.criu_check_passed {
+            return Err(CompatibilityError::CriuCheckFailed);
+        }
+        for capability in &self.required_criu_restore_capabilities {
+            if !host
+                .criu_restore_capabilities
+                .iter()
+                .any(|c| c == capability)
+            {
+                return Err(CompatibilityError::MissingCriuRestoreCapability {
+                    capability: capability.clone(),
+                });
+            }
+        }
+        if self.origin_instance_id != host.origin_instance_id {
+            return Err(CompatibilityError::ProvenanceMismatch {
+                manifest: self.origin_instance_id.clone(),
+                host: host.origin_instance_id.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl ParsedManifest {
+    /// Staged parse across supported versions (§2.2): size bound →
+    /// JSON value → `format_version` gate (1 or 2) → strict
+    /// version-specific deserialization → [`validate`](Self::validate).
+    /// Malformed v2 never falls back to v1: dispatch is decided by the
+    /// version field alone, before either schema is attempted.
+    pub fn from_bytes(bytes: &[u8]) -> Result<ParsedManifest, ManifestError> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(ManifestError::InputTooLarge {
+                len: bytes.len(),
+                max: MAX_MANIFEST_BYTES,
+            });
+        }
+        let value: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| ManifestError::MalformedJson(e.to_string()))?;
+        if !value.is_object() {
+            return Err(ManifestError::MalformedJson(
+                "top-level manifest value is not a JSON object".to_string(),
+            ));
+        }
+        let version = value.get("format_version").and_then(|v| v.as_u64());
+        match version {
+            Some(n) if n == FORMAT_VERSION_V1 as u64 => {
+                let manifest: CheckpointManifest = serde_json::from_value(value)
+                    .map_err(|e| ManifestError::MalformedJson(e.to_string()))?;
+                manifest.validate()?;
+                Ok(ParsedManifest::V1(manifest))
+            }
+            Some(n) if n == FORMAT_VERSION_V2 as u64 => {
+                let manifest: CheckpointManifestV2 = serde_json::from_value(value)
+                    .map_err(|e| ManifestError::MalformedJson(e.to_string()))?;
+                manifest.validate()?;
+                Ok(ParsedManifest::V2(manifest))
+            }
+            _ => {
+                let found = match value.get("format_version") {
+                    None => "missing".to_string(),
+                    Some(v) => v.to_string(),
+                };
+                Err(ManifestError::UnsupportedFormatVersion { found })
+            }
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, ManifestError> {
+        match self {
+            ParsedManifest::V1(m) => m.to_bytes(),
+            ParsedManifest::V2(m) => m.to_bytes(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ManifestError> {
+        match self {
+            ParsedManifest::V1(m) => m.validate(),
+            ParsedManifest::V2(m) => m.validate(),
+        }
+    }
+
+    pub fn format_version(&self) -> u32 {
+        match self {
+            ParsedManifest::V1(_) => FORMAT_VERSION_V1,
+            ParsedManifest::V2(_) => FORMAT_VERSION_V2,
+        }
+    }
+
+    pub fn checkpoint_id(&self) -> &str {
+        match self {
+            ParsedManifest::V1(m) => &m.checkpoint_id,
+            ParsedManifest::V2(m) => &m.checkpoint_id,
+        }
+    }
+
+    pub fn state(&self) -> ArtifactState {
+        match self {
+            ParsedManifest::V1(m) => m.state,
+            ParsedManifest::V2(m) => m.state,
+        }
+    }
+
+    /// Per-version compatibility: v1 keeps its legacy model (including
+    /// protocol equality — preserved unchanged for v1 handling); v2
+    /// uses the corrected model (informational capture protocol,
+    /// required-capability subset against live host facts).
+    pub fn validate_compatibility(
+        &self,
+        host: &HostCompatibility,
+    ) -> Result<(), CompatibilityError> {
+        match self {
+            ParsedManifest::V1(m) => m.validate_compatibility(host),
+            ParsedManifest::V2(m) => m.validate_compatibility(host),
+        }
+    }
+
+    /// All payload descriptors (rootfs + captured resources), either
+    /// version. CRIU image files are verified separately per version.
+    pub fn all_payloads(&self) -> Vec<&PayloadDescriptor> {
+        let (rootfs, resources) = match self {
+            ParsedManifest::V1(m) => (&m.rootfs.upper_archive, &m.resources),
+            ParsedManifest::V2(m) => (&m.rootfs.upper_archive, &m.resources),
+        };
+        let mut out = vec![rootfs];
+        for resource in resources {
+            if let Some(payload) = &resource.payload {
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    /// Stable restore-format rejection for v1 (future restore contract):
+    /// a v1 artifact is readable/exportable but never restore-compatible.
+    /// `None` for v2 (eligibility is a separate, fact-derived verdict).
+    pub fn restore_format_rejection(&self) -> Option<&'static str> {
+        match self {
+            ParsedManifest::V1(_) => Some("restore_format_unsupported"),
+            ParsedManifest::V2(_) => None,
+        }
+    }
+}
+
+/// Bounded text that may legitimately be empty (configured-user default,
+/// unset hostname, ...): length + control rules, no non-empty rule.
+fn check_text_or_empty(field: &'static str, value: &str, max: usize) -> Result<(), ManifestError> {
+    if value.chars().count() > max {
+        return Err(invalid(
+            field,
+            format!("value length exceeds {max} chars"),
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(invalid(field, "value contains control characters"));
+    }
+    Ok(())
+}
+
+/// The `u64` form of format version 1 for the v1 parse-time gate.
+#[allow(dead_code)]
+const FORMAT_VERSION64: u64 = FORMAT_VERSION_V1 as u64;
 
 fn check_tree_dir(canonical_root: &Path, relative: &Path) -> Result<(), ManifestError> {
     let full = walk_components(canonical_root, relative)?;
@@ -1644,7 +2807,7 @@ mod tests {
     fn valid_manifest() -> CheckpointManifest {
         let layer = format!("sha256:{}", "d".repeat(64));
         CheckpointManifest {
-            format_version: FORMAT_VERSION,
+            format_version: FORMAT_VERSION_V1,
             checkpoint_id: "ckpt-0123456789abcdef".to_string(),
             origin_instance_id: "instance-0123456789abcdef".to_string(),
             container_id: "cri-container-1".to_string(),
@@ -1777,6 +2940,10 @@ mod tests {
             },
             criu_check_passed: true,
             proto_protocol: 17,
+            criu_restore_capabilities: REQUIRED_CRIU_RESTORE_CAPABILITIES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             origin_instance_id: "instance-0123456789abcdef".to_string(),
         }
     }
@@ -2478,5 +3645,335 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    // ---- format v2 (M2.18) ----
+
+    fn complete_security() -> SecurityContext {
+        SecurityContext {
+            uid: Some(1000),
+            gid: Some(1000),
+            supplementary_gids: Some(vec![1000, 27]),
+            cap_effective: Some(0),
+            cap_permitted: Some(0),
+            cap_inheritable: Some(0),
+            cap_bounding: Some(0x3fff_ffff),
+            cap_ambient: Some(0),
+            no_new_privs: Some(true),
+            seccomp_mode: Some(SeccompMode::Filter),
+            seccomp_filter_count: Some(2),
+            apparmor_label: Some(String::new()),
+            selinux_label: Some(String::new()),
+        }
+    }
+
+    fn eligible_v2() -> CheckpointManifestV2 {
+        let v1 = valid_manifest();
+        let mut m = CheckpointManifestV2 {
+            format_version: FORMAT_VERSION_V2,
+            checkpoint_id: v1.checkpoint_id.clone(),
+            origin_instance_id: v1.origin_instance_id.clone(),
+            container_id: v1.container_id.clone(),
+            engine_container_id: v1.engine_container_id.clone(),
+            cri_container_id: v1.cri_container_id.clone(),
+            created_at_unix_ns: v1.created_at_unix_ns,
+            runtime: RuntimeIdentityV2 {
+                kiri_version: v1.runtime.kiri_version.clone(),
+                build_id: v1.runtime.build_id.clone(),
+                capture_agent_protocol: 17,
+            },
+            criu: v1.criu.clone(),
+            kernel_release: v1.kernel_release.clone(),
+            architecture: v1.architecture.clone(),
+            cgroup_mode: v1.cgroup_mode,
+            process_tree: v1.process_tree.clone(),
+            namespaces: v1.namespaces.clone(),
+            capture: v1.capture.clone(),
+            image: v1.image.clone(),
+            rootfs: v1.rootfs.clone(),
+            criu_images: CriuImageSetV2 {
+                path: CRIU_DIR.to_string(),
+                total_size_bytes: 10,
+                file_count: 2,
+                files: vec![
+                    CriuImageFile { path: "criu/core-1.img".to_string(), size_bytes: 7, sha256: "a".repeat(64) },
+                    CriuImageFile { path: "criu/pstree.img".to_string(), size_bytes: 3, sha256: "b".repeat(64) },
+                ],
+            },
+            resources: v1.resources.clone(),
+            stdio: StdioIdentity {
+                stdin: StdinIdentity { kind: StdinKind::DevNull, pipe_inode: None },
+                stdout: StreamIdentity { kind: StreamKind::Pipe, pipe_inode: Some(31277) },
+                stderr: StreamIdentity { kind: StreamKind::Pipe, pipe_inode: Some(31278) },
+                tty: false,
+            },
+            destination_spec: DestinationSpec {
+                argv: vec!["/counter".to_string()],
+                env: vec!["PATH=/usr/bin".to_string()],
+                cwd: "/".to_string(),
+                user: String::new(),
+                hostname: String::new(),
+                domainname: String::new(),
+                limits: DestinationLimits { memory_max_bytes: 0, cpu_quota: -1, cpu_period: 100_000, cpu_weight: 100, pids_max: 0, shm_size: 67_108_864, memory_swap: 0, nano_cpus: 0, cpu_shares: 0 },
+                restart_policy: RestartPolicySpec { name: "no".to_string(), max_retries: 0 },
+                tty: false,
+                open_stdin: false,
+                privileged: false,
+                caps: 0,
+                cap_add: Vec::new(),
+                cap_drop: Vec::new(),
+                security_opt: Vec::new(),
+                log_config: LogConfigSpec { kind: "json-file".to_string(), config: Default::default() },
+                stop_signal: None,
+                stop_timeout_s: None,
+                readonly_rootfs: false,
+                pid_mode: String::new(),
+                init: None,
+            },
+            security: complete_security(),
+            network: NetworkFacts {
+                mode: NetworkMode::None,
+                shape: NetworkShape { netns_ownership: NamespaceOwnership::Own, interface_count: Some(1), loopback_only: Some(true), established_tcp: EstablishedTcp::AbsentProven },
+            },
+            file_locks: FileLockState::AbsentProven,
+            required_criu_restore_capabilities: REQUIRED_CRIU_RESTORE_CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+            eligibility: RestoreEligibility { policy_version: RESTORE_POLICY_VERSION, eligible: true, reasons: Vec::new() },
+            state: ArtifactState::Complete,
+        };
+        m.eligibility = m.restore_eligibility();
+        m
+    }
+
+    fn refresh_verdict(m: &mut CheckpointManifestV2) { m.eligibility = m.restore_eligibility(); }
+
+    fn restore_codes(m: &CheckpointManifestV2) -> Vec<&'static str> {
+        m.restore_eligibility().reasons.iter().map(|r| r.code()).collect()
+    }
+
+    #[test]
+    fn v2_round_trip_and_version_dispatch() {
+        let m = eligible_v2();
+        m.validate().unwrap();
+        let bytes = m.to_bytes().unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(text.contains("\"format_version\":2"), "{text}");
+        assert!(text.contains("\"capture_agent_protocol\":17"), "{text}");
+        assert!(!text.contains("\"proto_protocol\""), "{text}");
+        match ParsedManifest::from_bytes(&bytes).unwrap() {
+            ParsedManifest::V2(parsed) => assert_eq!(parsed, m),
+            other => panic!("expected V2, got {other:?}"),
+        }
+        let v1 = valid_manifest();
+        let v1_bytes = v1.to_bytes().unwrap();
+        match ParsedManifest::from_bytes(&v1_bytes).unwrap() {
+            ParsedManifest::V1(parsed) => assert_eq!(parsed, v1),
+            other => panic!("expected V1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v2_malformed_never_falls_back_to_v1() {
+        let m = eligible_v2();
+        let mut value = serde_json::to_value(&m).unwrap();
+        value["stdio"]["stdout"]["pipe_inode"] = serde_json::json!("not-a-number");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(ParsedManifest::from_bytes(&bytes), Err(ManifestError::MalformedJson(_))));
+        let mut value = serde_json::to_value(&m).unwrap();
+        value["bogus"] = serde_json::json!(1);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(ParsedManifest::from_bytes(&bytes), Err(ManifestError::MalformedJson(_))));
+        let mut value = serde_json::to_value(valid_manifest()).unwrap();
+        value["stdio"] = serde_json::json!({});
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(ParsedManifest::from_bytes(&bytes), Err(ManifestError::MalformedJson(_))));
+        let mut value = serde_json::to_value(&m).unwrap();
+        value.as_object_mut().unwrap().remove("security");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(ParsedManifest::from_bytes(&bytes), Err(ManifestError::MalformedJson(_))));
+        let mut value = serde_json::to_value(&m).unwrap();
+        value["format_version"] = serde_json::json!(3);
+        let bytes = serde_json::to_vec(&value).unwrap();
+        assert!(matches!(ParsedManifest::from_bytes(&bytes), Err(ManifestError::UnsupportedFormatVersion { .. })));
+    }
+
+    #[test]
+    fn v2_stdio_shape_rules() {
+        let mut m = eligible_v2();
+        m.stdio.stdout.pipe_inode = None;
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.stdio.stderr.pipe_inode = Some(0);
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.stdio.stdout = StreamIdentity { kind: StreamKind::DevNull, pipe_inode: Some(5) };
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.stdio.stdin = StdinIdentity { kind: StdinKind::Pipe, pipe_inode: None };
+        refresh_verdict(&mut m);
+        m.validate().unwrap();
+        assert_eq!(restore_codes(&m), vec!["unsupported_stdin"]);
+    }
+
+    #[test]
+    fn v2_criu_inventory_rules() {
+        let mut m = eligible_v2();
+        m.criu_images.files.reverse();
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.files[1].path = "criu/core-1.img".to_string();
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.files[0].path = "../escape.img".to_string();
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.files[0].path = "rootfs/evil.img".to_string();
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.total_size_bytes += 1;
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.files.clear();
+        m.criu_images.file_count = 0;
+        m.criu_images.total_size_bytes = 0;
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.criu_images.files[0].sha256 = "Z".repeat(64);
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn v2_eligibility_core_policy() {
+        let m = eligible_v2();
+        assert!(m.restore_eligibility().eligible);
+        // G12 regression: bridged + own netns still rejects on mode.
+        let mut m = eligible_v2();
+        m.network.mode = NetworkMode::Bridge;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unsupported_network_mode"]);
+        for mode in [NetworkMode::Host, NetworkMode::Container("abc123".to_string()), NetworkMode::Custom("mynet".to_string())] {
+            let mut m = eligible_v2();
+            m.network.mode = mode;
+            refresh_verdict(&mut m);
+            assert_eq!(restore_codes(&m), vec!["unsupported_network_mode"]);
+        }
+        let mut m = eligible_v2();
+        m.network.shape.loopback_only = None;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unknown_network_shape"]);
+        let mut m = eligible_v2();
+        m.stdio.tty = true;
+        m.destination_spec.tty = true;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unsupported_tty"]);
+        let mut m = eligible_v2();
+        m.stdio.stdin = StdinIdentity { kind: StdinKind::Pipe, pipe_inode: Some(99) };
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unsupported_stdin"]);
+        let mut m = eligible_v2();
+        m.stdio.stdout.kind = StreamKind::Unknown;
+        m.stdio.stdout.pipe_inode = None;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unsupported_stdout_pipe_identity"]);
+        let mut m = eligible_v2();
+        m.file_locks = FileLockState::Present;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["file_locks_present"]);
+        let mut m = eligible_v2();
+        m.file_locks = FileLockState::Unknown;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["file_locks_unknown"]);
+        let mut m = eligible_v2();
+        m.security.cap_ambient = None;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["incomplete_security_facts"]);
+        let mut m = eligible_v2();
+        m.security.apparmor_label = None;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["incomplete_security_facts"]);
+        let mut m = eligible_v2();
+        m.network.shape.established_tcp = EstablishedTcp::Present;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["established_tcp_present"]);
+        let mut m = eligible_v2();
+        m.network.shape.established_tcp = EstablishedTcp::Unknown;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["established_tcp_unknown"]);
+        for (kind, code) in [(ResourceKind::BindMount, "unsupported_bind_mount"), (ResourceKind::Volume, "unsupported_volume"), (ResourceKind::Device, "unsupported_device"), (ResourceKind::InitHostFile, "unsupported_init_supervisor")] {
+            let mut m = eligible_v2();
+            m.resources.push(ResourceDescriptor {
+                id: format!("extra-{code}"),
+                kind,
+                required: false,
+                disposition: ResourceDisposition::ExternalMustSupply,
+                payload: None,
+                mount_target: if kind == ResourceKind::Device { None } else { Some("/extra".to_string()) },
+                criu_label: None,
+            });
+            refresh_verdict(&mut m);
+            assert!(restore_codes(&m).contains(&code), "{kind:?}: {:?}", restore_codes(&m));
+        }
+        let mut m = eligible_v2();
+        m.stdio.tty = true;
+        m.destination_spec.tty = true;
+        m.file_locks = FileLockState::Unknown;
+        m.network.mode = NetworkMode::Bridge;
+        refresh_verdict(&mut m);
+        assert_eq!(restore_codes(&m), vec!["unsupported_network_mode", "unsupported_tty", "file_locks_unknown"]);
+        let rendered = format!("{:?}", m.eligibility);
+        assert!(!rendered.contains("counter"), "{rendered}");
+    }
+
+    #[test]
+    fn v2_persisted_verdict_must_match_recomputation() {
+        let mut m = eligible_v2();
+        m.eligibility.eligible = false;
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.eligibility.reasons = vec![RestoreRejectReason::FileLocksUnknown];
+        m.eligibility.eligible = false;
+        assert!(m.validate().is_err());
+        let mut m = eligible_v2();
+        m.eligibility.policy_version = 99;
+        assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn v2_network_mode_wire_shape() {
+        for (mode, snippet) in [
+            (NetworkMode::None, "\"kind\":\"none\""),
+            (NetworkMode::Bridge, "\"kind\":\"bridge\""),
+            (NetworkMode::Host, "\"kind\":\"host\""),
+            (NetworkMode::Container("abc".to_string()), "\"kind\":\"container\",\"target\":\"abc\""),
+            (NetworkMode::Custom("mynet".to_string()), "\"kind\":\"custom\",\"target\":\"mynet\""),
+        ] {
+            let mut m = eligible_v2();
+            m.network.mode = mode;
+            refresh_verdict(&mut m);
+            let text = String::from_utf8(m.to_bytes().unwrap()).unwrap();
+            assert!(text.contains(snippet), "{snippet} in {text}");
+            match ParsedManifest::from_bytes(m.to_bytes().unwrap().as_slice()).unwrap() {
+                ParsedManifest::V2(parsed) => assert_eq!(parsed.network.mode, m.network.mode),
+                other => panic!("expected V2, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn v2_compatibility_ignores_capture_protocol_but_requires_capabilities() {
+        let m = eligible_v2();
+        let mut host = host_fixture();
+        host.proto_protocol = 99;
+        m.validate_compatibility(&host).unwrap();
+        let mut host = host_fixture();
+        host.criu_restore_capabilities.retain(|c| c != "inherit-fd");
+        match m.validate_compatibility(&host) {
+            Err(CompatibilityError::MissingCriuRestoreCapability { capability }) => assert_eq!(capability, "inherit-fd"),
+            other => panic!("expected missing capability, got {other:?}"),
+        }
+        let mut host = host_fixture();
+        host.proto_protocol = 18;
+        assert!(matches!(valid_manifest().validate_compatibility(&host), Err(CompatibilityError::ProtocolMismatch { .. })));
+        assert_eq!(ParsedManifest::V1(valid_manifest()).restore_format_rejection(), Some("restore_format_unsupported"));
+        assert_eq!(ParsedManifest::V2(m).restore_format_rejection(), None);
     }
 }
