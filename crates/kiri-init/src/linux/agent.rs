@@ -209,6 +209,15 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
     // Starts that failed after they were answered `starting`: the error the
     // daemon's next `AwaitStart` for that id gets.
     let mut failed_starts: HashMap<String, String> = HashMap::new();
+    // Restore-preparation attempts owned by this agent (M2.19):
+    // keyed by daemon-generated attempt id; each entry owns its
+    // staging tree, overlay mount, etc staging, fresh cgroup,
+    // stdio pipes and guardian until discarded.
+    let mut restore_preps: HashMap<String, super::restore_prepare::PreparedRestore> =
+        HashMap::new();
+    let restore_mounts: std::sync::Arc<dyn super::restore_prepare::MountOps> =
+        std::sync::Arc::new(super::restore_prepare::RealMountOps);
+    super::restore_prepare::cleanup_stale_restore(paths, &super::restore_prepare::RealCgroupCtl, std::path::Path::new("/run/kiri"));
     let mut fds: Vec<libc::pollfd> = Vec::with_capacity(16);
     let mut frame = Vec::with_capacity(4096);
     let mut out = Vec::with_capacity(4096);
@@ -596,6 +605,71 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&e).encode(&mut out),
                     }
+                }
+                // Restore preparation (M2.19): bounded inline work
+                // under the daemon's artifact lease; never starts
+                // CRIU or a workload process. See restore_prepare.rs.
+                Ok(Msg::RestorePrepareQuery(request)) => {
+                    let owned = request.to_owned();
+                    if restore_preps.contains_key(&owned.attempt_id) {
+                        let report = kiri_proto::RestorePrepareReportOwned {
+                            ok: false,
+                            error_code: kiri_proto::restore_prep::ERR_PREPARATION_FAILED.to_string(),
+                            stage: kiri_proto::restore_prep::STAGE_VALIDATE,
+                            reason_code: String::new(),
+                            detail: "attempt id already prepared".to_string(),
+                            degraded: false,
+                            attempt_id: owned.attempt_id.clone(),
+                            checkpoint_id: owned.checkpoint_id.clone(),
+                            new_container_id: owned.new_container_id.clone(),
+                            criu_files_verified: 0,
+                            staged_bytes: 0,
+                            cgroup_name: String::new(),
+                            new_stdout_pipe_inode: 0,
+                            new_stderr_pipe_inode: 0,
+                            stdin_kind: owned.stdin_kind,
+                        };
+                        kiri_proto::encode_restore_prepare_report(&mut out, &report)
+                    } else {
+                        let (report, prepared) = super::restore_prepare::prepare(
+                            paths,
+                            &owned,
+                            &super::restore_prepare::UnsupportedGuardianOps,
+                            restore_mounts.clone(),
+                            std::sync::Arc::new(super::restore_prepare::RealCgroupCtl),
+                            std::path::Path::new("/run/kiri"),
+                            &super::restore_extract::ExtractFaults::default(),
+                            None,
+                        );
+                        if let Some(p) = prepared {
+                            restore_preps.insert(p.attempt_id.clone(), p);
+                        }
+                        kiri_proto::encode_restore_prepare_report(&mut out, &report)
+                    }
+                }
+                Ok(Msg::RestorePrepareDiscard { attempt_id }) => {
+                    let (ok, degraded, detail) = match restore_preps.remove(attempt_id) {
+                        Some(p) => {
+                            let d = p.discard();
+                            (true, d, if d { "discard completed with degraded leftovers".to_string() } else { String::new() })
+                        }
+                        // Idempotent: unknown attempts (already
+                        // discarded, or rolled back after a failed
+                        // prepare) discard cleanly.
+                        None => (true, false, String::new()),
+                    };
+                    let report = kiri_proto::RestorePrepareDiscardReportOwned {
+                        ok,
+                        error_code: if ok {
+                            String::new()
+                        } else {
+                            kiri_proto::restore_prep::ERR_PREPARATION_FAILED.to_string()
+                        },
+                        detail,
+                        degraded,
+                        attempt_id: attempt_id.to_string(),
+                    };
+                    kiri_proto::encode_restore_prepare_discard_report(&mut out, &report)
                 }
                 Ok(Msg::StatsRequest) => {
                     let (mem_total_kib, mem_available_kib, mem_balloon_kib, mem_committed_kib) =
