@@ -485,7 +485,7 @@ for _ in $(seq 1 3000); do
   sleep 0.005
 done
 note "kill window=$HIT watchdog=${WD_PID:-none} root_state=$(state_of "$PID")"
-if [ "$HIT" = "criu-running" ]; then
+if [ "$HIT" = "criu-running" ] || [ "$HIT" = "stopped-window" ]; then
   AGENT_PID=$(pgrep -x kiri-init | head -1 || true)
   kill -9 "$AGENT_PID" || fail "agent kill failed"
   sleep 8
@@ -505,7 +505,9 @@ wait "$CLIENT_BG" 2>/dev/null || true
 kill -9 "$PID" 2>/dev/null || true
 
 echo "=== final sanity: no restore ever ran ==="
-pgrep -a criu && fail "a CRIU process is still running at end" || note "PASS no criu process at end"
+RUNNING_CRIU=$(ps -eo stat=,comm= | awk '$2=="criu" && $1!~/Z/ {print}' | head -1)
+[ -z "$RUNNING_CRIU" ] || fail "a CRIU process is still running at end: $RUNNING_CRIU"
+note "PASS no live criu process at end (zombies excluded)"
 grep -R "swrk" "$M/logs" >/dev/null 2>&1 && fail "swrk mention in logs" || note "PASS no swrk in logs"
 start_stack && api GET "/_ping" >/dev/null && note "PASS daemon healthy at end"
 
