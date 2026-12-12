@@ -19,6 +19,15 @@ M2.12 fact relied on below is restated where it is used.
 `c2d92c2176588796252ab2a45756d48bd65288da` at reconnaissance time. File and
 symbol references are to that HEAD unless stated otherwise.
 
+**M2.18 update:** format version 2 is specified in §2.5–§2.11 and
+implemented (`CheckpointManifestV2`, `ParsedManifest` in
+`checkpoint.rs`). New captures are written as v2; v1 artifacts remain
+readable, listable, inspectable and exportable with unchanged
+semantics, and a future restore must reject v1 with
+`restore_format_unsupported` before any CRIU invocation. No restore
+is implemented by M2.18. The M2.17 adoption constraints C1–C6 (§9.1)
+are mandatory for any later restore milestone.
+
 Labels: **[Implemented]** = present and tested by M2.13 code.
 **[Specified]** = contract defined here, implementation deferred to a later
 milestone. **[M2.12]** = experimentally observed in the PoC.
@@ -99,7 +108,11 @@ because every field above is security- or compatibility-relevant.
 
 ### 2.2 Versioning rules **[Implemented]**
 
-- `FORMAT_VERSION = 1` is the only supported version in M2.13.
+- Format version 1 was the only supported version in M2.13. M2.18 adds
+  version 2: `format_version` 1 selects the v1 schema, 2 selects the v2
+  schema (§2.5), anything else is `UnsupportedFormatVersion` decided
+  before either schema is attempted. There is no fallback: a malformed
+  v2 body is never reinterpreted as v1.
 - Parsing is staged: (1) reject input longer than `MAX_MANIFEST_BYTES`
   (1 MiB) before parsing; (2) parse to a JSON value and read
   `format_version` — missing, non-integer, or `!= 1` is
@@ -109,10 +122,9 @@ because every field above is security- or compatibility-relevant.
   therefore never partially deserialized into a default or partial
   manifest, and never silently interpreted. Truncated or malformed JSON
   is a distinct error (`MalformedJson`), never an empty manifest.
-- A future `format_version = 2` requires new code and a spec revision.
-  Adding an *optional* field is still a version bump under this contract,
-  because v1 readers deny unknown fields. Format evolution is by version,
-  not by tolerance.
+- Adding an *optional* field is still a version bump under this
+  contract, because readers deny unknown fields. Format evolution is
+  by version, not by tolerance.
 - The version is a `u32` in the manifest, not the Kiri release version:
   many Kiri releases must be able to write/read format 1, and format 1
   says nothing by itself about restore compatibility (next section).
@@ -133,6 +145,15 @@ separately **[Implemented as the `validate_compatibility` hook]**:
    require string equality of the Kiri release, because the protocol plus
    provenance checks are the operative gates — a future milestone may
    tighten this with evidence.
+   **M2.18 correction (v2 only):** the v1 protocol-equality rule conflated
+   the capture-time wire protocol with restore capability. In v2 the
+   capture protocol is renamed `capture_agent_protocol` and is
+   *informational only* — never compared for equality. V2 runtime
+   compatibility is: artifact requires a named set of CRIU restore
+   capabilities (`required_criu_restore_capabilities`, §2.9), and the
+   *restore host's live trusted probe* must offer every one of them.
+   V1 handling is unchanged (legacy equality retained for v1 artifacts
+   only, so existing v1 list/compatibility behavior does not move).
 3. **Kernel compatibility** — `kernel_release` exactly equals the host's
    and `architecture` is supported (`x86_64`, `aarch64`) and equal.
    Exact-match is deliberate for v1: CRIU images are tied to kernel ABI
@@ -161,6 +182,106 @@ returns distinct errors per dimension (`ArchitectureMismatch`,
 `CriuCheckFailed`, …) so a later API layer can map them honestly instead
 of collapsing them into one "incompatible" error. `HostCompatibility`
 carries the host's facts; the manifest is never mutated to fit the host.
+
+
+### 2.5 Format version 2 — overview **[Implemented, M2.18]**
+
+`CheckpointManifestV2` keeps every v1 field name and meaning (no silent
+reinterpretation) and adds, as required top-level objects: `stdio`
+(§2.6), `destination_spec` (§2.7), `security` (§2.8), `network` (§2.9
+mode/shape), `file_locks` (§2.10), `required_criu_restore_capabilities`
+(§2.9), `eligibility` (§2.11), and a per-file CRIU inventory inside
+`criu_images.files[]` (§5.1). `runtime` becomes
+`{kiri_version, build_id, capture_agent_protocol}`. Parsing is staged
+exactly as §2.2 with the version selecting the schema; structural
+validation runs the unchanged shared-field rules (via the v1 view) plus
+the v2-only rules below, in fixed order, before any filesystem access.
+New captures are always v2. `ParsedManifest` is the version-dispatched
+reader used by the registry for list/inspect/export of either version.
+
+### 2.6 Stdio identity (§5 of the M2.18 task) **[Implemented]**
+
+| Field | Meaning |
+|---|---|
+| `stdio.stdout` / `stdio.stderr` | `{kind: pipe\|dev_null\|tty\|other\|closed\|unknown, pipe_inode: u64\|null}` — sampled by the agent from the actual captured root FDs (`/proc/<pid>/fd/{1,2}`) inside the verified leave-stopped window, identity re-verified before/after. `pipe` ⇒ proven non-zero inode (the future CRIU `inherit_fd` key); non-pipe ⇒ no inode. Unprovable ⇒ `unknown`, never a fabricated/zero inode |
+| `stdio.stdin` | `{kind: dev_null\|closed\|pipe\|unsupported\|unknown, pipe_inode}` — a pipe's identity is recorded when proven, but open stdin is restore-ineligible in the initial subset regardless |
+| `stdio.tty` | TTY/console semantics, determined independently (agent TTY fact + spec + sampled fd kinds), never inferred from pipe absence. Must equal `destination_spec.tty` structurally |
+
+### 2.7 Destination spec **[Implemented]**
+
+The minimum Engine `Spec` subset needed to construct/manage a restored
+container identity (§6 of the task): `argv` (entrypoint+cmd merged),
+`env`, `cwd` (absolute), `user` (as configured), `hostname`,
+`domainname`, `limits` (all Engine `Limits` fields), `restart_policy`,
+`tty`, `open_stdin`, `privileged`, `caps`, `cap_add`, `cap_drop`,
+`security_opt`, `log_config`, `stop_signal`, `stop_timeout_s`,
+`readonly_rootfs`, `pid_mode`, `init`. Excluded on purpose: mounts,
+volumes, devices, ports, aliases, labels and network attachments —
+they are eligibility-rejecting resources (§4.3) that the initial
+restore subset never recreates. **Sensitivity:** `argv`/`env` (and log
+options) can contain secrets; they exist only inside the protected
+artifact boundary, are required for correct post-restore Engine
+records/restart semantics, and are never logged raw (errors carry
+lengths/codes, never values). No encryption/authenticity is claimed.
+
+### 2.8 Security context **[Implemented]**
+
+Authoritative capture-time facts from the actual root process
+(`/proc/<pid>/status`, `/proc/<pid>/attr/current`), sampled in the
+stopped window — never caller-supplied spec values: `uid`, `gid`,
+`supplementary_gids`, `cap_effective/permitted/inheritable/bounding/
+ambient` (u64 bitmasks), `no_new_privs`, `seccomp_mode`
+(`disabled|strict|filter`), `seccomp_filter_count`, `apparmor_label`,
+`selinux_label`. Every field is nullable where `null` = unknown
+(missing/malformed/permission-denied): a permission error is not an
+empty label and a missing field is not a safe default. `Some("")`
+means known-unconfined. Unknown security state is restore-ineligible.
+Exactness policy for a future restore: restored credentials/caps must
+match the captured sets exactly (kernel-forced differences kill the
+restore; no subset relaxation is claimed as safe). No field here
+cryptographically authenticates CRIU-restored credentials.
+
+### 2.9 Network mode, shape, and required capabilities **[Implemented]**
+
+`network.mode`: `{kind: none|bridge|host|container|custom, target?}` —
+the explicit configured Engine mode (`container:<id>` / network name
+carried as `target` for provenance). `network.shape`:
+`{netns_ownership, interface_count?, loopback_only?,
+established_tcp: present|absent_proven|unknown}` — verified by the
+agent from namespace inode comparison and the root's net tables in the
+stopped window. This fixes finding G12: own-netns alone never implies
+`none`; a bridged container records `bridge` and is restore-ineligible
+even though it owns its namespace. `required_criu_restore_capabilities`
+is the artifact-side requirement list (`swrk-restore-sibling`,
+`inherit-fd`, `external-mounts` — the M2.17-proven RPC features),
+distinct from capture-observed `criu.build_capabilities` (informational)
+and from live restore-host probe results (checked only by a future
+restore).
+
+### 2.10 File-lock evidence **[Implemented — conservative]**
+
+`file_locks: present|absent_proven|unknown`. M2.18 claims
+`absent_proven` never: no `filelocks.img` does not prove absence, and a
+`/proc/locks` snapshot cannot prove completeness (OFD locks, locks
+without a visible holder PID, locks held via passed FDs). A captured
+`criu/filelocks.img` proves `present`; otherwise `unknown`. Only
+`absent_proven` could pass the initial restore rule, so every M2.18
+capture is restore-ineligible on this fact alone until a complete
+proof exists. The artifact remains valid for forensics/export.
+
+### 2.11 Persisted restore eligibility **[Implemented]**
+
+`eligibility: {policy_version: 1, eligible: bool, reasons: [code…]}` —
+the pure evaluator's verdict over the recorded facts (§6.3). Structural
+validation recomputes the verdict and requires exact agreement, so a
+stored verdict can never disagree with its own facts. Reason codes are
+stable snake_case (`unsupported_network_mode`, `unsupported_tty`,
+`unsupported_stdin`, `unsupported_stdout_pipe_identity`,
+`file_locks_unknown`, `incomplete_security_facts`,
+`established_tcp_unknown`, …; §6.3) and carry no workload values.
+A structurally valid but ineligible artifact is a legitimate forensic
+artifact: capture admission (the M2.14/M2.15 gate) is unchanged, and
+eligibility never blocks publication of an honest capture.
 
 ### 2.4 Structural validation **[Implemented]**
 
@@ -446,6 +567,14 @@ callers.
 
 Scope and limits, explicitly:
 
+- **Format 2 closes the format-1 gap:** `criu_images.files[]` records
+  every CRIU image's artifact-relative path (under `criu/`, strictly
+  ascending, no duplicates/escapes), size, and streaming SHA-256,
+  with aggregate count/size cross-checked structurally. Registry
+  verification requires exact set equality between the recorded
+  inventory and the directory (no added/removed image passes) plus a
+  per-file streaming hash. Aggregate fields alone are never sufficient
+  verification in v2.
 - The `criu/` directory has **no per-file checksum list in format 1**:
   CRIU owns that file set, and a canonical tree-digest (ordering,
   inclusion rules) needs capture-time design. Format 1 records directory
@@ -610,6 +739,31 @@ gated facts synthetically.
   a provisioning requirement for the capture milestone, recorded here so
   eligibility is never mistaken for host readiness. macOS/VM and
   rootless checkpointing remain out of scope (M2.11 §3.9, §9).
+
+### 6.5 Restore-eligibility policy for format v2 (M2.18) **[Implemented evaluator]**
+
+Distinct from the capture-admission evaluator (§6.1–§6.4, unchanged):
+this pure evaluator runs over *recorded v2 facts* and its verdict is
+persisted (§2.11). Initial subset — all must hold: format v2;
+standalone container with own pid/net/ipc namespaces; explicit
+`network_mode=none` with own netns, loopback-only shape and proven
+no-established-TCP; no TTY; stdin `dev_null`/`closed`; proven stdout/
+stderr pipe inodes; no binds/volumes/devices/`--init`/privileged;
+`file_locks=absent_proven`; complete security facts; complete spec
+metadata; complete per-file CRIU checksums (structural); supported
+architecture/cgroup-v2/CRIU floor. Stable reason codes (fixed
+evaluation order, complete set): `shared_namespace`, `host_namespace`,
+`unknown_namespace_ownership`, `unsupported_network_mode`,
+`unknown_network_shape`, `established_tcp_present`,
+`established_tcp_unknown`, `unsupported_tty`, `unsupported_stdin`,
+`unsupported_stdout_pipe_identity`, `unsupported_stderr_pipe_identity`,
+`unsupported_bind_mount`, `unsupported_volume`, `unsupported_device`,
+`unsupported_init_supervisor`, `privileged_container`,
+`file_locks_present`, `file_locks_unknown`,
+`incomplete_security_facts`, `incomplete_spec_metadata`,
+`unsupported_architecture`, `unsupported_cgroup_mode`,
+`unsupported_criu_version`. V1 artifacts have no verdict: a future
+restore rejects them with `restore_format_unsupported` before CRIU.
 
 ---
 
@@ -852,6 +1006,32 @@ decision — recorded metadata is only as good as provenance, decoded
 metadata is only as good as the CRIU version floor. Deferred to the
 restore milestone (§9); M2.13 takes no position beyond "both, cross-checked,
 mismatch rejects" being the safe default.
+
+---
+
+### 9.1 Mandatory restore-adoption constraints C1–C6 (M2.17, recorded M2.18)
+
+Accepted as binding design requirements for any future restore
+implementation (evidence: `checkpoint-restore-adoption-poc-report.md`).
+**M2.18 implements none of these**; recording them is the deliverable.
+
+- **C1 — Two-stage CRIU barrier.** Post-restore is the CRIU-enforced
+  abort point; a negative pre-resume response is not an abort (CRIU
+  4.3.1 resumes anyway) and requires a freeze-held kill transaction
+  with positive empty-tree verification.
+- **C2 — Agent reaping preserves CRIU exit status** for `CLONE_PARENT`
+  children; the generic waitpid map-miss discard must not silently
+  drop it (pending-exit record or pidfd/`__WALL` path).
+- **C3 — Guardian recovery first action is pidfd SIGSTOP**, in native
+  code, on agent-loss detection.
+- **C4 — Restore spawn is clone3-only** and fails closed if atomic
+  pidfd creation cannot be provided (no clone2 fallback).
+- **C5 — Fresh destination cgroup per restore attempt**; never reuse
+  a killed/frozen destination cgroup (reused cgroups SIGKILL new
+  clones on kernel 6.8).
+- **C6 — Helper processes tracked by identity and pidfd**, including
+  processes outside the destination cgroup; cgroup membership alone
+  is cooperative containment.
 
 ---
 
