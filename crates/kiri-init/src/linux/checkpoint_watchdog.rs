@@ -1605,6 +1605,7 @@ fn close_other_fds() {
     }
 }
 
+#[allow(dead_code)] // test-only shorthand for watchdog_main_with
 fn watchdog_main(stream: UnixStream) -> i32 {
     watchdog_main_with(stream, None, false)
 }
@@ -1661,8 +1662,7 @@ fn watchdog_main_with(
                         let parsed = (|| -> Option<(u64, usize)> {
                             let secs: u64 = fields[2].parse().ok()?;
                             let max_out: usize = fields[3].parse().ok()?;
-                            (secs >= 1
-                                && secs <= MAX_LAUNCH_TIMEOUT_SECS
+                            ((1..=MAX_LAUNCH_TIMEOUT_SECS).contains(&secs)
                                 && max_out <= MAX_LAUNCH_OUTPUT)
                                 .then_some((secs, max_out))
                         })();

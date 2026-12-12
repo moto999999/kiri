@@ -814,9 +814,8 @@ pub fn capture<R: ProbeRunner>(
             timed_out: out.timed_out,
             output_truncated: out.output_truncated,
         })
-        .map_err(|e| {
+        .inspect_err(|e| {
             supervision_failed = Some(e.clone());
-            e
         });
     // From here the tree may be stopped (leave-stopped success, or a
     // failed dump that left tasks stopped): every path below resumes
