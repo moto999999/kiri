@@ -1,0 +1,47 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-b3b1589e83d0dda1c0959af9 cgroup=restore-attempt-b3b1589e83d0dda1c0959af9 root_pid=0
+FRAME t_ms=122 OUTPUT id=m220-helper-1 stream=Stdout data=counter=20 pid=1
+child=20 pid=2
+FRAME t_ms=334 OUTPUT id=m220-helper-1 stream=Stdout data=counter=21 pid=1
+child=21 pid=2
+EXEC_REPORT ok=true code= stage=17 degraded=false root_pid=14847 root_starttime=21483 criu_pid=14843 criu_exit=0 helpers=1 criu_success=true detail=adopted
+EXEC_OK root_pid=14847 criu_pid=14843
+DRAIN t_ms=192 OUTPUT id=m220-helper-1 stream=Stdout data=counter=22 pid=1
+child=22 pid=2
+DRAIN t_ms=404 OUTPUT id=m220-helper-1 stream=Stdout data=counter=23 pid=1
+child=23 pid=2
+DRAIN t_ms=615 OUTPUT id=m220-helper-1 stream=Stdout data=counter=24 pid=1
+DRAIN t_ms=618 OUTPUT id=m220-helper-1 stream=Stdout data=child=24 pid=2
+DRAIN t_ms=827 OUTPUT id=m220-helper-1 stream=Stdout data=counter=25 pid=1
+DRAIN t_ms=829 OUTPUT id=m220-helper-1 stream=Stdout data=child=25 pid=2
+DRAIN t_ms=1039 OUTPUT id=m220-helper-1 stream=Stdout data=counter=26 pid=1
+DRAIN t_ms=1041 OUTPUT id=m220-helper-1 stream=Stdout data=child=26 pid=2
+DRAIN t_ms=1251 OUTPUT id=m220-helper-1 stream=Stdout data=counter=27 pid=1
+DRAIN t_ms=1253 OUTPUT id=m220-helper-1 stream=Stdout data=child=27 pid=2
+DRAIN t_ms=1462 OUTPUT id=m220-helper-1 stream=Stdout data=counter=28 pid=1
+DRAIN t_ms=1464 OUTPUT id=m220-helper-1 stream=Stdout data=child=28 pid=2
+DRAIN t_ms=1674 OUTPUT id=m220-helper-1 stream=Stdout data=counter=29 pid=1
+DRAIN t_ms=1676 OUTPUT id=m220-helper-1 stream=Stdout data=child=29 pid=2
+DRAIN t_ms=1876 OUTPUT id=m220-helper-1 stream=Stdout data=counter=30 pid=1
+DRAIN t_ms=1877 OUTPUT id=m220-helper-1 stream=Stdout data=child=30 pid=2
+DRAIN t_ms=2086 OUTPUT id=m220-helper-1 stream=Stdout data=counter=31 pid=1
+DRAIN t_ms=2089 OUTPUT id=m220-helper-1 stream=Stdout data=child=31 pid=2
+DRAIN t_ms=2299 OUTPUT id=m220-helper-1 stream=Stdout data=counter=32 pid=1
+DRAIN t_ms=2301 OUTPUT id=m220-helper-1 stream=Stdout data=child=32 pid=2
+DRAIN t_ms=2509 OUTPUT id=m220-helper-1 stream=Stdout data=counter=33 pid=1
+DRAIN t_ms=2511 OUTPUT id=m220-helper-1 stream=Stdout data=child=33 pid=2
+DRAIN t_ms=2721 OUTPUT id=m220-helper-1 stream=Stdout data=counter=34 pid=1
+DRAIN t_ms=2723 OUTPUT id=m220-helper-1 stream=Stdout data=child=34 pid=2
+DRAIN t_ms=2932 OUTPUT id=m220-helper-1 stream=Stdout data=counter=35 pid=1
+DRAIN t_ms=2934 OUTPUT id=m220-helper-1 stream=Stdout data=child=35 pid=2
+DRAIN t_ms=3143 OUTPUT id=m220-helper-1 stream=Stdout data=counter=36 pid=1
+RESTORED_OUTPUT saw=true
+DRAIN t_ms=2 OUTPUT id=m220-helper-1 stream=Stdout data=child=36 pid=2
+DRAIN t_ms=13 EXITED id=m220-helper-1 code=137
+RESTORED_KILLED code=Some(137)
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 3.64s
+

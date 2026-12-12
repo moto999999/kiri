@@ -1,0 +1,10 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-621d61b135b197531be57187 cgroup=restore-attempt-621d61b135b197531be57187 root_pid=0
+EXEC_REPORT ok=false code=restore_execution_failed stage=14 degraded=false root_pid=14299 root_starttime=8172 criu_pid=14296 criu_exit=1 helpers=0 criu_success=false detail=negative post-restore (test hook)
+EXEC_ERR_EXPECTED stage=14 code=restore_execution_failed
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 0.23s
+

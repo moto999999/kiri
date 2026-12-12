@@ -1,0 +1,23 @@
+RESTORE-EXEC t_ms=153312 attempt=attempt-9ebcc3139d5cd784eac0679c probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=153323 attempt=attempt-9ebcc3139d5cd784eac0679c criu-spawned pid=14591 starttime=15332 gated
+RESTORE-EXEC t_ms=153323 attempt=attempt-9ebcc3139d5cd784eac0679c pending-registered pid=14591 starttime=15332
+RESTORE-EXEC t_ms=153323 attempt=attempt-9ebcc3139d5cd784eac0679c gate-released
+RESTORE-EXEC t_ms=153323 attempt=attempt-9ebcc3139d5cd784eac0679c restore-request-sent
+RESTORE-EXEC t_ms=153324 attempt=attempt-9ebcc3139d5cd784eac0679c notify pre-restore pid=None
+RESTORE-EXEC t_ms=153324 attempt=attempt-9ebcc3139d5cd784eac0679c notify setup-namespaces pid=Some(14594)
+RESTORE-EXEC t_ms=153357 attempt=attempt-9ebcc3139d5cd784eac0679c notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=153358 attempt=attempt-9ebcc3139d5cd784eac0679c notify post-restore pid=Some(14594)
+RESTORE-EXEC t_ms=153358 attempt=attempt-9ebcc3139d5cd784eac0679c dest-frozen
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c post-restore-census-ok root=14594 starttime=15332
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c post-restore-security-ok
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c process-registered pid=14594 (restoring)
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c respond script=post-restore success=true
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c dest-thawed
+RESTORE-EXEC t_ms=153359 attempt=attempt-9ebcc3139d5cd784eac0679c notify network-unlock pid=None
+RESTORE-EXEC t_ms=153416 attempt=attempt-9ebcc3139d5cd784eac0679c notify pre-resume pid=None
+RESTORE-EXEC t_ms=153416 attempt=attempt-9ebcc3139d5cd784eac0679c dest-frozen
+RESTORE-EXEC t_ms=153417 attempt=attempt-9ebcc3139d5cd784eac0679c pre-resume-verify-ok
+RESTORE-EXEC t_ms=153417 attempt=attempt-9ebcc3139d5cd784eac0679c respond script=pre-resume success=true
+kiri-init guardian: agent lost; recovery proven=true killed=3

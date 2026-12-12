@@ -1,0 +1,22 @@
+RESTORE-EXEC t_ms=81709 attempt=attempt-621d61b135b197531be57187 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=81719 attempt=attempt-621d61b135b197531be57187 criu-spawned pid=14296 starttime=8171 gated
+RESTORE-EXEC t_ms=81719 attempt=attempt-621d61b135b197531be57187 pending-registered pid=14296 starttime=8171
+RESTORE-EXEC t_ms=81719 attempt=attempt-621d61b135b197531be57187 gate-released
+RESTORE-EXEC t_ms=81719 attempt=attempt-621d61b135b197531be57187 restore-request-sent
+RESTORE-EXEC t_ms=81720 attempt=attempt-621d61b135b197531be57187 notify pre-restore pid=None
+RESTORE-EXEC t_ms=81721 attempt=attempt-621d61b135b197531be57187 notify setup-namespaces pid=Some(14299)
+RESTORE-EXEC t_ms=81750 attempt=attempt-621d61b135b197531be57187 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=81751 attempt=attempt-621d61b135b197531be57187 notify post-restore pid=Some(14299)
+RESTORE-EXEC t_ms=81751 attempt=attempt-621d61b135b197531be57187 dest-frozen
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 post-restore-census-ok root=14299 starttime=8172
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 post-restore-security-ok
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 process-registered pid=14299 (restoring)
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 failed stage=14 negative post-restore (test hook)
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 respond script=post-restore success=false
+RESTORE-EXEC t_ms=81752 attempt=attempt-621d61b135b197531be57187 dest-thawed
+RESTORE-EXEC t_ms=81753 attempt=attempt-621d61b135b197531be57187 criu-exited code=1
+RESTORE-EXEC t_ms=81753 attempt=attempt-621d61b135b197531be57187 kill-txn-start
+RESTORE-EXEC t_ms=81753 attempt=attempt-621d61b135b197531be57187 dest-frozen
+RESTORE-EXEC t_ms=81773 attempt=attempt-621d61b135b197531be57187 kill-txn-done degraded=false helpers_killed=0

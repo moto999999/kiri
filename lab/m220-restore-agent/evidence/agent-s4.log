@@ -1,0 +1,5 @@
+RESTORE-EXEC t_ms=152532 attempt=attempt-66d03410315cd10ee7786000 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=152542 attempt=attempt-66d03410315cd10ee7786000 criu-spawned pid=14430 starttime=15254 gated
+RESTORE-EXEC t_ms=152542 attempt=attempt-66d03410315cd10ee7786000 pending-registered pid=14430 starttime=15254
+RESTORE-EXEC t_ms=152542 attempt=attempt-66d03410315cd10ee7786000 gate-released
+kiri-init guardian: agent lost; recovery proven=true killed=1

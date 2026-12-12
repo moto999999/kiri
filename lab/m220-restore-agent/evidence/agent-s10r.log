@@ -1,0 +1,27 @@
+RESTORE-EXEC t_ms=219806 attempt=attempt-50d15fb9467722e9e3d2b6ea probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=219816 attempt=attempt-50d15fb9467722e9e3d2b6ea criu-spawned pid=14948 starttime=21981 gated
+RESTORE-EXEC t_ms=219816 attempt=attempt-50d15fb9467722e9e3d2b6ea pending-registered pid=14948 starttime=21981
+RESTORE-EXEC t_ms=219816 attempt=attempt-50d15fb9467722e9e3d2b6ea gate-released
+RESTORE-EXEC t_ms=219816 attempt=attempt-50d15fb9467722e9e3d2b6ea restore-request-sent
+RESTORE-EXEC t_ms=219817 attempt=attempt-50d15fb9467722e9e3d2b6ea notify pre-restore pid=None
+RESTORE-EXEC t_ms=219818 attempt=attempt-50d15fb9467722e9e3d2b6ea notify setup-namespaces pid=Some(14951)
+RESTORE-EXEC t_ms=219848 attempt=attempt-50d15fb9467722e9e3d2b6ea notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=219849 attempt=attempt-50d15fb9467722e9e3d2b6ea notify post-restore pid=Some(14951)
+RESTORE-EXEC t_ms=219849 attempt=attempt-50d15fb9467722e9e3d2b6ea dest-frozen
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea post-restore-census-ok root=14951 starttime=21981
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea post-restore-security-ok
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea process-registered pid=14951 (restoring)
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea respond script=post-restore success=true
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea dest-thawed
+RESTORE-EXEC t_ms=219850 attempt=attempt-50d15fb9467722e9e3d2b6ea notify network-unlock pid=None
+RESTORE-EXEC t_ms=219908 attempt=attempt-50d15fb9467722e9e3d2b6ea notify pre-resume pid=None
+RESTORE-EXEC t_ms=219908 attempt=attempt-50d15fb9467722e9e3d2b6ea dest-frozen
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea pre-resume-verify-ok
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea respond script=pre-resume success=true
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea dest-thawed
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea notify post-resume pid=None
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea final-response success=true pid=Some(14951)
+RESTORE-EXEC t_ms=219909 attempt=attempt-50d15fb9467722e9e3d2b6ea criu-exited code=0
+RESTORE-EXEC t_ms=219923 attempt=attempt-50d15fb9467722e9e3d2b6ea committed-running root=14951 helpers_killed=0

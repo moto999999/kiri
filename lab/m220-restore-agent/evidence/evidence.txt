@@ -1,0 +1,27 @@
+S1 barrier held (pre-resume pause)
+S1 root=14157 agent=14077 ppid=14077 root_cgroup=0::/kiri/restore-attempt-af0ae65901e58239b1034acf fd1=pipe:[29755] fd0=/dev/null fd2=pipe:[29757]
+S1 dest_cgroup=/sys/fs/cgroup/kiri/restore-attempt-af0ae65901e58239b1034acf procs=14154 14157 14187  frozen=frozen 1
+S1 state during frozen hold=19
+S1 state after 3s frozen hold=19
+S1 unrelated output frames seen during hold: 57
+S1 post state=57 pre=20
+S1 C2 order: pending-registered line=3 gate-released line=4
+S3 criu_success flag not true
+S4 agent=14417 guardian=14421 killing agent at 1797102834.132641227
+S4 dest after recovery: /sys/fs/cgroup/kiri/restore-attempt-66d03410315cd10ee7786000 procs=[] events=[populated 0 frozen 1 ]
+S5 frozen state=19 root=14489 root_starttime=15286 killing agent
+S5 state after guardian recovery=19 (was 19)
+S5 dest=/sys/fs/cgroup/kiri/restore-attempt-8b675d77f16da61c5e4cccfb procs=[] populated=populated 0
+S6 state=19 killing agent before thaw
+S6 state after recovery=19 (was 19)
+S7 commit-hold reached; killing agent (CRIU exited, guardian still armed)
+S7 dest after recovery: /sys/fs/cgroup/kiri/restore-attempt-422e8e7a86451998c51a1d39 procs=[]
+S8 killing guardian=14765 at pre-resume hold
+S9 helpers_killed=1
+S10 corrupting staged image /var/lib/kiri/restore-prepare/attempt-0e2c380faca745750684b209/criu/cgroup.img
+S10 cgroups: failed=cgroup=restore-attempt-0e2c380faca745750684b209 retry=cgroup=restore-attempt-50d15fb9467722e9e3d2b6ea
+S11 unit=15006 agent=15009 guardian=15013
+S11 dest=/sys/fs/cgroup/kiri/restore-attempt-50d15fb9467722e9e3d2b6ea procs=[]
+S11 unit after stop: inactive
+missing leftovers: agent= guardian= criu=
+leftover dest cgroup (startup-cleanup deferred): /sys/fs/cgroup/kiri/restore-attempt-50d15fb9467722e9e3d2b6ea procs=[]

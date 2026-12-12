@@ -1,0 +1,27 @@
+RESTORE-EXEC t_ms=154477 attempt=attempt-cc0f4c887ed1f207ab877475 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=154487 attempt=attempt-cc0f4c887ed1f207ab877475 criu-spawned pid=14774 starttime=15448 gated
+RESTORE-EXEC t_ms=154487 attempt=attempt-cc0f4c887ed1f207ab877475 pending-registered pid=14774 starttime=15448
+RESTORE-EXEC t_ms=154487 attempt=attempt-cc0f4c887ed1f207ab877475 gate-released
+RESTORE-EXEC t_ms=154487 attempt=attempt-cc0f4c887ed1f207ab877475 restore-request-sent
+RESTORE-EXEC t_ms=154488 attempt=attempt-cc0f4c887ed1f207ab877475 notify pre-restore pid=None
+RESTORE-EXEC t_ms=154489 attempt=attempt-cc0f4c887ed1f207ab877475 notify setup-namespaces pid=Some(14777)
+RESTORE-EXEC t_ms=154518 attempt=attempt-cc0f4c887ed1f207ab877475 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=154520 attempt=attempt-cc0f4c887ed1f207ab877475 notify post-restore pid=Some(14777)
+RESTORE-EXEC t_ms=154525 attempt=attempt-cc0f4c887ed1f207ab877475 dest-frozen
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 post-restore-census-ok root=14777 starttime=15448
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 post-restore-security-ok
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 process-registered pid=14777 (restoring)
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 respond script=post-restore success=true
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 dest-thawed
+RESTORE-EXEC t_ms=154526 attempt=attempt-cc0f4c887ed1f207ab877475 notify network-unlock pid=None
+RESTORE-EXEC t_ms=154564 attempt=attempt-cc0f4c887ed1f207ab877475 notify pre-resume pid=None
+RESTORE-EXEC t_ms=154564 attempt=attempt-cc0f4c887ed1f207ab877475 dest-frozen
+RESTORE-EXEC t_ms=154565 attempt=attempt-cc0f4c887ed1f207ab877475 pre-resume-verify-ok
+RESTORE-EXEC t_ms=154565 attempt=attempt-cc0f4c887ed1f207ab877475 barrier-hold script=pre-resume secs=20
+RESTORE-EXEC t_ms=154650 attempt=attempt-cc0f4c887ed1f207ab877475 failed stage=13 guardian died during restore (agent fail-closed)
+RESTORE-EXEC t_ms=154650 attempt=attempt-cc0f4c887ed1f207ab877475 kill-txn-start
+RESTORE-EXEC t_ms=154650 attempt=attempt-cc0f4c887ed1f207ab877475 guardian-abort-failed: guardian write: Broken pipe (os error 32)
+RESTORE-EXEC t_ms=214666 attempt=attempt-cc0f4c887ed1f207ab877475 empty-proof-incomplete: Ok(true) proven=false
+RESTORE-EXEC t_ms=214678 attempt=attempt-cc0f4c887ed1f207ab877475 kill-txn-done degraded=true helpers_killed=3

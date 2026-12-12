@@ -1,0 +1,28 @@
+RESTORE-EXEC t_ms=67316 attempt=attempt-af0ae65901e58239b1034acf probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=67326 attempt=attempt-af0ae65901e58239b1034acf criu-spawned pid=14154 starttime=6732 gated
+RESTORE-EXEC t_ms=67326 attempt=attempt-af0ae65901e58239b1034acf pending-registered pid=14154 starttime=6732
+RESTORE-EXEC t_ms=67326 attempt=attempt-af0ae65901e58239b1034acf gate-released
+RESTORE-EXEC t_ms=67326 attempt=attempt-af0ae65901e58239b1034acf restore-request-sent
+RESTORE-EXEC t_ms=67327 attempt=attempt-af0ae65901e58239b1034acf notify pre-restore pid=None
+RESTORE-EXEC t_ms=67328 attempt=attempt-af0ae65901e58239b1034acf notify setup-namespaces pid=Some(14157)
+RESTORE-EXEC t_ms=67369 attempt=attempt-af0ae65901e58239b1034acf notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=67370 attempt=attempt-af0ae65901e58239b1034acf notify post-restore pid=Some(14157)
+RESTORE-EXEC t_ms=67370 attempt=attempt-af0ae65901e58239b1034acf dest-frozen
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf post-restore-census-ok root=14157 starttime=6732
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf post-restore-security-ok
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf process-registered pid=14157 (restoring)
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf respond script=post-restore success=true
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf dest-thawed
+RESTORE-EXEC t_ms=67371 attempt=attempt-af0ae65901e58239b1034acf notify network-unlock pid=None
+RESTORE-EXEC t_ms=67424 attempt=attempt-af0ae65901e58239b1034acf notify pre-resume pid=None
+RESTORE-EXEC t_ms=67424 attempt=attempt-af0ae65901e58239b1034acf dest-frozen
+RESTORE-EXEC t_ms=67425 attempt=attempt-af0ae65901e58239b1034acf pre-resume-verify-ok
+RESTORE-EXEC t_ms=67425 attempt=attempt-af0ae65901e58239b1034acf barrier-hold script=pre-resume secs=6
+RESTORE-EXEC t_ms=73425 attempt=attempt-af0ae65901e58239b1034acf respond script=pre-resume success=true
+RESTORE-EXEC t_ms=73425 attempt=attempt-af0ae65901e58239b1034acf dest-thawed
+RESTORE-EXEC t_ms=73425 attempt=attempt-af0ae65901e58239b1034acf notify post-resume pid=None
+RESTORE-EXEC t_ms=73425 attempt=attempt-af0ae65901e58239b1034acf final-response success=true pid=Some(14157)
+RESTORE-EXEC t_ms=73425 attempt=attempt-af0ae65901e58239b1034acf criu-exited code=0
+RESTORE-EXEC t_ms=73439 attempt=attempt-af0ae65901e58239b1034acf committed-running root=14157 helpers_killed=0

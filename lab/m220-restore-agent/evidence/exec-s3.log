@@ -1,0 +1,11 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-2f1186bc87ced1c8f151e1ea cgroup=restore-attempt-2f1186bc87ced1c8f151e1ea root_pid=0
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client has been running for over 60 seconds
+EXEC_REPORT ok=false code=restore_execution_failed stage=15 degraded=true root_pid=14359 root_starttime=8194 criu_pid=14356 criu_exit=137 helpers=2 criu_success=false detail=negative pre-resume (test hook); CRIU fail-open ignored, kill transaction
+EXEC_ERR_EXPECTED stage=15 code=restore_execution_failed
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 70.60s
+

@@ -1,0 +1,54 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-50d15fb9467722e9e3d2b6ea cgroup=restore-attempt-50d15fb9467722e9e3d2b6ea root_pid=0
+FRAME t_ms=113 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=20 pid=2
+counter=20 pid=1
+EXEC_REPORT ok=true code= stage=17 degraded=false root_pid=14951 root_starttime=21981 criu_pid=14948 criu_exit=0 helpers=0 criu_success=true detail=adopted
+EXEC_OK root_pid=14951 criu_pid=14948
+DRAIN t_ms=189 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=21 pid=1
+child=21 pid=2
+DRAIN t_ms=391 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=22 pid=2
+DRAIN t_ms=392 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=22 pid=1
+DRAIN t_ms=593 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=23 pid=2
+DRAIN t_ms=594 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=23 pid=1
+DRAIN t_ms=796 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=24 pid=2
+DRAIN t_ms=797 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=24 pid=1
+DRAIN t_ms=998 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=25 pid=2
+DRAIN t_ms=999 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=25 pid=1
+DRAIN t_ms=1200 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=26 pid=2
+DRAIN t_ms=1201 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=26 pid=1
+DRAIN t_ms=1402 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=27 pid=2
+DRAIN t_ms=1403 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=27 pid=1
+DRAIN t_ms=1605 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=28 pid=2
+DRAIN t_ms=1606 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=28 pid=1
+DRAIN t_ms=1807 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=29 pid=2
+DRAIN t_ms=1808 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=29 pid=1
+DRAIN t_ms=2009 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=30 pid=2
+DRAIN t_ms=2010 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=30 pid=1
+DRAIN t_ms=2211 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=31 pid=2
+DRAIN t_ms=2212 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=31 pid=1
+DRAIN t_ms=2412 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=32 pid=2
+DRAIN t_ms=2413 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=32 pid=1
+DRAIN t_ms=2614 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=33 pid=2
+DRAIN t_ms=2615 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=33 pid=1
+DRAIN t_ms=2815 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=34 pid=2
+DRAIN t_ms=2817 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=34 pid=1
+DRAIN t_ms=3017 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=35 pid=2
+DRAIN t_ms=3018 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=35 pid=1
+DRAIN t_ms=3219 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=36 pid=2
+DRAIN t_ms=3220 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=36 pid=1
+DRAIN t_ms=3420 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=37 pid=2
+DRAIN t_ms=3422 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=37 pid=1
+DRAIN t_ms=3622 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=38 pid=2
+DRAIN t_ms=3624 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=38 pid=1
+DRAIN t_ms=3824 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=39 pid=2
+DRAIN t_ms=3825 OUTPUT id=m220-retry-ok-1 stream=Stdout data=counter=39 pid=1
+DRAIN t_ms=4026 OUTPUT id=m220-retry-ok-1 stream=Stdout data=child=40 pid=2
+RESTORED_OUTPUT saw=true
+DRAIN t_ms=1 EXITED id=m220-retry-ok-1 code=137
+RESTORED_KILLED code=Some(137)
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 4.32s
+

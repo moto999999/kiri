@@ -1,0 +1,9 @@
+Dec 12 19:15:05 kiri-netns-lab systemd[1]: Started m220sysd.service - /tmp/m220/run-s11.sh.
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: running 1 test
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: AGENT_HELLO protocol=20
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: PREPARE_OK attempt=attempt-5d4062602ea1b5384cd94932 cgroup=restore-attempt-5d4062602ea1b5384cd94932 root_pid=0
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: EXEC_IO_ERR failed to fill whole buffer
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: AGENT_DIED_OBSERVED
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15007]: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 0.31s
+Dec 12 19:15:05 kiri-netns-lab run-s11.sh[15006]: S11_CLIENT_DONE

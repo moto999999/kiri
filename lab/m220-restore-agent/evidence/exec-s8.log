@@ -1,0 +1,11 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-cc0f4c887ed1f207ab877475 cgroup=restore-attempt-cc0f4c887ed1f207ab877475 root_pid=0
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client has been running for over 60 seconds
+EXEC_REPORT ok=false code=restore_execution_failed stage=13 degraded=true root_pid=14777 root_starttime=15448 criu_pid=14774 criu_exit=137 helpers=3 criu_success=false detail=guardian died during restore (agent fail-closed)
+EXEC_ERR_EXPECTED stage=13 code=restore_execution_failed
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 60.34s
+

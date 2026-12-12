@@ -1,0 +1,10 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-9ebcc3139d5cd784eac0679c cgroup=restore-attempt-9ebcc3139d5cd784eac0679c root_pid=0
+EXEC_IO_ERR failed to fill whole buffer
+AGENT_DIED_OBSERVED
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 0.62s
+

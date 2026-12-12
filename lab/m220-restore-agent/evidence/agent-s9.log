@@ -1,0 +1,28 @@
+RESTORE-EXEC t_ms=214827 attempt=attempt-b3b1589e83d0dda1c0959af9 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=214837 attempt=attempt-b3b1589e83d0dda1c0959af9 criu-spawned pid=14843 starttime=21483 gated
+RESTORE-EXEC t_ms=214837 attempt=attempt-b3b1589e83d0dda1c0959af9 pending-registered pid=14843 starttime=21483
+RESTORE-EXEC t_ms=214837 attempt=attempt-b3b1589e83d0dda1c0959af9 gate-released
+RESTORE-EXEC t_ms=214837 attempt=attempt-b3b1589e83d0dda1c0959af9 restore-request-sent
+RESTORE-EXEC t_ms=214838 attempt=attempt-b3b1589e83d0dda1c0959af9 notify pre-restore pid=None
+RESTORE-EXEC t_ms=214839 attempt=attempt-b3b1589e83d0dda1c0959af9 notify setup-namespaces pid=Some(14847)
+RESTORE-EXEC t_ms=214871 attempt=attempt-b3b1589e83d0dda1c0959af9 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=214872 attempt=attempt-b3b1589e83d0dda1c0959af9 notify post-restore pid=Some(14847)
+RESTORE-EXEC t_ms=214872 attempt=attempt-b3b1589e83d0dda1c0959af9 dest-frozen
+RESTORE-EXEC t_ms=214873 attempt=attempt-b3b1589e83d0dda1c0959af9 post-restore-census-ok root=14847 starttime=21483
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 post-restore-security-ok
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 process-registered pid=14847 (restoring)
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 respond script=post-restore success=true
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 dest-thawed
+RESTORE-EXEC t_ms=214874 attempt=attempt-b3b1589e83d0dda1c0959af9 notify network-unlock pid=None
+RESTORE-EXEC t_ms=214933 attempt=attempt-b3b1589e83d0dda1c0959af9 notify pre-resume pid=None
+RESTORE-EXEC t_ms=214938 attempt=attempt-b3b1589e83d0dda1c0959af9 dest-frozen
+RESTORE-EXEC t_ms=214939 attempt=attempt-b3b1589e83d0dda1c0959af9 pre-resume-verify-ok
+RESTORE-EXEC t_ms=214939 attempt=attempt-b3b1589e83d0dda1c0959af9 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=214939 attempt=attempt-b3b1589e83d0dda1c0959af9 dest-thawed
+RESTORE-EXEC t_ms=214939 attempt=attempt-b3b1589e83d0dda1c0959af9 notify post-resume pid=None
+RESTORE-EXEC t_ms=214940 attempt=attempt-b3b1589e83d0dda1c0959af9 final-response success=true pid=Some(14847)
+RESTORE-EXEC t_ms=215151 attempt=attempt-b3b1589e83d0dda1c0959af9 criu-exited code=0
+RESTORE-EXEC t_ms=215158 attempt=attempt-b3b1589e83d0dda1c0959af9 helper-killed pid=14844 starttime=21483
+RESTORE-EXEC t_ms=215171 attempt=attempt-b3b1589e83d0dda1c0959af9 committed-running root=14847 helpers_killed=0

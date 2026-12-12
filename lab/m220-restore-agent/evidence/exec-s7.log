@@ -1,0 +1,12 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-422e8e7a86451998c51a1d39 cgroup=restore-attempt-422e8e7a86451998c51a1d39 root_pid=0
+FRAME t_ms=114 OUTPUT id=m220-killcommit-1 stream=Stdout data=counter=20 pid=1
+FRAME t_ms=114 OUTPUT id=m220-killcommit-1 stream=Stdout data=child=20 pid=2
+EXEC_IO_ERR failed to fill whole buffer
+AGENT_DIED_OBSERVED
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 0.31s
+

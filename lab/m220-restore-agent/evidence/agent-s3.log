@@ -1,0 +1,26 @@
+RESTORE-EXEC t_ms=81934 attempt=attempt-2f1186bc87ced1c8f151e1ea probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=81944 attempt=attempt-2f1186bc87ced1c8f151e1ea criu-spawned pid=14356 starttime=8194 gated
+RESTORE-EXEC t_ms=81944 attempt=attempt-2f1186bc87ced1c8f151e1ea pending-registered pid=14356 starttime=8194
+RESTORE-EXEC t_ms=81944 attempt=attempt-2f1186bc87ced1c8f151e1ea gate-released
+RESTORE-EXEC t_ms=81944 attempt=attempt-2f1186bc87ced1c8f151e1ea restore-request-sent
+RESTORE-EXEC t_ms=81945 attempt=attempt-2f1186bc87ced1c8f151e1ea notify pre-restore pid=None
+RESTORE-EXEC t_ms=81946 attempt=attempt-2f1186bc87ced1c8f151e1ea notify setup-namespaces pid=Some(14359)
+RESTORE-EXEC t_ms=81977 attempt=attempt-2f1186bc87ced1c8f151e1ea notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=81978 attempt=attempt-2f1186bc87ced1c8f151e1ea notify post-restore pid=Some(14359)
+RESTORE-EXEC t_ms=81983 attempt=attempt-2f1186bc87ced1c8f151e1ea dest-frozen
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea post-restore-census-ok root=14359 starttime=8194
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea post-restore-security-ok
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea process-registered pid=14359 (restoring)
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea respond script=post-restore success=true
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea dest-thawed
+RESTORE-EXEC t_ms=81984 attempt=attempt-2f1186bc87ced1c8f151e1ea notify network-unlock pid=None
+RESTORE-EXEC t_ms=82035 attempt=attempt-2f1186bc87ced1c8f151e1ea notify pre-resume pid=None
+RESTORE-EXEC t_ms=82035 attempt=attempt-2f1186bc87ced1c8f151e1ea dest-frozen
+RESTORE-EXEC t_ms=82036 attempt=attempt-2f1186bc87ced1c8f151e1ea pre-resume-verify-ok
+RESTORE-EXEC t_ms=82036 attempt=attempt-2f1186bc87ced1c8f151e1ea failed stage=15 negative pre-resume (test hook); CRIU fail-open ignored, kill transaction
+RESTORE-EXEC t_ms=82036 attempt=attempt-2f1186bc87ced1c8f151e1ea kill-txn-start
+RESTORE-EXEC t_ms=92320 attempt=attempt-2f1186bc87ced1c8f151e1ea guardian-abort-failed: guardian read: Resource temporarily unavailable (os error 11)
+RESTORE-EXEC t_ms=152324 attempt=attempt-2f1186bc87ced1c8f151e1ea empty-proof-incomplete: Ok(true) proven=false
+RESTORE-EXEC t_ms=152379 attempt=attempt-2f1186bc87ced1c8f151e1ea kill-txn-done degraded=true helpers_killed=2

@@ -1,0 +1,23 @@
+RESTORE-EXEC t_ms=152849 attempt=attempt-8b675d77f16da61c5e4cccfb probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=152859 attempt=attempt-8b675d77f16da61c5e4cccfb criu-spawned pid=14486 starttime=15285 gated
+RESTORE-EXEC t_ms=152859 attempt=attempt-8b675d77f16da61c5e4cccfb pending-registered pid=14486 starttime=15285
+RESTORE-EXEC t_ms=152859 attempt=attempt-8b675d77f16da61c5e4cccfb gate-released
+RESTORE-EXEC t_ms=152859 attempt=attempt-8b675d77f16da61c5e4cccfb restore-request-sent
+RESTORE-EXEC t_ms=152860 attempt=attempt-8b675d77f16da61c5e4cccfb notify pre-restore pid=None
+RESTORE-EXEC t_ms=152861 attempt=attempt-8b675d77f16da61c5e4cccfb notify setup-namespaces pid=Some(14489)
+RESTORE-EXEC t_ms=152902 attempt=attempt-8b675d77f16da61c5e4cccfb notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=152903 attempt=attempt-8b675d77f16da61c5e4cccfb notify post-restore pid=Some(14489)
+RESTORE-EXEC t_ms=152903 attempt=attempt-8b675d77f16da61c5e4cccfb dest-frozen
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb post-restore-census-ok root=14489 starttime=15286
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb post-restore-security-ok
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb process-registered pid=14489 (restoring)
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb respond script=post-restore success=true
+RESTORE-EXEC t_ms=152904 attempt=attempt-8b675d77f16da61c5e4cccfb dest-thawed
+RESTORE-EXEC t_ms=152905 attempt=attempt-8b675d77f16da61c5e4cccfb notify network-unlock pid=None
+RESTORE-EXEC t_ms=152957 attempt=attempt-8b675d77f16da61c5e4cccfb notify pre-resume pid=None
+RESTORE-EXEC t_ms=152957 attempt=attempt-8b675d77f16da61c5e4cccfb dest-frozen
+RESTORE-EXEC t_ms=152958 attempt=attempt-8b675d77f16da61c5e4cccfb pre-resume-verify-ok
+RESTORE-EXEC t_ms=152958 attempt=attempt-8b675d77f16da61c5e4cccfb barrier-hold script=pre-resume secs=25
+kiri-init guardian: agent lost; recovery proven=true killed=3

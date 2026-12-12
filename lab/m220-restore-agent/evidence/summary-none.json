@@ -1,0 +1,20 @@
+{
+ "checkpoint_id": "ckpt-4c11d8016445953a7c78",
+ "criu_files": 36,
+ "eligible": true,
+ "established_tcp": "absent_proven",
+ "ext_labels": [
+  "hostname",
+  "hosts",
+  "resolvconf"
+ ],
+ "file_locks": "absent_proven",
+ "hashes_ok": true,
+ "layers": [
+  "sha256:ddc841f802195392ea9a4a67f8bd044eded597bda70427f99cef3c234f3f6501"
+ ],
+ "orig_stderr_inode": 27500,
+ "orig_stdout_inode": 27499,
+ "reasons": [],
+ "security_complete": true
+}

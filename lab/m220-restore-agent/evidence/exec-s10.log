@@ -1,0 +1,13 @@
+
+running 1 test
+AGENT_HELLO protocol=20
+PREPARE_OK attempt=attempt-0e2c380faca745750684b209 cgroup=restore-attempt-0e2c380faca745750684b209 root_pid=0
+PREPARED_HOLDING
+GO_FILE_SEEN /tmp/m220/go-s10
+EXEC_REPORT ok=false code=restore_execution_failed stage=13 degraded=false root_pid=0 root_starttime=0 criu_pid=14927 criu_exit=1 helpers=0 criu_success=false detail=CRIU reported failure: Error (criu/protobuf.c:93): Read 432 bytes while 5767600 expected from /var/lib/kiri/restore-prepare/attempt-0e2c380faca745750684b209/criu/cgroup.img: No such file or directory
+
+EXEC_ERR_EXPECTED stage=13 code=restore_execution_failed
+test daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1470 filtered out; finished in 0.29s
+

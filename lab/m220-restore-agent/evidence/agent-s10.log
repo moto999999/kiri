@@ -1,0 +1,12 @@
+RESTORE-EXEC t_ms=219608 attempt=attempt-0e2c380faca745750684b209 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=219618 attempt=attempt-0e2c380faca745750684b209 criu-spawned pid=14927 starttime=21961 gated
+RESTORE-EXEC t_ms=219618 attempt=attempt-0e2c380faca745750684b209 pending-registered pid=14927 starttime=21961
+RESTORE-EXEC t_ms=219618 attempt=attempt-0e2c380faca745750684b209 gate-released
+RESTORE-EXEC t_ms=219618 attempt=attempt-0e2c380faca745750684b209 restore-request-sent
+RESTORE-EXEC t_ms=219619 attempt=attempt-0e2c380faca745750684b209 final-response success=false pid=Some(-1)
+RESTORE-EXEC t_ms=219619 attempt=attempt-0e2c380faca745750684b209 failed stage=13 CRIU reported failure: Error (criu/protobuf.c:93): Read 432 bytes while 5767600 expected from /var/lib/kiri/restore-prepare/attempt-0e2c380faca745750684b209/criu/cgroup.img: No such file or directory
+
+RESTORE-EXEC t_ms=219619 attempt=attempt-0e2c380faca745750684b209 criu-exited code=1
+RESTORE-EXEC t_ms=219619 attempt=attempt-0e2c380faca745750684b209 kill-txn-start
+RESTORE-EXEC t_ms=219619 attempt=attempt-0e2c380faca745750684b209 dest-frozen
+RESTORE-EXEC t_ms=219639 attempt=attempt-0e2c380faca745750684b209 kill-txn-done degraded=false helpers_killed=0

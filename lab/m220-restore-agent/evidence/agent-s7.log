@@ -1,0 +1,28 @@
+RESTORE-EXEC t_ms=154052 attempt=attempt-422e8e7a86451998c51a1d39 probe-ok host_criu=[4, 3, 1]
+RESTORE-EXEC t_ms=154062 attempt=attempt-422e8e7a86451998c51a1d39 criu-spawned pid=14683 starttime=15406 gated
+RESTORE-EXEC t_ms=154062 attempt=attempt-422e8e7a86451998c51a1d39 pending-registered pid=14683 starttime=15406
+RESTORE-EXEC t_ms=154062 attempt=attempt-422e8e7a86451998c51a1d39 gate-released
+RESTORE-EXEC t_ms=154062 attempt=attempt-422e8e7a86451998c51a1d39 restore-request-sent
+RESTORE-EXEC t_ms=154063 attempt=attempt-422e8e7a86451998c51a1d39 notify pre-restore pid=None
+RESTORE-EXEC t_ms=154064 attempt=attempt-422e8e7a86451998c51a1d39 notify setup-namespaces pid=Some(14686)
+RESTORE-EXEC t_ms=154092 attempt=attempt-422e8e7a86451998c51a1d39 notify post-setup-namespaces pid=None
+RESTORE-EXEC t_ms=154093 attempt=attempt-422e8e7a86451998c51a1d39 notify post-restore pid=Some(14686)
+RESTORE-EXEC t_ms=154098 attempt=attempt-422e8e7a86451998c51a1d39 dest-frozen
+RESTORE-EXEC t_ms=154099 attempt=attempt-422e8e7a86451998c51a1d39 post-restore-census-ok root=14686 starttime=15406
+RESTORE-EXEC t_ms=154099 attempt=attempt-422e8e7a86451998c51a1d39 post-restore-caps eff=Some("\t000001ffffffffff") amb=Some("\t0000000000000000") (eff/amb verified at pre-resume)
+RESTORE-EXEC t_ms=154099 attempt=attempt-422e8e7a86451998c51a1d39 post-restore-lsm apparmor=Some("unconfined") selinux=Some("") (verified at pre-resume)
+RESTORE-EXEC t_ms=154099 attempt=attempt-422e8e7a86451998c51a1d39 post-restore-security-ok
+RESTORE-EXEC t_ms=154099 attempt=attempt-422e8e7a86451998c51a1d39 process-registered pid=14686 (restoring)
+RESTORE-EXEC t_ms=154100 attempt=attempt-422e8e7a86451998c51a1d39 respond script=post-restore success=true
+RESTORE-EXEC t_ms=154100 attempt=attempt-422e8e7a86451998c51a1d39 dest-thawed
+RESTORE-EXEC t_ms=154100 attempt=attempt-422e8e7a86451998c51a1d39 notify network-unlock pid=None
+RESTORE-EXEC t_ms=154155 attempt=attempt-422e8e7a86451998c51a1d39 notify pre-resume pid=None
+RESTORE-EXEC t_ms=154155 attempt=attempt-422e8e7a86451998c51a1d39 dest-frozen
+RESTORE-EXEC t_ms=154156 attempt=attempt-422e8e7a86451998c51a1d39 pre-resume-verify-ok
+RESTORE-EXEC t_ms=154156 attempt=attempt-422e8e7a86451998c51a1d39 respond script=pre-resume success=true
+RESTORE-EXEC t_ms=154156 attempt=attempt-422e8e7a86451998c51a1d39 dest-thawed
+RESTORE-EXEC t_ms=154156 attempt=attempt-422e8e7a86451998c51a1d39 notify post-resume pid=None
+RESTORE-EXEC t_ms=154156 attempt=attempt-422e8e7a86451998c51a1d39 final-response success=true pid=Some(14686)
+RESTORE-EXEC t_ms=154157 attempt=attempt-422e8e7a86451998c51a1d39 criu-exited code=0
+RESTORE-EXEC t_ms=154157 attempt=attempt-422e8e7a86451998c51a1d39 commit-hold (test hook)
+kiri-init guardian: agent lost; recovery proven=true killed=2
