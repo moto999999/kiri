@@ -24,6 +24,7 @@ mod procfs;
 mod relay;
 mod rmtree;
 mod roots;
+mod restore_census;
 mod restore_criu;
 mod restore_extract;
 mod restore_guardian;

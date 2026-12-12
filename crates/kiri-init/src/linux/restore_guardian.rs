@@ -31,6 +31,29 @@
 //! (it blocks on the gate, then exits 42 if ever released); M2.20
 //! replaces the post-gate launcher body with `exec(criu swrk …)`
 //! and owns the C1 two-stage barrier — none of that is here.
+//!
+//! M2.20 extension: `SPAWNCRIU` performs the production spawn —
+//! the guardian receives the fresh pipe write ends (SCM_RIGHTS),
+//! builds the RPC socketpair (client end to the agent *before*
+//! clone), clone3s the gated CRIU launcher (same flags), reports
+//! `(criu_pid, starttime)` to the agent, and only writes the gate
+//! byte when the agent replies `RELEASE` (the agent registers
+//! the pending exit first — C2). After the gate the launcher
+//! makes `/` rprivate in its own mount namespace, optionally
+//! forks a cgroup-escaping helper (test hook), chdirs to the
+//! staging workdir, wires stdio (`/dev/null`, a log file), closes
+//! everything except the inherit fds (11/12) and the RPC server
+//! fd (45), and execs `criu swrk 45`.
+//!
+//! `ABORT` and agent-loss EOF then run the C3/C6 recovery in the
+//! guardian: **pidfd SIGSTOP of CRIU is the literal first action**
+//! (before any logging), then destination freeze, complete-census
+//! discovery (destination members + CRIU subtree), pidfd-verified
+//! kills, `cgroup.kill`, and fresh-census empty proof
+//! (`restore_census::kill_and_prove`). The guardian stays alive
+//! while the proof is inconclusive. `DISARMROOT` is the success
+//! counterpart: kill only CRIU helpers outside the adopted root
+//! tree and prove the tree clean before exiting.
 
 use std::fs::{self, File};
 use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
@@ -42,6 +65,7 @@ use std::time::{Duration, Instant};
 
 use kiri_proto::restore_prep;
 
+use super::restore_census;
 use super::restore_prepare::{GuardianHandle, GuardianOps};
 use super::sys::CloneArgs;
 
@@ -132,20 +156,34 @@ fn confirm_exited(pidfd: i32, timeout: Duration) -> bool {
 
 // ------------------------------------------------------- gated clone3
 
-/// A gated inert child plus the guardian's ownership of it.
+/// A gated child plus the guardian's ownership of it.
 pub struct GatedChild {
     pub pid: i32,
     pidfd: OwnedFd,
-    // Held so the gate stays closed until abort: dropping it (or
-    // writing to it) is the release M2.20 performs post-pidfd.
-    #[allow(dead_code)]
-    gate_write: Option<OwnedFd>,
+    // Held so the gate stays closed until release: writing one
+    // byte is the release (performed only after the pidfd is
+    // stored and, for CRIU, the agent registered the pending exit).
+    gate_write: OwnedFd,
 }
 
 impl GatedChild {
     /// SIGSTOP via pidfd — the fast-stop-first action.
     pub fn fast_stop(&self) {
         let _ = fast_stop_pidfd(self.pidfd.as_raw_fd());
+    }
+
+    pub fn pidfd_raw(&self) -> i32 {
+        self.pidfd.as_raw_fd()
+    }
+
+    /// Releases the gate: the child proceeds past its gate read.
+    pub fn release(&self) -> Result<(), String> {
+        // SAFETY: one byte to our own pipe write end.
+        let r = unsafe { libc::write(self.gate_write.as_raw_fd(), b"G".as_ptr().cast(), 1) };
+        if r != 1 {
+            return Err(format!("gate release: {}", io::Error::last_os_error()));
+        }
+        Ok(())
     }
 
     /// Abort: SIGSTOP first, then SIGKILL via pidfd, confirmed.
@@ -243,9 +281,175 @@ pub fn clone3_only_gated(cgroup_fd: i32) -> Result<GatedChild, String> {
     Ok(GatedChild {
         pid,
         pidfd,
-        gate_write: Some(gate_write),
+        gate_write,
     })
 }
+
+/// CRIU launcher parameters, pre-built as C strings in the parent
+/// before clone3 (the child branch must not allocate).
+pub struct CriuLauncher {
+    criu_path: std::ffi::CString,
+    workdir: std::ffi::CString,
+    /// Root cgroup `cgroup.procs` path for the test helper escape.
+    root_procs: std::ffi::CString,
+    helper: bool,
+}
+
+/// Clones the gated CRIU launcher with clone3 only (no fallback).
+///
+/// Fixed inherited descriptors in the child (set up by the caller
+/// before this call, all non-CLOEXEC): 11/12 = fresh pipe write
+/// ends for CRIU `inherit_fd`, 45 = RPC socketpair server end,
+/// 48 = stdio log file. The child blocks on the gate pipe first;
+/// after release it makes `/` rprivate, optionally forks the
+/// escaping test helper, chdirs to `workdir`, wires stdio
+/// (0=/dev/null, 1/2=48), closes everything except 0/1/2/11/12/45,
+/// and execs `criu swrk 45` with argv[0]="criu".
+///
+/// # Safety
+/// Single-threaded caller as with fork; the child branch performs
+/// only raw syscalls and `_exit`/`execv`.
+pub fn clone3_only_criu(cgroup_fd: i32, launcher: &CriuLauncher) -> Result<GatedChild, String> {
+    let mut gate = [0i32; 2];
+    // SAFETY: pipe2 writes two fresh descriptors.
+    if unsafe { libc::pipe2(gate.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(format!("gate pipe: {}", io::Error::last_os_error()));
+    }
+    let (gate_read, gate_write) = (gate[0], gate[1]);
+    let mut pidfd_slot: i32 = -1;
+    let args = CloneArgs {
+        flags: (libc::CLONE_PARENT | libc::CLONE_PIDFD | libc::CLONE_NEWNS) as u64
+            | super::sys::CLONE_INTO_CGROUP,
+        pidfd: &mut pidfd_slot as *mut i32 as u64,
+        exit_signal: 0,
+        cgroup: cgroup_fd as u64,
+        ..Default::default()
+    };
+    // SAFETY: valid clone_args; single-threaded caller; clone3-only.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_clone3,
+            &args as *const CloneArgs,
+            std::mem::size_of::<CloneArgs>(),
+        )
+    };
+    if ret == 0 {
+        // ---- child branch: gated CRIU launcher (never returns).
+        // SAFETY: plain syscalls on our own descriptors; no alloc.
+        unsafe {
+            libc::close(gate_write);
+            // Private propagation in this mount-namespace copy, so
+            // CRIU's mounts never leak into the agent's namespace.
+            let root = b"/\0".as_ptr().cast();
+            if libc::mount(
+                std::ptr::null(),
+                root,
+                std::ptr::null(),
+                (libc::MS_REC | libc::MS_PRIVATE) as _,
+                std::ptr::null(),
+            ) != 0
+            {
+                libc::_exit(43);
+            }
+            let mut byte = [0u8; 1];
+            if libc::read(gate_read, byte.as_mut_ptr().cast(), 1) != 1 {
+                libc::_exit(44);
+            }
+            if launcher.helper {
+                let h = libc::fork();
+                if h == 0 {
+                    // Test helper: escape the destination cgroup to
+                    // the root cgroup, then sleep forever (the
+                    // census/kill proof must find and kill it).
+                    let f = libc::open(launcher.root_procs.as_ptr(), libc::O_WRONLY);
+                    if f >= 0 {
+                        let mut msg = [0u8; 16];
+                        let pid = libc::getpid();
+                        let mut n = 0usize;
+                        let mut v = pid as u32;
+                        // decimal pid + newline, no std formatting
+                        let mut digits = [0u8; 10];
+                        let mut di = digits.len();
+                        if v == 0 {
+                            di -= 1;
+                            digits[di] = b'0';
+                        }
+                        while v > 0 {
+                            di -= 1;
+                            digits[di] = b'0' + (v % 10) as u8;
+                            v /= 10;
+                        }
+                        for d in &digits[di..] {
+                            msg[n] = *d;
+                            n += 1;
+                        }
+                        msg[n] = b'\n';
+                        n += 1;
+                        let _ = libc::write(f, msg.as_ptr().cast(), n);
+                        libc::close(f);
+                    }
+                    loop {
+                        let ts = libc::timespec { tv_sec: 3600, tv_nsec: 0 };
+                        libc::nanosleep(&ts, std::ptr::null_mut());
+                    }
+                }
+                // Parent (launcher) continues to exec CRIU.
+            }
+            if libc::chdir(launcher.workdir.as_ptr()) != 0 {
+                libc::_exit(45);
+            }
+            let dn = libc::open(b"/dev/null\0".as_ptr().cast(), libc::O_RDONLY);
+            if dn >= 0 {
+                libc::dup2(dn, 0);
+                if dn > 2 {
+                    libc::close(dn);
+                }
+            }
+            libc::dup2(48, 1);
+            libc::dup2(48, 2);
+            // Close everything except stdio + 11/12 (inherit) + 45 (RPC).
+            libc::close_range(3, 10, 0);
+            libc::close_range(13, 44, 0);
+            libc::close_range(46, u32::MAX, 0);
+            let argv0 = b"criu\0".as_ptr().cast();
+            let argv1 = b"swrk\0".as_ptr().cast();
+            let argv2 = b"45\0".as_ptr().cast();
+            let argv: [*const libc::c_char; 4] = [argv0, argv1, argv2, std::ptr::null()];
+            libc::execv(launcher.criu_path.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+    // Parent branch.
+    // SAFETY: gate_read is ours; the child holds its own copy.
+    unsafe { libc::close(gate_read) };
+    if ret < 0 {
+        // SAFETY: we still own gate_write.
+        unsafe { libc::close(gate_write) };
+        return Err(format!("clone3 CRIU spawn refused: {}", io::Error::last_os_error()));
+    }
+    let pid = ret as i32;
+    if pidfd_slot < 0 {
+        // SAFETY: SIGKILL to our just-created gated child.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        // SAFETY: we still own gate_write.
+        unsafe { libc::close(gate_write) };
+        return Err("clone3 returned no pidfd for CRIU; gated child killed, refusing".into());
+    }
+    let pidfd = {
+        // SAFETY: kernel-stored fresh pidfd descriptor.
+        unsafe { OwnedFd::from_raw_fd(pidfd_slot) }
+    };
+    let gate_write = {
+        // SAFETY: fresh pipe descriptor from pipe2 above.
+        unsafe { OwnedFd::from_raw_fd(gate_write) }
+    };
+    Ok(GatedChild {
+        pid,
+        pidfd,
+        gate_write,
+    })
+}
+
 
 // ------------------------------------------------------------- child
 
@@ -271,51 +475,308 @@ pub fn entry() -> ! {
 
 struct GuardianState {
     cgroup_fd: OwnedFd,
+    cgroup_path: std::path::PathBuf,
+    cgroup_root: std::path::PathBuf,
     gated: Option<GatedChild>,
+    /// The spawned CRIU process (also the gated child until it
+    /// execs; kept separately once released).
+    criu: Option<CriuSpawn>,
+    /// Released CRIU launcher (its GatedChild) after gate release.
+    criu_gate: Option<GatedChild>,
+}
+
+#[derive(Clone, Copy)]
+struct CriuSpawn {
+    pid: i32,
+    starttime: u64,
+}
+
+/// Byte-wise line read (messages are tiny; byte-wise reads keep
+/// SCM_RIGHTS message boundaries exact — no buffered over-read).
+fn read_line_bytes(stream: &mut UnixStream, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let mut total = 0usize;
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => return Ok(total),
+            Ok(_) => {
+                total += 1;
+                if byte[0] == b'\n' {
+                    return Ok(total);
+                }
+                buf.push(byte[0]);
+                if buf.len() > 1024 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "guardian line too long"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn write_line(stream: &mut UnixStream, line: &str) -> io::Result<()> {
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
+}
+
+/// Sends one message with SCM_RIGHTS fds attached.
+fn send_fds(stream: &UnixStream, payload: &[u8], fds: &[i32]) -> io::Result<()> {
+    use std::mem::{size_of, zeroed};
+    // SAFETY: msghdr/iovec/cmsg built over caller-owned buffers.
+    unsafe {
+        let mut msg: libc::msghdr = zeroed();
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        let mut cms_space = vec![0u8; libc::CMSG_SPACE((fds.len() * size_of::<i32>()) as u32) as usize];
+        if !fds.is_empty() {
+            msg.msg_control = cms_space.as_mut_ptr().cast();
+            msg.msg_controllen = cms_space.len();
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN((fds.len() * size_of::<i32>()) as u32) as usize;
+            let data = libc::CMSG_DATA(cmsg) as *mut i32;
+            for (i, fd) in fds.iter().enumerate() {
+                *data.add(i) = *fd;
+            }
+            msg.msg_controllen = (*cmsg).cmsg_len;
+        }
+        let r = libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Receives one message, returning its payload text (without a
+/// trailing newline) and any passed fds.
+fn recv_fds(stream: &UnixStream, max_fds: usize) -> io::Result<(String, Vec<OwnedFd>)> {
+    use std::mem::{size_of, zeroed};
+    // SAFETY: buffers sized for the bounded payload/control.
+    unsafe {
+        let mut buf = [0u8; 256];
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast(),
+            iov_len: buf.len(),
+        };
+        let mut msg: libc::msghdr = zeroed();
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        let mut control = vec![0u8; libc::CMSG_SPACE((max_fds * size_of::<i32>()) as u32) as usize];
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = control.len();
+        let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, 0);
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "guardian peer EOF"));
+        }
+        let payload = String::from_utf8_lossy(&buf[..n as usize]).trim_end_matches('\n').to_string();
+        let mut fds = Vec::new();
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cmsg) as *const i32;
+                let count = ((*cmsg).cmsg_len - libc::CMSG_LEN(0) as usize) / size_of::<i32>();
+                for i in 0..count {
+                    // SAFETY: fresh descriptor from the kernel.
+                    fds.push(OwnedFd::from_raw_fd(*data.add(i)));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+        Ok((payload, fds))
+    }
+}
+
+/// Clears FD_CLOEXEC on one of our descriptors (inheritable across
+/// the launcher's exec).
+fn set_inheritable(fd: i32) {
+    // SAFETY: fcntl on our own descriptor.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD, 0);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC);
+        }
+    }
+}
+
+/// Dup2 `src` onto fixed `dst` (via a high temp first when src is
+/// itself low), clear CLOEXEC, drop src. Used to park the CRIU
+/// launcher's fixed descriptors 11/12/45/48 without clobbering.
+fn park_fd(src: OwnedFd, dst: i32) -> Result<(), String> {
+    let raw = src.as_raw_fd();
+    // SAFETY: dup2 on our own descriptors.
+    unsafe {
+        let tmp = libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 64);
+        if tmp < 0 {
+            return Err(format!("parking fd: {}", io::Error::last_os_error()));
+        }
+        if libc::dup2(tmp, dst) < 0 {
+            libc::close(tmp);
+            return Err(format!("parking fd onto {dst}: {}", io::Error::last_os_error()));
+        }
+        libc::close(tmp);
+    }
+    drop(src);
+    set_inheritable(dst);
+    Ok(())
+}
+
+/// Process starttime from /proc.
+fn starttime_of(pid: i32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = text.rsplit_once(") ")?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The C3 recovery sequence after the SIGSTOP fast-stop:
+/// freeze destination, then the census kill proof. Returns
+/// `(proven, killed_count)`. Logging happens only here — after
+/// the first SIGSTOP syscall by construction at the call sites.
+fn recovery_kill(st: &GuardianState) -> (bool, usize) {
+    let criu = st.criu.map(|c| (c.pid, c.starttime));
+    let _ = restore_census::freeze(&st.cgroup_path, true);
+    let proof = restore_census::kill_and_prove(
+        &st.cgroup_path,
+        &st.cgroup_root,
+        criu,
+        None,
+        Duration::from_secs(120),
+    );
+    (proof.proven, proof.killed)
+}
+
+/// Success-path helper cleanup: kill CRIU helpers outside the
+/// adopted root tree and prove the tree clean.
+fn helper_cleanup(st: &GuardianState, root: (i32, u64)) -> (bool, usize) {
+    let criu = st.criu.map(|c| (c.pid, c.starttime));
+    let proof = restore_census::kill_and_prove(
+        &st.cgroup_path,
+        &st.cgroup_root,
+        criu,
+        Some(root),
+        Duration::from_secs(60),
+    );
+    (proof.proven, proof.killed)
 }
 
 /// The guardian command loop (also driven in-process by tests over a
 /// socketpair). Returns the process exit code.
-pub fn guardian_main(stream: UnixStream) -> i32 {
-    let read_half = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return 2,
-    };
-    let mut reader = BufReader::new(read_half);
-    let mut writer = stream;
+pub fn guardian_main(mut stream: UnixStream) -> i32 {
     let mut state: Option<GuardianState> = None;
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::with_capacity(256);
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        let n = match read_line_bytes(&mut stream, &mut line) {
             Ok(0) | Err(_) => {
-                // Agent lost (EOF/error): SIGSTOP via pidfd is the
-                // FIRST action — before any logging or reply.
-                if let Some(st) = &state
-                    && let Some(child) = &st.gated
-                {
-                    child.fast_stop();
-                    let _ = child.abort();
+                // Agent lost (EOF/error). C3: the pidfd SIGSTOP is
+                // the FIRST action — no logging, no allocation-heavy
+                // work before it (the match arms above only read).
+                if let Some(st) = &state {
+                    if let Some(gate) = &st.criu_gate {
+                        gate.fast_stop();
+                    }
+                    if let Some(child) = &st.gated {
+                        child.fast_stop();
+                    }
+                }
+                if let Some(st) = &state {
+                    let (proven, killed) = recovery_kill(st);
+                    eprintln!(
+                        "kiri-init guardian: agent lost; recovery proven={proven} killed={killed}"
+                    );
+                    if !proven {
+                        // Stay alive and keep retrying while the
+                        // outcome is inconclusive (bounded by the
+                        // unit stop, KillMode=mixed sweeps us).
+                        loop {
+                            let (p2, k2) = recovery_kill(st);
+                            eprintln!(
+                                "kiri-init guardian: recovery retry proven={p2} killed={k2}"
+                            );
+                            if p2 {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_secs(5));
+                        }
+                    }
                 }
                 return 1;
             }
-            Ok(_) => {}
+            Ok(n) => n,
+        };
+        let _ = n;
+        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+        let mut parts = text.splitn(5, ' ');
+        let cmd = parts.next().unwrap_or("").to_string();
+        // SPAWNCRIU is multi-message (fds + ACK + RELEASE); handled
+        // on its own path before the single-reply matches.
+        if cmd == "SPAWNCRIU" {
+            let (criu_path, workdir, helper) = (
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or(""),
+                parts.next().unwrap_or("0"),
+            );
+            let (criu_path, workdir, helper) = (
+                criu_path.to_string(),
+                workdir.to_string(),
+                helper == "1",
+            );
+            let reply = spawn_criu_cmd(&mut stream, &mut state, &criu_path, &workdir, helper);
+            match reply {
+                SpawnReply::Continue => continue,
+                SpawnReply::Err(e) => {
+                    if write_line(&mut stream, &format!("ERR {e}")).is_err() {
+                        return 1;
+                }
+                    continue;
+                }
+                SpawnReply::PeerGone => {
+                    if let Some(st) = &state {
+                        if let Some(gate) = &st.criu_gate {
+                            gate.fast_stop();
+                        }
+                        if let Some(child) = &st.gated {
+                            child.fast_stop();
+                        }
+                        let (proven, killed) = recovery_kill(st);
+                        eprintln!(
+                            "kiri-init guardian: peer gone during spawn; proven={proven} killed={killed}"
+                        );
+                    }
+                    return 1;
+                }
+            }
         }
-        let line = line.trim_end();
-        let mut parts = line.splitn(4, ' ');
-        let cmd = parts.next().unwrap_or("");
-        let reply: String = match cmd {
+        let mut parts = text.splitn(5, ' ');
+        let _ = parts.next();
+        let reply: String = match cmd.as_str() {
             "ARM" => {
-                match (parts.next(), parts.next(), parts.next()) {
-                    (Some(token), Some(_attempt), Some(path)) => {
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(token), Some(_attempt), Some(path), root) => {
                         if state.is_some() {
                             "ERR already armed".to_string()
                         } else {
                             match File::open(path) {
                                 Ok(f) if f.metadata().map(|m| m.is_dir()).unwrap_or(false) => {
+                                    let root = root
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| "/sys/fs/cgroup".to_string());
                                     state = Some(GuardianState {
                                         cgroup_fd: OwnedFd::from(f),
+                                        cgroup_path: std::path::PathBuf::from(path),
+                                        cgroup_root: std::path::PathBuf::from(root),
                                         gated: None,
+                                        criu: None,
+                                        criu_gate: None,
                                     });
                                     format!("ARMED {token}")
                                 }
@@ -330,7 +791,7 @@ pub fn guardian_main(stream: UnixStream) -> i32 {
             "PREPARE" => match state.as_mut() {
                 None => "ERR not armed".to_string(),
                 Some(st) => {
-                    if st.gated.is_some() {
+                    if st.gated.is_some() || st.criu_gate.is_some() {
                         "ERR gate already prepared".to_string()
                     } else {
                         match clone3_only_gated(st.cgroup_fd.as_raw_fd()) {
@@ -344,45 +805,211 @@ pub fn guardian_main(stream: UnixStream) -> i32 {
                     }
                 }
             },
-            "ABORT" => {
-                if let Some(st) = state.as_mut()
-                    && let Some(child) = st.gated.take()
-                {
-                    // Fast-stop first inside abort(), before replies.
-                    match child.abort() {
-                        Ok(()) => "ABORTED".to_string(),
-                        Err(e) => format!("ERR abort: {e}"),
+            "ABORT" => match state.as_mut() {
+                None => "ABORTED 0 1".to_string(),
+                Some(st) => {
+                    // C3: SIGSTOP via the CRIU pidfd FIRST (before
+                    // freeze/census/logging/reply).
+                    if let Some(gate) = &st.criu_gate {
+                        gate.fast_stop();
                     }
-                } else {
-                    "ABORTED".to_string()
+                    if st.criu.is_some() {
+                        let (proven, killed) = recovery_kill(st);
+                        format!("ABORTED {killed} {}", u8::from(proven))
+                    } else if let Some(child) = st.gated.take() {
+                        // Fast-stop first inside abort(), before replies.
+                        match child.abort() {
+                            Ok(()) => "ABORTED 0 1".to_string(),
+                            Err(e) => format!("ERR abort: {e}"),
+                        }
+                    } else {
+                        "ABORTED 0 1".to_string()
+                    }
+                }
+            },
+            "DISARMROOT" => {
+                let root_pid = parts.next().and_then(|s| s.parse::<i32>().ok());
+                let root_start = parts.next().and_then(|s| s.parse::<u64>().ok());
+                match (state.as_mut(), root_pid, root_start) {
+                    (Some(st), Some(rp), Some(rs)) => {
+                        if let Some(gate) = &st.criu_gate {
+                            gate.fast_stop();
+                        }
+                        let (proven, killed) = helper_cleanup(st, (rp, rs));
+                        if proven {
+                            format!("READY {killed}")
+                        } else {
+                            format!("ERR helper cleanup unproven: killed={killed}")
+                        }
+                    }
+                    _ => "ERR malformed DISARMROOT".to_string(),
                 }
             }
             "DISARM" => {
-                if let Some(st) = state.as_mut()
-                    && let Some(child) = st.gated.take()
-                {
-                    let _ = child.abort();
+                if let Some(st) = state.as_mut() {
+                    if st.criu.is_some() {
+                        if let Some(gate) = &st.criu_gate {
+                            gate.fast_stop();
+                        }
+                        let _ = recovery_kill(st);
+                    } else if let Some(child) = st.gated.take() {
+                        let _ = child.abort();
+                    }
                 }
-                let _ = writer.write_all(b"BYE\n");
-                let _ = writer.flush();
+                let _ = write_line(&mut stream, "BYE");
                 return 0;
             }
             _ => "ERR unknown command".to_string(),
         };
-        if writer.write_all(reply.as_bytes()).is_err()
-            || writer.write_all(b"\n").is_err()
-            || writer.flush().is_err()
-        {
+        if write_line(&mut stream, &reply).is_err() {
             // Peer vanished mid-reply: same fast-stop-first rule.
-            if let Some(st) = &state
-                && let Some(child) = &st.gated
-            {
-                child.fast_stop();
-                let _ = child.abort();
+            if let Some(st) = &state {
+                if let Some(gate) = &st.criu_gate {
+                    gate.fast_stop();
+                }
+                if let Some(child) = &st.gated {
+                    child.fast_stop();
+                }
             }
             return 1;
         }
     }
+}
+
+enum SpawnReply {
+    /// Spawn succeeded; already replied CRIUSTARTED.
+    Continue,
+    Err(String),
+    PeerGone,
+}
+
+/// Handles one `SPAWNCRIU` command: receives the inherit fds,
+/// sends the agent the RPC client end, waits for ACKRPC, clone3s
+/// the gated CRIU launcher, reports CRIUPID, waits for RELEASE,
+/// writes the gate byte, replies CRIUSTARTED.
+fn spawn_criu_cmd(
+    stream: &mut UnixStream,
+    state: &mut Option<GuardianState>,
+    criu_path: &str,
+    workdir: &str,
+    helper: bool,
+) -> SpawnReply {
+    let st = match state.as_mut() {
+        Some(s) => s,
+        None => return SpawnReply::Err("not armed".into()),
+    };
+    if st.criu.is_some() || st.criu_gate.is_some() || st.gated.is_some() {
+        return SpawnReply::Err("gate already prepared".into());
+    }
+    // 1. Inherit fds (fresh pipe write ends) from the agent.
+    let (_payload, fds) = match recv_fds(stream, 2) {
+        Ok(x) => x,
+        Err(_) => return SpawnReply::PeerGone,
+    };
+    if fds.len() != 2 {
+        return SpawnReply::Err(format!("expected 2 inherit fds, got {}", fds.len()));
+    }
+    // 2. RPC socketpair; server end parked on fd 45 for the child,
+    //    client end to the agent BEFORE clone.
+    let mut pair = [0; 2];
+    // SAFETY: socketpair into a valid array.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            pair.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return SpawnReply::Err(format!("rpc socketpair: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: fresh descriptors.
+    let rpc_client = unsafe { OwnedFd::from_raw_fd(pair[0]) };
+    let rpc_server = unsafe { OwnedFd::from_raw_fd(pair[1]) };
+    if let Err(e) = park_fd(rpc_server, 45) {
+        return SpawnReply::Err(format!("parking rpc server: {e}"));
+    }
+    // Inherit pipe write ends parked on 11/12 (order: stdout,
+    // stderr — the agent's CRIU request maps fd 11->stdout key,
+    // 12->stderr key).
+    let mut fds = fds;
+    if let Err(e) = park_fd(fds.remove(0), 11) {
+        return SpawnReply::Err(format!("parking stdout write end: {e}"));
+    }
+    if let Err(e) = park_fd(fds.remove(0), 12) {
+        return SpawnReply::Err(format!("parking stderr write end: {e}"));
+    }
+    if send_fds(stream, b"RPCFD\n", &[rpc_client.as_raw_fd()]).is_err() {
+        return SpawnReply::PeerGone;
+    }
+    drop(rpc_client);
+    // 3. ACKRPC: the agent holds the RPC client end.
+    let mut ack: Vec<u8> = Vec::new();
+    match read_line_bytes(stream, &mut ack) {
+        Ok(0) | Err(_) => return SpawnReply::PeerGone,
+        Ok(_) => {}
+    }
+    if String::from_utf8_lossy(&ack).trim_end() != "ACKRPC" {
+        return SpawnReply::Err("expected ACKRPC".into());
+    }
+    // 4. Stdio log file on fd 48 (CRIU stdout/stderr land here;
+    //    the structured CRIU log is its own file via the request).
+    let log_path = format!("{workdir}/criu-stdio.log");
+    let log_file = match fs::OpenOptions::new().write(true).create(true).append(true).open(&log_path) {
+        Ok(f) => f,
+        Err(e) => return SpawnReply::Err(format!("criu stdio log: {e}")),
+    };
+    if let Err(e) = park_fd(log_file.into(), 48) {
+        return SpawnReply::Err(format!("parking stdio log: {e}"));
+    }
+    // 5. clone3 the gated CRIU launcher (clone3-only, C4).
+    let launcher = CriuLauncher {
+        criu_path: match std::ffi::CString::new(criu_path) {
+            Ok(c) => c,
+            Err(_) => return SpawnReply::Err("criu path contains NUL".into()),
+        },
+        workdir: match std::ffi::CString::new(workdir) {
+            Ok(c) => c,
+            Err(_) => return SpawnReply::Err("workdir contains NUL".into()),
+        },
+        root_procs: std::ffi::CString::new("/sys/fs/cgroup/cgroup.procs").unwrap(),
+        helper,
+    };
+    let child = match clone3_only_criu(st.cgroup_fd.as_raw_fd(), &launcher) {
+        Ok(c) => c,
+        Err(e) => return SpawnReply::Err(e),
+    };
+    let pid = child.pid;
+    let starttime = match starttime_of(pid) {
+        Some(s) => s,
+        None => {
+            let _ = child.abort();
+            return SpawnReply::Err("CRIU child vanished before starttime read".into());
+        }
+    };
+    st.criu = Some(CriuSpawn { pid, starttime });
+    st.criu_gate = Some(child);
+    // 6. Report identity; the agent registers the pending exit
+    //    (C2) BEFORE we release the gate.
+    if write_line(stream, &format!("CRIUPID {pid} {starttime}")).is_err() {
+        return SpawnReply::PeerGone;
+    }
+    let mut rel: Vec<u8> = Vec::new();
+    match read_line_bytes(stream, &mut rel) {
+        Ok(0) | Err(_) => return SpawnReply::PeerGone,
+        Ok(_) => {}
+    }
+    if String::from_utf8_lossy(&rel).trim_end() != "RELEASE" {
+        return SpawnReply::Err("expected RELEASE".into());
+    }
+    if let Err(e) = st.criu_gate.as_ref().unwrap().release() {
+        return SpawnReply::Err(e);
+    }
+    if write_line(stream, &format!("CRIUSTARTED {pid}")).is_err() {
+        return SpawnReply::PeerGone;
+    }
+    SpawnReply::Continue
 }
 
 // ------------------------------------------------------------ client
@@ -400,6 +1027,11 @@ pub struct GuardianClient {
     attempt_id: String,
     gate_prepared: bool,
     disarmed: bool,
+    /// CRIU pid/starttime once spawned; the exit is owned by the
+    /// agent's PendingExits table (C2) until the restore machine
+    /// consumes it — `reap_gated` must not waitpid it before then.
+    criu_identity: Option<(i32, u64)>,
+    criu_exit_consumed: bool,
 }
 
 impl GuardianClient {
@@ -476,25 +1108,94 @@ impl GuardianHandle for GuardianClient {
     }
 
     fn abort(&mut self) -> Result<(), String> {
+        self.abort_counted().map(|_| ())
+    }
+
+    fn abort_counted(&mut self) -> Result<u32, String> {
         if self.disarmed {
-            return Ok(());
+            return Ok(0);
         }
         if self.stream.is_some() {
             let result = match self.roundtrip("ABORT") {
+                Ok(r) if r.starts_with("ABORTED ") => {
+                    let mut it = r.split_whitespace();
+                    let _ = it.next();
+                    let killed: u32 = it.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+                    let proven = it.next().map(|p| p == "1").unwrap_or(false);
+                    self.gate_prepared = false;
+                    if proven {
+                        Ok(killed)
+                    } else {
+                        Err(format!("guardian ABORT unproven (killed={killed})"))
+                    }
+                }
                 Ok(r) if r == "ABORTED" => {
                     self.gate_prepared = false;
-                    Ok(())
+                    Ok(0)
                 }
                 Ok(r) => Err(format!("guardian abort refused: {r}")),
                 Err(e) => Err(e),
             };
-            // Reap regardless of reply shape: a SIGKILLed gated
-            // child is a zombie of ours until now.
-            self.reap_gated();
+            // Reap the inert gated child regardless of reply shape.
+            // A spawned CRIU child is NOT reaped here: its exit is
+            // owned by the agent's PendingExits (C2) until the
+            // restore machine consumes it (see `reap_gated`).
+            if self.criu_identity.is_none() {
+                self.reap_gated();
+            }
             result
         } else {
-            Ok(())
+            Ok(0)
         }
+    }
+
+    fn spawn_criu(
+        &mut self,
+        criu_path: &str,
+        workdir: &Path,
+        helper: bool,
+        inherit: (OwnedFd, OwnedFd),
+    ) -> Result<(i32, u64, UnixStream), String> {
+        GuardianClient::spawn_criu_impl(self, criu_path, workdir, helper, inherit)
+    }
+
+    fn release_gate(&mut self) -> Result<(), String> {
+        let r = self.roundtrip("RELEASE")?;
+        if r.starts_with("CRIUSTARTED") {
+            Ok(())
+        } else {
+            Err(format!("guardian RELEASE refused: {r}"))
+        }
+    }
+
+    fn disarm_success(&mut self, root_pid: i32, root_starttime: u64) -> Result<u32, String> {
+        if self.disarmed {
+            return Ok(0);
+        }
+        self.disarmed = true;
+        let line = format!("DISARMROOT {root_pid} {root_starttime}");
+        let killed = match self.roundtrip(&line) {
+            Ok(r) if r.starts_with("READY ") => {
+                r.strip_prefix("READY ")
+                    .and_then(|n| n.trim().parse::<u32>().ok())
+                    .unwrap_or(0)
+            }
+            Ok(r) => return Err(format!("guardian DISARMROOT refused: {r}")),
+            Err(e) => return Err(e),
+        };
+        // The guardian exits after READY; drop our end and confirm.
+        self.stream.take();
+        self.wait_guardian_exit()
+            .map_err(|e| format!("guardian did not exit after DISARMROOT: {e}"))?;
+        Ok(killed)
+    }
+
+    fn guardian_pid(&self) -> i32 {
+        self.child_pid
+    }
+
+    fn guardian_pidfd_raw(&self) -> i32 {
+        self.pidfd.as_raw_fd()
     }
 
     fn disarm(&mut self) -> Result<(), String> {
@@ -550,6 +1251,7 @@ impl RealGuardianOps {
     fn spawn_guardian(
         attempt_id: &str,
         cgroup_path: &Path,
+        cgroup_root: &Path,
     ) -> Result<GuardianClient, (String, String)> {
         let unsupported = |detail: String| (restore_prep::ERR_UNSUPPORTED_HOST.to_string(), detail);
         let exe = std::env::current_exe()
@@ -630,8 +1332,14 @@ impl RealGuardianOps {
             attempt_id: attempt_id.to_string(),
             gate_prepared: false,
             disarmed: false,
+            criu_identity: None,
+            criu_exit_consumed: false,
         };
-        let arm = format!("ARM {token} {attempt_id} {}", cgroup_path.display());
+        let arm = format!(
+            "ARM {token} {attempt_id} {} {}",
+            cgroup_path.display(),
+            cgroup_root.display()
+        );
         match client.roundtrip(&arm) {
             Ok(r) if r == format!("ARMED {token}") => Ok(client),
             Ok(r) => {
@@ -651,12 +1359,13 @@ impl GuardianOps for RealGuardianOps {
         &self,
         attempt_id: &str,
         cgroup_path: &Path,
+        cgroup_root: &Path,
     ) -> Result<Box<dyn GuardianHandle>, (String, String)> {
         // Arm only (handshake + cgroup fd). The preparation
         // transaction then calls prepare_gate() to prove the
         // clone3 gate now — a host that cannot clone3 with a pidfd
         // fails preparation closed, not restore time (C4).
-        let client = Self::spawn_guardian(attempt_id, cgroup_path)?;
+        let client = Self::spawn_guardian(attempt_id, cgroup_path, cgroup_root)?;
         Ok(Box::new(client))
     }
 }
@@ -668,6 +1377,12 @@ impl GuardianClient {
     /// reap — and keeps the destination cgroup populated until we
     /// do. ECHILD (the loop's generic reap beat us) is success.
     fn reap_gated(&mut self) {
+        // A spawned CRIU child's exit belongs to the agent's
+        // PendingExits until the restore machine consumes it;
+        // waitpid-ing it here would steal the recorded outcome.
+        if self.criu_identity.is_some() && !self.criu_exit_consumed {
+            return;
+        }
         let Some(pid) = self.gated_pid.take() else {
             return;
         };
@@ -684,6 +1399,86 @@ impl GuardianClient {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// Marks the CRIU exit consumed by the restore machine (C2
+    /// take), allowing `reap_gated` to clear any zombie afterwards.
+    pub fn note_criu_exit_consumed(&mut self) {
+        self.criu_exit_consumed = true;
+    }
+
+    pub fn criu_identity(&self) -> Option<(i32, u64)> {
+        self.criu_identity
+    }
+
+    fn spawn_criu_impl(
+        &mut self,
+        criu_path: &str,
+        workdir: &Path,
+        helper: bool,
+        inherit: (OwnedFd, OwnedFd),
+    ) -> Result<(i32, u64, UnixStream), String> {
+        if self.criu_identity.is_some() {
+            return Err("CRIU already spawned for this guardian".into());
+        }
+        let stream = self.stream.as_mut().ok_or("guardian channel closed")?;
+        let line = format!(
+            "SPAWNCRIU {criu_path} {} {}",
+            workdir.display(),
+            u8::from(helper)
+        );
+        stream
+            .write_all(line.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("guardian SPAWNCRIU write: {e}"))?;
+        send_fds(stream, b"INHERITFDS\n", &[inherit.0.as_raw_fd(), inherit.1.as_raw_fd()])
+            .map_err(|e| format!("guardian inherit-fd send: {e}"))?;
+        let (_payload, fds) = recv_fds(stream, 1).map_err(|e| format!("guardian RPC-fd receive: {e}"))?;
+        if fds.len() != 1 {
+            return Err(format!("expected 1 RPC fd from guardian, got {}", fds.len()));
+        }
+        let rpc = UnixStream::from(fds.into_iter().next().unwrap());
+        stream
+            .write_all(b"ACKRPC\n")
+            .and_then(|_| stream.flush())
+            .map_err(|e| format!("guardian ACKRPC write: {e}"))?;
+        let reply = self.read_reply_line()?;
+        let mut it = reply.split_whitespace();
+        if it.next() != Some("CRIUPID") {
+            return Err(format!("guardian spawn refused: {reply}"));
+        }
+        let pid: i32 = it.next().and_then(|v| v.parse().ok()).ok_or("CRIUPID missing pid")?;
+        let starttime: u64 = it
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or("CRIUPID missing starttime")?;
+        self.criu_identity = Some((pid, starttime));
+        self.gated_pid = Some(pid);
+        self.gate_prepared = true;
+        Ok((pid, starttime, rpc))
+    }
+
+    fn read_reply_line(&mut self) -> Result<String, String> {
+        let stream = self.stream.as_mut().ok_or("guardian channel closed")?;
+        let mut buf = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) => return Err("guardian closed the channel".into()),
+                Ok(_) => {
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                    buf.push(byte[0]);
+                    if buf.len() > 512 {
+                        return Err("guardian reply overlong".into());
+                    }
+                }
+                Err(e) => return Err(format!("guardian read: {e}")),
+            }
+        }
+        Ok(String::from_utf8_lossy(&buf).into_owned())
     }
 
     fn prepare_gate_impl(&mut self) -> Result<(), String> {
@@ -811,7 +1606,48 @@ pub fn selftest_entry() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
+
+    #[test]
+    fn fd_transfer_roundtrip_over_socketpair() {
+        let mut fds = [0; 2];
+        // SAFETY: plain socketpair.
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        // SAFETY: fresh descriptors.
+        let a = unsafe { UnixStream::from_raw_fd(fds[0]) };
+        let b = unsafe { UnixStream::from_raw_fd(fds[1]) };
+        let (r, w) = {
+            let mut pipe = [0i32; 2];
+            assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+            // SAFETY: fresh descriptors.
+            (
+                unsafe { OwnedFd::from_raw_fd(pipe[0]) },
+                unsafe { OwnedFd::from_raw_fd(pipe[1]) },
+            )
+        };
+        send_fds(&a, b"HELLO\n", &[w.as_raw_fd()]).unwrap();
+        let (payload, got) = recv_fds(&b, 1).unwrap();
+        assert_eq!(payload, "HELLO");
+        assert_eq!(got.len(), 1, "exactly one fd transferred");
+        let got = got.into_iter().next().unwrap();
+        // The received fd is the same pipe write end: writing via
+        // it reaches the read end we kept.
+        // SAFETY: write to our transferred pipe fd.
+        assert_eq!(unsafe { libc::write(got.as_raw_fd(), b"x".as_ptr().cast(), 1) }, 1);
+        let mut buf = [0u8; 1];
+        // SAFETY: read from our pipe read end.
+        assert_eq!(unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr().cast(), 1) }, 1);
+        assert_eq!(buf, [b'x']);
+    }
 
     #[test]
     fn pidfd_exit_observation_on_real_child() {
@@ -939,7 +1775,7 @@ mod tests {
             "PREPARE must gate or fail closed, got {r:?}"
         );
         let r = roundtrip(&mut stream, "ABORT");
-        assert_eq!(r, "ABORTED");
+        assert!(r.starts_with("ABORTED"), "counted abort reply, got {r:?}");
         let r = roundtrip(&mut stream, "DISARM");
         assert_eq!(r, "BYE");
         let code = handle.join().expect("guardian thread");

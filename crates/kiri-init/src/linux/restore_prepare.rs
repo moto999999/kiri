@@ -65,6 +65,47 @@ pub trait GuardianHandle: Send {
     fn prepare_gate(&mut self) -> Result<(), String>;
     fn abort(&mut self) -> Result<(), String>;
     fn disarm(&mut self) -> Result<(), String>;
+
+    /// M2.20: spawns CRIU through the guardian's clone3 gate.
+    /// Sends the fresh pipe write ends (stdout, stderr) to the
+    /// guardian, receives the CRIU RPC client socket, waits for
+    /// the guardian's clone + pidfd store, and returns
+    /// `(criu_pid, starttime, rpc_stream)`. The launcher stays
+    /// gated until [`Self::release_gate`] — the caller registers
+    /// the pending exit (C2) in between.
+    fn spawn_criu(
+        &mut self,
+        criu_path: &str,
+        workdir: &Path,
+        helper: bool,
+        inherit: (OwnedFd, OwnedFd),
+    ) -> Result<(i32, u64, std::os::unix::net::UnixStream), String>;
+
+    /// Releases the gated CRIU launcher (agent has registered the
+    /// pending exit by now).
+    fn release_gate(&mut self) -> Result<(), String>;
+
+    /// Abort with the guardian's proven kill count (C3/C6).
+    /// Default: plain abort, unknown count 0.
+    fn abort_counted(&mut self) -> Result<u32, String> {
+        self.abort().map(|()| 0)
+    }
+
+    /// Success-path helper cleanup + guardian exit: kills CRIU
+    /// helpers outside the adopted root tree, proves it clean,
+    /// returns the helper kill count. Implementations must refuse
+    /// (Err) while the proof is incomplete.
+    fn disarm_success(&mut self, root_pid: i32, root_starttime: u64) -> Result<u32, String>;
+
+    /// Guardian child pid (death detection), or -1.
+    fn guardian_pid(&self) -> i32 {
+        -1
+    }
+
+    /// Raw fd of the guardian pidfd (poll for guardian death), or -1.
+    fn guardian_pidfd_raw(&self) -> i32 {
+        -1
+    }
 }
 
 /// Creates guardians (production: the real guardian child process;
@@ -74,6 +115,7 @@ pub trait GuardianOps: Send + Sync {
         &self,
         attempt_id: &str,
         cgroup_path: &Path,
+        cgroup_root: &Path,
     ) -> Result<Box<dyn GuardianHandle>, (String, String)>;
 }
 
@@ -1470,7 +1512,7 @@ pub fn prepare(
         // ---- GUARDIAN: arm the lifecycle foundation.
         check_deadline(deadline, restore_prep::STAGE_GUARDIAN)?;
         let mut handle = guardian_ops
-            .arm(&req.attempt_id, &cgroup_path)
+            .arm(&req.attempt_id, &cgroup_path, &paths.cgroup_root)
             .map_err(|(code, detail)| PrepFail {
                 code,
                 stage: restore_prep::STAGE_GUARDIAN,
@@ -1640,6 +1682,24 @@ mod tests {
             self.events.lock().unwrap().push("prepare".into());
             Ok(())
         }
+        fn spawn_criu(
+            &mut self,
+            _criu_path: &str,
+            _workdir: &Path,
+            _helper: bool,
+            _inherit: (OwnedFd, OwnedFd),
+        ) -> Result<(i32, u64, std::os::unix::net::UnixStream), String> {
+            self.events.lock().unwrap().push("spawn_criu".into());
+            Err("fake guardian cannot spawn CRIU".into())
+        }
+        fn release_gate(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("release_gate".into());
+            Ok(())
+        }
+        fn disarm_success(&mut self, _root_pid: i32, _root_starttime: u64) -> Result<u32, String> {
+            self.events.lock().unwrap().push("disarm_success".into());
+            Ok(0)
+        }
         fn abort(&mut self) -> Result<(), String> {
             self.events.lock().unwrap().push("abort".into());
             if self.fail_abort {
@@ -1663,6 +1723,7 @@ mod tests {
             &self,
             attempt_id: &str,
             cgroup_path: &Path,
+            _cgroup_root: &Path,
         ) -> Result<Box<dyn GuardianHandle>, (String, String)> {
             self.events
                 .lock()
