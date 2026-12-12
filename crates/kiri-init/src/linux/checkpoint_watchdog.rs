@@ -966,6 +966,29 @@ fn acquire_handle<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<(), Term
                 }
             }
         }
+        Err(ProcError::Vanished) => {
+            // No task exists at this pid right now. If the stat
+            // agrees (vanished, or a different incarnation now
+            // owns the pid), the recorded incarnation is
+            // positively gone: a live task cannot disappear from
+            // both lookups and later reappear, and pid reuse
+            // requires the original's exit. Any other stat outcome
+            // is reconciled next attempt, never signalled blind.
+            match src.process_stat(t.pid) {
+                Err(ProcError::Vanished) => {
+                    t.gone = true;
+                    Ok(())
+                }
+                Ok(now) if now.starttime != t.starttime && t.starttime != 0 => {
+                    t.gone = true;
+                    Ok(())
+                }
+                _ => Err(Termination::Pending(format!(
+                    "pidfd open for {} vanished but identity not yet reconciled",
+                    t.pid
+                ))),
+            }
+        }
         Err(e) => Err(classify_open_error(t.pid, &e)),
     }
 }
@@ -1090,7 +1113,7 @@ fn kill_tracked<S: ProcSource>(src: &S, t: &mut Tracked<S>) -> Result<(), Termin
 /// skipped only because it demonstrably no longer exists.
 fn discover_related<S: ProcSource>(
     src: &S,
-    seeds: &[i32],
+    seeds: &[(i32, u64)],
     self_pid: i32,
     subreaper: bool,
 ) -> Result<Vec<(i32, u64)>, String> {
@@ -1126,13 +1149,34 @@ fn discover_related<S: ProcSource>(
     for info in by_pid.values() {
         children.entry(info.ppid).or_default().push(info.pid);
     }
+    // Incarnation-aware seeding: a seed expands only if the
+    // process currently at that pid *is* the tracked incarnation
+    // (starttime match; 0 = unknown yet). A reused pid therefore
+    // never inherits a dead process's related set. Descendants
+    // are admitted by ppid ancestry from an admitted process.
     let mut related: std::collections::HashSet<i32> = Default::default();
-    let mut stack: Vec<i32> = seeds.to_vec();
+    let mut stack: Vec<i32> = Vec::new();
+    for &(pid, start) in seeds {
+        if pid == self_pid {
+            continue;
+        }
+        if let Some(info) = by_pid.get(&pid)
+            && (start == 0 || info.starttime == start)
+        {
+            stack.push(pid);
+        }
+    }
     if subreaper && self_pid > 1 {
         stack.push(self_pid);
     }
     while let Some(pid) = stack.pop() {
-        if pid == self_pid || !related.insert(pid) {
+        if pid == self_pid {
+            if let Some(kids) = children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+            continue;
+        }
+        if !related.insert(pid) {
             continue;
         }
         if let Some(kids) = children.get(&pid) {
@@ -1175,18 +1219,28 @@ fn stop_attempt<S: ProcSource>(sup: &mut Supervision<S>, src: &S, self_pid: i32)
     {
         Termination::merge(&mut worst, e);
     }
-    // 2. Acquire/validate handles for every tracked helper.
-    for helper in &mut sup.helpers {
-        if let Err(e) = acquire_handle(src, helper) {
-            Termination::merge(&mut worst, e);
-        }
-    }
+    // 2. Acquire/validate handles for every tracked process.
     if let Some(main) = &mut sup.main
         && let Err(e) = acquire_handle(src, main)
     {
         Termination::merge(&mut worst, e);
     }
-    // 3. Freeze helpers, then SIGKILL every live tracked process.
+    for helper in &mut sup.helpers {
+        if let Err(e) = acquire_handle(src, helper) {
+            Termination::merge(&mut worst, e);
+        }
+    }
+    // 3. Pre-kill discovery: track every related process found
+    //    *before* signalling, so helpers are frozen+killed in this
+    //    same attempt. Incomplete discovery is Unknown (merged),
+    //    never read as absence; known processes are still killed.
+    merge_discovery(sup, src, self_pid, &mut worst, false);
+    for helper in &mut sup.helpers {
+        if let Err(e) = acquire_handle(src, helper) {
+            Termination::merge(&mut worst, e);
+        }
+    }
+    // 4. Freeze helpers, then SIGKILL every live tracked process.
     for helper in &mut sup.helpers {
         if let Err(e) = freeze_tracked(src, helper) {
             Termination::merge(&mut worst, e);
@@ -1202,7 +1256,7 @@ fn stop_attempt<S: ProcSource>(sup: &mut Supervision<S>, src: &S, self_pid: i32)
     {
         Termination::merge(&mut worst, e);
     }
-    // 4. Poll exit proof for every tracked process.
+    // 5. Poll exit proof for every tracked process.
     let mut any_kill_sent = false;
     if let Some(main) = &mut sup.main {
         any_kill_sent |= main.kill_sent;
@@ -1212,86 +1266,10 @@ fn stop_attempt<S: ProcSource>(sup: &mut Supervision<S>, src: &S, self_pid: i32)
         any_kill_sent |= helper.kill_sent;
         refresh_gone(src, helper);
     }
-    // 5. Fresh complete discovery of related processes.
-    let mut seeds: Vec<i32> = Vec::new();
-    if let Some(main) = &sup.main {
-        seeds.push(main.pid);
-    }
-    seeds.extend(sup.helpers.iter().map(|h| h.pid));
-    let discovered_new: Vec<(i32, u64)> =
-        match discover_related(src, &seeds, self_pid, sup.subreaper) {
-            Err(why) => {
-                Termination::merge(&mut worst, Termination::Unknown(why));
-                Vec::new()
-            }
-            Ok(found) => {
-                let mut new_entries = Vec::new();
-                for &(pid, start) in &found {
-                    let known = sup.main.as_ref().is_some_and(|m| {
-                        m.pid == pid && (m.starttime == 0 || m.starttime == start)
-                    }) || sup
-                        .helpers
-                        .iter()
-                        .any(|h| h.pid == pid && (h.starttime == 0 || h.starttime == start));
-                    if known {
-                        continue;
-                    }
-                    // Same pid, different incarnation: the tracked
-                    // original is gone (pid reuse requires its exit).
-                    if let Some(main) = &mut sup.main
-                        && main.pid == pid
-                        && !main.gone
-                        && (main.handle.is_none() || refresh_gone(src, main))
-                    {
-                        main.gone = true;
-                    }
-                    for helper in &mut sup.helpers {
-                        if helper.pid == pid
-                            && !helper.gone
-                            && (helper.handle.is_none() || refresh_gone(src, helper))
-                        {
-                            helper.gone = true;
-                        }
-                    }
-                    new_entries.push((pid, start));
-                }
-                // A tracked process that discovery still lists with its
-                // recorded starttime but which we marked gone is a
-                // contradiction: un-mark and stay pending.
-                for (pid, start) in &found {
-                    if let Some(main) = &mut sup.main
-                        && main.pid == *pid
-                        && main.starttime == *start
-                        && main.gone
-                        && !refresh_gone(src, main)
-                    {
-                        main.gone = false;
-                    }
-                    for helper in &mut sup.helpers {
-                        if helper.pid == *pid && helper.starttime == *start && helper.gone {
-                            helper.gone = false;
-                        }
-                    }
-                }
-                new_entries
-            }
-        };
-    for (pid, start) in discovered_new {
-        sup.helpers.push(Tracked {
-            pid,
-            starttime: start,
-            handle: None,
-            gone: false,
-            kill_sent: false,
-        });
-        Termination::merge(
-            &mut worst,
-            Termination::Pending(format!(
-                "discovered related process {pid} starttime {start}; terminating it next"
-            )),
-        );
-    }
-    // Recompute after discovery fixes (gone flags may have cleared).
+    // 6. End-of-attempt discovery: anything spawned/killed-into
+    //    view during this attempt must be tracked and required
+    //    gone before success.
+    merge_discovery(sup, src, self_pid, &mut worst, true);
     let mut any_alive = false;
     if let Some(main) = &sup.main {
         any_alive |= !main.gone;
@@ -1311,12 +1289,107 @@ fn stop_attempt<S: ProcSource>(sup: &mut Supervision<S>, src: &S, self_pid: i32)
         }
         return out;
     }
-    // All tracked gone and discovery found nothing new: proven.
+    // All tracked gone and both discoveries complete: proven.
     let _ = sup.transition(CriuState::Exited);
     if any_kill_sent {
         Termination::Stopped
     } else {
         Termination::AlreadyExited
+    }
+}
+
+/// One complete related-process discovery merged into tracking:
+/// new incarnations become tracked helpers (Pending), a tracked
+/// pid now naming a different incarnation marks the original
+/// gone, and a still-listed tracked incarnation un-marks a
+/// premature `gone`. Incomplete discovery merges `Unknown`.
+fn merge_discovery<S: ProcSource>(
+    sup: &mut Supervision<S>,
+    src: &S,
+    self_pid: i32,
+    worst: &mut Option<Termination>,
+    new_entries_pending: bool,
+) {
+    let mut seeds: Vec<(i32, u64)> = Vec::new();
+    if let Some(main) = &sup.main {
+        seeds.push((main.pid, main.starttime));
+    }
+    seeds.extend(sup.helpers.iter().map(|h| (h.pid, h.starttime)));
+    let found = match discover_related(src, &seeds, self_pid, sup.subreaper) {
+        Err(why) => {
+            Termination::merge(worst, Termination::Unknown(why));
+            return;
+        }
+        Ok(found) => found,
+    };
+    let mut new_entries: Vec<(i32, u64)> = Vec::new();
+    for &(pid, start) in &found {
+        let known = sup
+            .main
+            .as_ref()
+            .is_some_and(|m| m.pid == pid && (m.starttime == 0 || m.starttime == start))
+            || sup
+                .helpers
+                .iter()
+                .any(|h| h.pid == pid && (h.starttime == 0 || h.starttime == start));
+        if known {
+            continue;
+        }
+        // Same pid, different incarnation present in the related
+        // set (e.g. an orphan reusing a tracked helper's pid):
+        // the tracked original is gone; the new incarnation is
+        // tracked on its own identity below.
+        if let Some(main) = &mut sup.main
+            && main.pid == pid
+            && !main.gone
+            && (main.handle.is_none() || refresh_gone(src, main))
+        {
+            main.gone = true;
+        }
+        for helper in &mut sup.helpers {
+            if helper.pid == pid
+                && !helper.gone
+                && (helper.handle.is_none() || refresh_gone(src, helper))
+            {
+                helper.gone = true;
+            }
+        }
+        new_entries.push((pid, start));
+    }
+    // A tracked process discovery still lists with its recorded
+    // starttime but which we marked gone is a contradiction:
+    // un-mark and stay pending.
+    for &(pid, start) in &found {
+        if let Some(main) = &mut sup.main
+            && main.pid == pid
+            && main.starttime == start
+            && main.gone
+            && !refresh_gone(src, main)
+        {
+            main.gone = false;
+        }
+        for helper in &mut sup.helpers {
+            if helper.pid == pid && helper.starttime == start && helper.gone {
+                helper.gone = false;
+            }
+        }
+    }
+    for (pid, start) in new_entries {
+        sup.helpers.push(Tracked {
+            pid,
+            starttime: start,
+            handle: None,
+            gone: false,
+            kill_sent: false,
+        });
+        if new_entries_pending {
+            Termination::merge(
+                worst,
+                Termination::Pending(format!(
+                    "discovered related process {pid} starttime {start}"
+                )),
+            );
+        }
     }
 }
 
@@ -1681,11 +1754,11 @@ fn terminal_check(
             return Err(format!("criu-not-terminal:{other:?}"));
         }
     }
-    let mut seeds: Vec<i32> = Vec::new();
+    let mut seeds: Vec<(i32, u64)> = Vec::new();
     if let Some(main) = &sup.main {
-        seeds.push(main.pid);
+        seeds.push((main.pid, main.starttime));
     }
-    seeds.extend(sup.helpers.iter().map(|h| h.pid));
+    seeds.extend(sup.helpers.iter().map(|h| (h.pid, h.starttime)));
     let related = discover_related(src, &seeds, self_pid, sup.subreaper)?;
     if !related.is_empty() {
         return Err(format!("criu-related-present:{}", related.len()));
@@ -2270,5 +2343,834 @@ mod tests {
             let mut status = 0;
             libc::waitpid(pid, &mut status, 0);
         }
+    }
+    // ---- deterministic termination-barrier tests (M2.15.2) -------------------
+    //
+    // A scripted `ProcSource`: process table, per-pid queued errors for
+    // pidfd-open / stat / list, signal event log, and pidfd exit proof
+    // keyed by (pid, starttime) exactly like the kernel. Tests flip
+    // process state between barrier attempts — no sleeps, no host /proc.
+
+    use crate::linux::procfs::ThreadInfo;
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    #[derive(Default)]
+    struct FakeState {
+        procs: BTreeMap<i32, TaskInfo>,
+        exited: HashSet<(i32, u64)>,
+        events: Vec<String>,
+        open_errors: HashMap<i32, VecDeque<ProcError>>,
+        stat_errors: HashMap<i32, VecDeque<ProcError>>,
+        signal_errors: HashMap<(i32, i32), VecDeque<ProcError>>,
+        list_error: Option<ProcError>,
+        exit_on_kill: bool,
+    }
+
+    struct FakeFd {
+        pid: i32,
+        starttime: u64,
+        st: Arc<StdMutex<FakeState>>,
+    }
+
+    struct FakeProc {
+        st: Arc<StdMutex<FakeState>>,
+    }
+
+    impl FakeProc {
+        fn new() -> Self {
+            FakeProc {
+                st: Arc::new(StdMutex::new(FakeState::default())),
+            }
+        }
+        fn add(&self, pid: i32, ppid: i32, starttime: u64) {
+            self.add_state(pid, ppid, starttime, b'S');
+        }
+        fn add_state(&self, pid: i32, ppid: i32, starttime: u64, state: u8) {
+            self.st.lock().unwrap().procs.insert(
+                pid,
+                TaskInfo {
+                    pid,
+                    ppid,
+                    starttime,
+                    state,
+                },
+            );
+        }
+        /// The process exits and is reaped: gone from the table,
+        /// pidfd-readable forever after, keyed to its incarnation.
+        fn mark_exited(&self, pid: i32) {
+            let mut st = self.st.lock().unwrap();
+            if let Some(info) = st.procs.remove(&pid) {
+                st.exited.insert((pid, info.starttime));
+            }
+        }
+        fn set_ppids(&self, pid: i32, ppid: i32) {
+            let mut st = self.st.lock().unwrap();
+            if let Some(info) = st.procs.get_mut(&pid) {
+                info.ppid = ppid;
+            }
+        }
+        fn events(&self) -> Vec<String> {
+            self.st.lock().unwrap().events.clone()
+        }
+        fn fail_open(&self, pid: i32, e: ProcError) {
+            self.st
+                .lock()
+                .unwrap()
+                .open_errors
+                .entry(pid)
+                .or_default()
+                .push_back(e);
+        }
+        fn fail_stat(&self, pid: i32, e: ProcError) {
+            self.st
+                .lock()
+                .unwrap()
+                .stat_errors
+                .entry(pid)
+                .or_default()
+                .push_back(e);
+        }
+        fn fail_signal(&self, pid: i32, sig: i32, e: ProcError) {
+            self.st
+                .lock()
+                .unwrap()
+                .signal_errors
+                .entry((pid, sig))
+                .or_default()
+                .push_back(e);
+        }
+        fn fail_list(&self, e: ProcError) {
+            self.st.lock().unwrap().list_error = Some(e);
+        }
+        fn set_exit_on_kill(&self, v: bool) {
+            self.st.lock().unwrap().exit_on_kill = v;
+        }
+    }
+
+    impl ProcSource for FakeProc {
+        fn list_pids(&self) -> Result<Vec<i32>, ProcError> {
+            let mut st = self.st.lock().unwrap();
+            if let Some(e) = st.list_error.take() {
+                return Err(e);
+            }
+            Ok(st.procs.keys().copied().collect())
+        }
+        fn process_stat(&self, pid: i32) -> Result<TaskInfo, ProcError> {
+            let mut st = self.st.lock().unwrap();
+            if let Some(q) = st.stat_errors.get_mut(&pid)
+                && let Some(e) = q.pop_front()
+            {
+                return Err(e);
+            }
+            st.procs.get(&pid).copied().ok_or(ProcError::Vanished)
+        }
+        fn thread_stats(&self, pid: i32) -> Result<Vec<ThreadInfo>, ProcError> {
+            let info = self.process_stat(pid)?;
+            Ok(vec![ThreadInfo {
+                tgid: pid,
+                tid: pid,
+                starttime: info.starttime,
+                state: info.state,
+            }])
+        }
+        fn thread_stat(&self, pid: i32, tid: i32) -> Result<ThreadInfo, ProcError> {
+            let info = self.process_stat(tid)?;
+            Ok(ThreadInfo {
+                tgid: pid,
+                tid: info.pid,
+                starttime: info.starttime,
+                state: info.state,
+            })
+        }
+        type PidFd = FakeFd;
+        fn open_pidfd(&self, tid: i32) -> Result<FakeFd, ProcError> {
+            let mut st = self.st.lock().unwrap();
+            if let Some(q) = st.open_errors.get_mut(&tid)
+                && let Some(e) = q.pop_front()
+            {
+                return Err(e);
+            }
+            let info = st.procs.get(&tid).ok_or(ProcError::Vanished)?;
+            Ok(FakeFd {
+                pid: tid,
+                starttime: info.starttime,
+                st: self.st.clone(),
+            })
+        }
+        fn pidfd_tid(&self, fd: &FakeFd) -> i32 {
+            fd.pid
+        }
+        fn send_signal(&self, fd: &FakeFd, sig: i32) -> Result<(), ProcError> {
+            let mut st = self.st.lock().unwrap();
+            st.events.push(format!("signal:{sig}:{}", fd.pid));
+            if let Some(q) = st.signal_errors.get_mut(&(fd.pid, sig))
+                && let Some(e) = q.pop_front()
+            {
+                return Err(e);
+            }
+            if sig == libc::SIGKILL && st.exit_on_kill {
+                st.exited.insert((fd.pid, fd.starttime));
+                st.procs.remove(&fd.pid);
+            }
+            Ok(())
+        }
+        fn pidfd_exited(&self, fd: &FakeFd) -> bool {
+            self.st
+                .lock()
+                .unwrap()
+                .exited
+                .contains(&(fd.pid, fd.starttime))
+        }
+    }
+
+    const SELF_PID: i32 = 9000;
+
+    fn sup_with_main(
+        src: &FakeProc,
+        pid: i32,
+        starttime: u64,
+        subreaper: bool,
+    ) -> Supervision<FakeProc> {
+        let handle = src.open_pidfd(pid).ok();
+        let mut sup = Supervision::new(subreaper);
+        sup.state = CriuState::Running;
+        sup.ever_spawned = true;
+        sup.main = Some(Tracked {
+            pid,
+            starttime,
+            handle,
+            gone: false,
+            kill_sent: false,
+        });
+        sup
+    }
+
+    #[test]
+    fn criu_state_transitions_are_validated() {
+        use CriuState::*;
+        for (from, to) in [
+            (NotStarted, Starting),
+            (Starting, Running),
+            (Running, Stopping),
+            (Stopping, Exited),
+            (Unknown, Stopping),
+            (Failed, Exited),
+        ] {
+            assert!(from.can_transition(to), "{from:?} -> {to:?} must be legal");
+        }
+        for (from, to) in [
+            (NotStarted, Running),
+            (Exited, Stopping),
+            (Exited, Running),
+            (NotStarted, Unknown),
+        ] {
+            assert!(
+                !from.can_transition(to),
+                "{from:?} -> {to:?} must be illegal"
+            );
+        }
+        let mut sup = Supervision::<FakeProc>::new(false);
+        assert!(sup.transition(CriuState::Running).is_err());
+        assert_eq!(
+            sup.state,
+            CriuState::NotStarted,
+            "illegal transition must not move state"
+        );
+    }
+
+    #[test]
+    fn never_started_is_already_exited_without_any_scan() {
+        let src = FakeProc::new();
+        src.fail_list(ProcError::Io("enumeration down".into()));
+        let mut sup = Supervision::<FakeProc>::new(false);
+        let out = stop_attempt(&mut sup, &src, SELF_PID);
+        assert_eq!(out, Termination::AlreadyExited);
+        assert!(out.permits_resume());
+        // Spawn-refused (Failed, nothing ever spawned) is the same proof.
+        let mut sup2 = Supervision::<FakeProc>::new(false);
+        sup2.state = CriuState::Failed;
+        assert_eq!(
+            stop_attempt(&mut sup2, &src, SELF_PID),
+            Termination::AlreadyExited
+        );
+    }
+
+    #[test]
+    fn already_exited_main_needs_no_signal() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        src.mark_exited(100);
+        let out = stop_attempt(&mut sup, &src, SELF_PID);
+        assert_eq!(out, Termination::AlreadyExited);
+        assert!(
+            src.events().iter().all(|e| !e.contains("9:")),
+            "no SIGKILL may be sent to an exited process: {:?}",
+            src.events()
+        );
+    }
+
+    #[test]
+    fn active_main_is_killed_and_exit_confirmed_before_success() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(
+            !first.permits_resume(),
+            "alive CRIU must not permit resume: {first:?}"
+        );
+        assert!(
+            src.events().iter().any(|e| e == "signal:19:100"),
+            "main must be frozen first: {:?}",
+            src.events()
+        );
+        assert!(
+            src.events().iter().any(|e| e == "signal:9:100"),
+            "main must be SIGKILLed via pidfd: {:?}",
+            src.events()
+        );
+        src.mark_exited(100);
+        let second = stop_attempt(&mut sup, &src, SELF_PID);
+        assert_eq!(second, Termination::Stopped);
+        assert_eq!(sup.state, CriuState::Exited);
+    }
+
+    #[test]
+    fn sigkill_esrch_is_reconciled_via_pidfd_not_assumed() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        src.fail_signal(100, libc::SIGKILL, ProcError::Vanished);
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(
+            !first.permits_resume(),
+            "ESRCH alone proves nothing: {first:?}"
+        );
+        src.mark_exited(100);
+        assert_eq!(stop_attempt(&mut sup, &src, SELF_PID), Termination::Stopped);
+    }
+
+    #[test]
+    fn sigkill_eperm_never_permits_resume() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        for _ in 0..4 {
+            src.fail_signal(100, libc::SIGKILL, ProcError::Permission("denied".into()));
+        }
+        let out = termination_barrier(&mut sup, &src, SELF_PID, Some(3), &mut |_| {});
+        assert!(
+            !out.permits_resume(),
+            "EPERM must never read as terminated: {out:?}"
+        );
+        assert!(matches!(out, Termination::Failed(_)), "got {out:?}");
+        assert_eq!(sup.state, CriuState::Failed);
+    }
+
+    #[test]
+    fn pidfd_open_vanished_reconciles_to_gone_only_with_stat_agreement() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = Supervision::new(false);
+        sup.state = CriuState::Running;
+        sup.ever_spawned = true;
+        sup.main = Some(Tracked {
+            pid: 100,
+            starttime: 500,
+            handle: None,
+            gone: false,
+            kill_sent: false,
+        });
+        for _ in 0..4 {
+            src.fail_open(100, ProcError::Vanished);
+        }
+        // Process still present with matching identity: the open
+        // failure is reconciled next attempt, never success, and
+        // nothing is signalled.
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(!first.permits_resume(), "{first:?}");
+        assert!(
+            src.events().is_empty(),
+            "no signal without a handle: {:?}",
+            src.events()
+        );
+        // Now it truly exits (absent from stat + open): gone proof.
+        src.mark_exited(100);
+        let second = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(second.permits_resume(), "{second:?}");
+    }
+
+    #[test]
+    fn pidfd_open_permission_is_unknown_then_recovers() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = Supervision::new(false);
+        sup.state = CriuState::Running;
+        sup.ever_spawned = true;
+        sup.main = Some(Tracked {
+            pid: 100,
+            starttime: 500,
+            handle: None,
+            gone: false,
+            kill_sent: false,
+        });
+        src.set_exit_on_kill(true);
+        src.fail_open(100, ProcError::Permission("denied".into()));
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(matches!(first, Termination::Unknown(_)), "{first:?}");
+        assert!(!first.permits_resume());
+        let second = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(second.permits_resume(), "{second:?}");
+    }
+
+    #[test]
+    fn pid_reuse_is_never_signalled() {
+        let src = FakeProc::new();
+        // Tracked incarnation was starttime 500; pid 100 now belongs
+        // to an unrelated process started at 777.
+        src.add(100, SELF_PID, 777);
+        let mut sup = Supervision::new(false);
+        sup.state = CriuState::Running;
+        sup.ever_spawned = true;
+        sup.main = Some(Tracked {
+            pid: 100,
+            starttime: 500,
+            handle: None,
+            gone: false,
+            kill_sent: false,
+        });
+        let out = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(
+            out.permits_resume(),
+            "original incarnation is gone: {out:?}"
+        );
+        assert!(
+            src.events().is_empty(),
+            "the reused pid must never be signalled: {:?}",
+            src.events()
+        );
+        assert!(src.process_stat(100).is_ok(), "unrelated process untouched");
+    }
+
+    #[test]
+    fn zombie_main_counts_exited_without_kill() {
+        let src = FakeProc::new();
+        src.add_state(100, SELF_PID, 500, b'Z');
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        // pidfd reports readable for a zombie (exited, unreaped).
+        src.st.lock().unwrap().exited.insert((100, 500));
+        let out = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(out.permits_resume(), "{out:?}");
+        assert!(
+            src.events().is_empty(),
+            "zombie needs no SIGKILL: {:?}",
+            src.events()
+        );
+    }
+
+    #[test]
+    fn helper_is_tracked_killed_and_required() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        src.add(101, 100, 501);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(!first.permits_resume(), "{first:?}");
+        assert!(
+            src.events().iter().any(|e| e == "signal:9:101"),
+            "helper must be SIGKILLed too: {:?}",
+            src.events()
+        );
+        assert_eq!(sup.tracked_count(), 2, "helper discovered into tracking");
+        // Main exits; helper (now orphaned to the watchdog pid in
+        // subreaper mode) remains: still no success.
+        src.mark_exited(100);
+        src.set_ppids(101, SELF_PID);
+        let mut sup_sub = sup;
+        sup_sub.subreaper = true;
+        let second = stop_attempt(&mut sup_sub, &src, SELF_PID);
+        assert!(
+            !second.permits_resume(),
+            "lingering helper blocks: {second:?}"
+        );
+        src.mark_exited(101);
+        let third = stop_attempt(&mut sup_sub, &src, SELF_PID);
+        assert_eq!(third, Termination::Stopped);
+    }
+
+    #[test]
+    fn incomplete_enumeration_is_unknown_never_absent() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        src.set_exit_on_kill(true);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        src.fail_list(ProcError::Io("torn listing".into()));
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(matches!(first, Termination::Unknown(_)), "{first:?}");
+        assert!(
+            !first.permits_resume(),
+            "incomplete scan must not prove absence"
+        );
+        let second = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(
+            second.permits_resume(),
+            "complete scan after kills: {second:?}"
+        );
+    }
+
+    #[test]
+    fn uninspectable_related_process_is_unknown_then_recovers() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        src.add(101, 100, 501);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        src.fail_stat(101, ProcError::Permission("denied".into()));
+        src.fail_stat(101, ProcError::Permission("denied".into()));
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(!first.permits_resume(), "{first:?}");
+        src.set_exit_on_kill(true);
+        let out = termination_barrier(&mut sup, &src, SELF_PID, Some(4), &mut |_| {});
+        assert!(out.permits_resume(), "after inspection recovers: {out:?}");
+    }
+
+    #[test]
+    fn malformed_identity_is_unknown_not_gone() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        src.fail_stat(100, ProcError::Malformed("garbage".into()));
+        src.fail_stat(100, ProcError::Malformed("garbage".into()));
+        let first = stop_attempt(&mut sup, &src, SELF_PID);
+        assert!(matches!(first, Termination::Unknown(_)), "{first:?}");
+        assert!(!first.permits_resume());
+    }
+
+    #[test]
+    fn duplicate_recovery_attempts_signal_nothing_new() {
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        src.set_exit_on_kill(true);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        assert_eq!(stop_attempt(&mut sup, &src, SELF_PID), Termination::Stopped);
+        let events_after_first: Vec<String> = src.events();
+        for _ in 0..3 {
+            assert_eq!(stop_attempt(&mut sup, &src, SELF_PID), Termination::Stopped);
+        }
+        assert_eq!(
+            src.events(),
+            events_after_first,
+            "duplicate recovery must be inert"
+        );
+    }
+
+    #[test]
+    fn barrier_never_permits_resume_before_confirmed_exit() {
+        // Explicit ordering proof: the event log must show the
+        // SIGKILL, then the confirmed exit, and only then may the
+        // caller-side "resume" marker appear. With EPERM the
+        // resume marker must never appear at all.
+        let src = FakeProc::new();
+        src.add(100, SELF_PID, 500);
+        let mut sup = sup_with_main(&src, 100, 500, false);
+        let mut resumed = false;
+        let mut flips = 0;
+        let out = termination_barrier(&mut sup, &src, SELF_PID, Some(5), &mut |_| {
+            flips += 1;
+            if flips == 2 {
+                src.mark_exited(100);
+                src.st
+                    .lock()
+                    .unwrap()
+                    .events
+                    .push("confirmed-exited".into());
+            }
+        });
+        if out.permits_resume() {
+            resumed = true;
+            src.st.lock().unwrap().events.push("resume-tree".into());
+        }
+        assert!(resumed);
+        let events = src.events();
+        let pos = |needle: &str| events.iter().position(|e| e == needle).unwrap();
+        assert!(pos("signal:9:100") < pos("confirmed-exited"), "{events:?}");
+        assert!(pos("confirmed-exited") < pos("resume-tree"), "{events:?}");
+
+        // Failure path: resume is unreachable.
+        let src2 = FakeProc::new();
+        src2.add(100, SELF_PID, 500);
+        let mut sup2 = sup_with_main(&src2, 100, 500, false);
+        for _ in 0..6 {
+            src2.fail_signal(100, libc::SIGKILL, ProcError::Permission("no".into()));
+        }
+        let out2 = termination_barrier(&mut sup2, &src2, SELF_PID, Some(3), &mut |_| {});
+        let mut resumed2 = false;
+        if out2.permits_resume() {
+            resumed2 = true;
+        }
+        assert!(!resumed2, "failed stop must never produce resumed=true");
+        assert!(!matches!(
+            out2,
+            Termination::Stopped | Termination::AlreadyExited
+        ));
+    }
+
+    // ---- in-process supervision (real child processes) ------------------------
+
+    fn write_fake_criu(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-watchdog-sup-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("criu");
+        std::fs::write(&path, body).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn arm_watchdog(agent: &mut LineChan, token: &str, ckpt: &str, pid: i32, start: u64, me: i32) {
+        agent
+            .write_line(&format!(
+                "HELLO {token} {ckpt} {pid} {start} {me} 60 /tmp/stage-{ckpt}/criu"
+            ))
+            .unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => assert_eq!(l, format!("READY {token}")),
+            other => panic!("watchdog did not arm: {other:?}"),
+        }
+    }
+
+    fn read_until_done(agent: &mut LineChan, token: &str) -> (i32, String) {
+        loop {
+            match agent.read_line(Duration::from_secs(10)) {
+                LineRead::Line(l) if l.starts_with("CRIU_STARTED") => {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    return (f[2].parse().unwrap(), String::new());
+                }
+                LineRead::Line(l) if l.starts_with("CRIU_DONE") => {
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    assert_eq!(f[1], token);
+                    return (0, l);
+                }
+                other => panic!("expected STARTED/DONE, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn watchdog_owns_criu_when_agent_dies_during_run() {
+        // Fake CRIU = a sleeper script. Agent launches it via the
+        // watchdog, then dies (channel drop) while it runs: the
+        // watchdog (spawner+owner) must pin, kill and confirm it,
+        // then resume the stopped tree, same identity, exit 0.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let src = RealProcSource;
+        let start = src.process_stat(pid).unwrap().starttime;
+        let me = std::process::id() as i32;
+        // SAFETY: test-owned child.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(50));
+        let script = write_fake_criu("owner", "#!/bin/sh\nsleep 30\n");
+        let (agent_end, watch_end) = TestStream::pair().unwrap();
+        let mut agent = LineChan::new(agent_end);
+        let handle = std::thread::spawn(move || watchdog_main_with(watch_end, Some(script), false));
+        arm_watchdog(&mut agent, "owntok", "ckpt-own1", pid, start, me);
+        agent.write_line("LAUNCH owntok 30 4096").unwrap();
+        let (criu_pid, _) = read_until_done(&mut agent, "owntok");
+        assert!(criu_pid > 1, "watchdog must report the pinned CRIU pid");
+        assert!(
+            RealProcSource.process_stat(criu_pid).is_ok(),
+            "fake CRIU running"
+        );
+        drop(agent);
+        let code = handle.join().unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            RealProcSource.process_stat(criu_pid).is_err(),
+            "fake CRIU must be gone before recovery completes"
+        );
+        let now = src.process_stat(pid).unwrap();
+        assert_eq!(now.starttime, start);
+        assert_ne!(now.state, b'T');
+        // SAFETY: test-owned child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn watchdog_recovers_when_agent_dies_after_criu_exit_before_disarm() {
+        // CRIU exits 0 normally (DONE delivered), agent dies before
+        // RESUMED/DISARM: recovery is the idempotent barrier +
+        // resume, exit 0, tree untouched identity.
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let src = RealProcSource;
+        let start = src.process_stat(pid).unwrap().starttime;
+        let me = std::process::id() as i32;
+        // SAFETY: test-owned child.
+        unsafe { libc::kill(pid, libc::SIGSTOP) };
+        std::thread::sleep(Duration::from_millis(50));
+        let script = write_fake_criu("fast", "#!/bin/sh\nexit 0\n");
+        let (agent_end, watch_end) = TestStream::pair().unwrap();
+        let mut agent = LineChan::new(agent_end);
+        let handle = std::thread::spawn(move || watchdog_main_with(watch_end, Some(script), false));
+        arm_watchdog(&mut agent, "fasttok", "ckpt-fast1", pid, start, me);
+        agent.write_line("LAUNCH fasttok 30 4096").unwrap();
+        // Consume STARTED (if emitted) then DONE.
+        let mut done = String::new();
+        loop {
+            match agent.read_line(Duration::from_secs(10)) {
+                LineRead::Line(l) if l.starts_with("CRIU_DONE") => {
+                    done = l;
+                    break;
+                }
+                LineRead::Line(l) if l.starts_with("CRIU_STARTED") => continue,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(done.contains(" 0 "), "exit 0 expected: {done}");
+        drop(agent);
+        let code = handle.join().unwrap();
+        assert_eq!(code, 0);
+        let now = src.process_stat(pid).unwrap();
+        assert_eq!(now.starttime, start);
+        assert_ne!(now.state, b'T');
+        // SAFETY: test-owned child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn watchdog_refuses_disarm_and_duplicate_launch_while_active() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let src = RealProcSource;
+        let start = src.process_stat(pid).unwrap().starttime;
+        let me = std::process::id() as i32;
+        let script = write_fake_criu("dup", "#!/bin/sh\nsleep 30\n");
+        let (agent_end, watch_end) = TestStream::pair().unwrap();
+        let mut agent = LineChan::new(agent_end);
+        let handle = std::thread::spawn(move || watchdog_main_with(watch_end, Some(script), false));
+        arm_watchdog(&mut agent, "duptok", "ckpt-dup1", pid, start, me);
+        agent.write_line("LAUNCH duptok 30 4096").unwrap();
+        let (criu_pid, _) = read_until_done(&mut agent, "duptok");
+        // DISARM/RESUMED while CRIU runs must not produce DISARMED.
+        agent.write_line("DISARM duptok").unwrap();
+        agent.write_line("RESUMED duptok").unwrap();
+        match agent.read_line(Duration::from_millis(400)) {
+            LineRead::Timeout => {}
+            other => panic!("DISARM while CRIU active must not ack, got {other:?}"),
+        }
+        // End the fake CRIU externally (test-owned grandchild tree:
+        // the script's sleep is its child; kill the script pid).
+        // SAFETY: pid reported by the watchdog for our fake script.
+        unsafe { libc::kill(criu_pid, libc::SIGKILL) };
+        let mut done = String::new();
+        loop {
+            match agent.read_line(Duration::from_secs(10)) {
+                LineRead::Line(l) if l.starts_with("CRIU_DONE") => {
+                    done = l;
+                    break;
+                }
+                LineRead::Line(l) => continue,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(done.starts_with("CRIU_DONE duptok"), "{done}");
+        // Duplicate LAUNCH is refused; the pre-run DISARM/RESUMED
+        // were consumed-and-ignored during the run, so a fresh
+        // RESUMED+DISARM is required and sufficient.
+        agent.write_line("LAUNCH duptok 30 4096").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => assert!(l.starts_with("ERR"), "duplicate launch: {l}"),
+            other => panic!("expected ERR, got {other:?}"),
+        }
+        agent.write_line("RESUMED duptok").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => assert_eq!(l, "RESUMED_OK duptok"),
+            other => panic!("{other:?}"),
+        }
+        agent.write_line("DISARM duptok").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => assert_eq!(l, "DISARMED duptok"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(handle.join().unwrap(), 0);
+        // SAFETY: test-owned child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+        }
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn watchdog_spawn_failure_is_terminal_and_disarmable() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let src = RealProcSource;
+        let start = src.process_stat(pid).unwrap().starttime;
+        let me = std::process::id() as i32;
+        let missing = PathBuf::from("/nonexistent/definitely-no-criu-here");
+        let (agent_end, watch_end) = TestStream::pair().unwrap();
+        let mut agent = LineChan::new(agent_end);
+        let handle =
+            std::thread::spawn(move || watchdog_main_with(watch_end, Some(missing), false));
+        arm_watchdog(&mut agent, "failtok", "ckpt-fail1", pid, start, me);
+        agent.write_line("LAUNCH failtok 30 4096").unwrap();
+        match agent.read_line(Duration::from_secs(5)) {
+            LineRead::Line(l) => {
+                assert!(l.starts_with("ERR"), "spawn failure must refuse: {l}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // No process was ever spawned: RESUMED + DISARM succeed.
+        agent.write_line("RESUMED failtok").unwrap();
+        assert!(matches!(
+            agent.read_line(Duration::from_secs(5)),
+            LineRead::Line(ref l) if l == "RESUMED_OK failtok"
+        ));
+        agent.write_line("DISARM failtok").unwrap();
+        assert!(matches!(
+            agent.read_line(Duration::from_secs(5)),
+            LineRead::Line(ref l) if l == "DISARMED failtok"
+        ));
+        assert_eq!(handle.join().unwrap(), 0);
+        // SAFETY: test-owned child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid, &mut st, 0);
+        }
+        let _ = child.wait();
     }
 }

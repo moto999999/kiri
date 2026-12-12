@@ -205,3 +205,29 @@ fn watchdog_process_refuses_wrong_root_identity() {
     }
     let _ = sleep.wait();
 }
+
+#[test]
+fn watchdog_process_recovers_when_agent_dies_after_resumed_before_disarm() {
+    // RESUMED is recorded, then the agent vanishes without DISARM:
+    // the watchdog must still recover (resume_tree is idempotent)
+    // and exit successfully — never strand the stopped tree.
+    let (mut sleep, pid, start) = stopped_sleep();
+    let me = std::process::id() as i32;
+    let (mut wd, mut agent, mut reader) = spawn_watchdog();
+    hello(&mut agent, "bblackbox4", "ckpt-blackbox4", pid, start, me);
+    assert_eq!(read_line(&mut reader), "READY bblackbox4");
+    writeln!(agent, "RESUMED bblackbox4").unwrap();
+    agent.flush().unwrap();
+    assert_eq!(read_line(&mut reader), "RESUMED_OK bblackbox4");
+    drop(agent);
+    drop(reader);
+    let status =
+        wait_exit(&mut wd, Duration::from_secs(15)).expect("watchdog must exit after recovery");
+    assert!(status.success(), "watchdog recovery exit: {status}");
+    let (state, now_start, _) = stat_row(pid);
+    assert_eq!(now_start, start);
+    assert_ne!(state, b'T');
+    assert_ne!(state, b't');
+    let _ = sleep.kill();
+    let _ = sleep.wait();
+}
