@@ -799,6 +799,53 @@ mod tests {
     }
 
     #[test]
+    fn xattr_fault_and_preservation() {
+        // Build a tar carrying a user xattr via pax extensions.
+        let (uid, gid) = my_ids();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("SCHILY.xattr.user.kiri-test", b"value1".as_slice())])
+            .unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(3);
+        h.set_mode(0o644);
+        h.set_uid(uid);
+        h.set_gid(gid);
+        h.set_mtime(1_700_000_000);
+        builder.append_data(&mut h, Path::new("x.txt"), b"abc".as_slice()).unwrap();
+        let tar = builder.into_inner().unwrap();
+        // Injected xattr failure must surface, never silently skip.
+        let faults = ExtractFaults { xattr_fail: true, ..Default::default() };
+        match run_extract("xattr-fault", &tar, &faults) {
+            Err(ExtractError::Io(_)) => {}
+            other => panic!("xattr fault must fail extraction, got {other:?}"),
+        }
+        // Without injection: either the xattr landed (checked) or the
+        // filesystem refused it loudly (also acceptable in this
+        // unprivileged dev environment — never a silent skip).
+        match run_extract("xattr-ok", &tar, &ExtractFaults::default()) {
+            Ok((_stats, dest)) => {
+                let path = dest.join("x.txt");
+                let mut buf = [0u8; 16];
+                // SAFETY: getxattr on our own extracted file.
+                let file = fs::File::open(&path).unwrap();
+                let ret = unsafe {
+                    libc::fgetxattr(
+                        file.as_raw_fd(),
+                        b"user.kiri-test\0".as_ptr().cast(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                assert_eq!(ret, 6, "xattr value length");
+                assert_eq!(&buf[..6], b"value1");
+            }
+            Err(ExtractError::Io(_)) => {}
+            Err(e) => panic!("unexpected extract error: {e:?}"),
+        }
+    }
+
+    #[test]
     fn fault_injection_points_fail() {
         let tar = build_tar(&[
             ("a.txt", EntryType::Regular, b"aaa", None),

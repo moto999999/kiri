@@ -787,6 +787,10 @@ mod tests {
         discard_report: RestorePrepareDiscardReportOwned,
         lease_probe: Option<(Arc<CheckpointRegistry>, String)>,
         lease_count_during: Mutex<Option<usize>>,
+        prepare_io_err: bool,
+        discard_io_err: bool,
+        delete_probe: bool,
+        delete_blocked: Mutex<Option<bool>>,
     }
 
     impl FakeAgent {
@@ -804,6 +808,10 @@ mod tests {
                 },
                 lease_probe: None,
                 lease_count_during: Mutex::new(None),
+                prepare_io_err: false,
+                discard_io_err: false,
+                delete_probe: false,
+                delete_blocked: Mutex::new(None),
             }
         }
         fn called(&self, what: &str) -> bool {
@@ -825,6 +833,15 @@ mod tests {
             if let Some((registry, id)) = &self.lease_probe {
                 *self.lease_count_during.lock().unwrap() =
                     Some(registry.lease_count(id));
+                if self.delete_probe {
+                    // Concurrent deletion attempt while the lease is
+                    // held (agent still copying): must be refused.
+                    let blocked = registry.delete(id).is_err();
+                    *self.delete_blocked.lock().unwrap() = Some(blocked);
+                }
+            }
+            if self.prepare_io_err {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "link lost (fake)"));
             }
             Ok(self.report.clone())
         }
@@ -834,6 +851,9 @@ mod tests {
             _call_timeout: Duration,
         ) -> io::Result<RestorePrepareDiscardReportOwned> {
             self.calls.lock().unwrap().push("discard".into());
+            if self.discard_io_err {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "link lost (fake)"));
+            }
             Ok(self.discard_report.clone())
         }
     }
@@ -1002,6 +1022,46 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_delete_blocked_while_prepare_holds_lease() {
+        let (_root, registry) = open_registry("lease-delete");
+        publish_v2(&registry, "ckpt-1", eligible_v2("ckpt-1"));
+        let mut agent = FakeAgent::new(ok_report());
+        agent.lease_probe = Some((registry.clone(), "ckpt-1".into()));
+        agent.delete_probe = true;
+        prepare_checkpoint_restore(&registry, &agent, "instance-test-1", &request("ckpt-1"))
+            .unwrap();
+        assert_eq!(*agent.delete_blocked.lock().unwrap(), Some(true));
+        // After release, deletion works again.
+        registry.delete("ckpt-1").unwrap();
+    }
+
+    #[test]
+    fn link_loss_during_prepare_discards_or_degrades() {
+        let (_root, registry) = open_registry("link-loss");
+        publish_v2(&registry, "ckpt-1", eligible_v2("ckpt-1"));
+        let mut agent = FakeAgent::new(ok_report());
+        agent.prepare_io_err = true;
+        let err = prepare_checkpoint_restore(
+            &registry, &agent, "instance-test-1", &request("ckpt-1"),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, restore_prep::ERR_PREPARATION_FAILED);
+        assert!(!err.degraded, "confirmed discard after link loss: {err}");
+        assert!(agent.called("discard"));
+        assert_eq!(registry.lease_count("ckpt-1"), 0);
+
+        // Link loss + unconfirmable discard: degraded, never hidden.
+        let mut agent = FakeAgent::new(ok_report());
+        agent.prepare_io_err = true;
+        agent.discard_io_err = true;
+        let err = prepare_checkpoint_restore(
+            &registry, &agent, "instance-test-1", &request("ckpt-1"),
+        )
+        .unwrap_err();
+        assert!(err.degraded, "unconfirmable cleanup must be degraded: {err}");
+    }
+
+    #[test]
     fn degraded_discard_is_reported_not_hidden() {
         let (_root, registry) = open_registry("degraded");
         publish_v2(&registry, "ckpt-1", eligible_v2("ckpt-1"));
@@ -1027,4 +1087,206 @@ mod tests {
         assert!(err.degraded, "incomplete cleanup must surface: {err}");
         let _ = HashMap::<String, String>::new();
     }
+    // ---- disposable-VM client (ignored in normal runs) ------------------
+    //
+    // Spawns a real agent process (host-process topology over a unix
+    // socket in KIRI_AGENT_DIR) and drives the real daemon entry
+    // point against it, speaking framed protocol directly instead of
+    // VmLink (the lab daemon is stopped while this runs; VmLink
+    // mapping itself is unit-covered). Env: KIRI_PREP_STORE
+    // (default /var/lib/kiri), KIRI_PREP_CKPT, KIRI_PREP_NEW_ID,
+    // KIRI_PREP_MODE=prepare|hold|keep, KIRI_PREP_HOLD_SECS,
+    // KIRI_PREP_TIMEOUT_SECS, KIRI_INIT_BIN.
+    #[cfg(unix)]
+    struct SocketAgent {
+        stream: Mutex<std::os::unix::net::UnixStream>,
+    }
+
+    #[cfg(unix)]
+    fn read_frame(stream: &mut std::os::unix::net::UnixStream) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut header = [0u8; 4];
+        stream.read_exact(&mut header)?;
+        let len = u32::from_le_bytes(header) as usize;
+        if len == 0 || len > 16 * 1024 * 1024 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "frame len"));
+        }
+        let mut body = vec![0u8; len];
+        stream.read_exact(&mut body)?;
+        let mut frame = Vec::with_capacity(4 + len);
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&body);
+        Ok(frame)
+    }
+
+    #[cfg(unix)]
+    impl RestorePrepareAgent for SocketAgent {
+        fn prepare(
+            &self,
+            request: &RestorePrepareRequestOwned,
+            _call_timeout: Duration,
+        ) -> io::Result<RestorePrepareReportOwned> {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            kiri_proto::encode_restore_prepare_request(&mut buf, request);
+            let mut stream = self.stream.lock().unwrap();
+            stream.write_all(&buf)?;
+            let frame = read_frame(&mut stream)?;
+            match kiri_proto::decode(&frame) {
+                Ok(kiri_proto::Msg::RestorePrepareReport(r)) => Ok(r.to_owned()),
+                Ok(other) => Err(io::Error::other(format!("unexpected {other:?}"))),
+                Err(e) => Err(io::Error::other(format!("decode: {e:?}"))),
+            }
+        }
+        fn discard(
+            &self,
+            attempt_id: &str,
+            _call_timeout: Duration,
+        ) -> io::Result<RestorePrepareDiscardReportOwned> {
+            use std::io::Write as _;
+            let mut buf = Vec::new();
+            kiri_proto::Msg::RestorePrepareDiscard { attempt_id }.encode(&mut buf);
+            let mut stream = self.stream.lock().unwrap();
+            stream.write_all(&buf)?;
+            let frame = read_frame(&mut stream)?;
+            match kiri_proto::decode(&frame) {
+                Ok(kiri_proto::Msg::RestorePrepareDiscardReport(r)) => Ok(r.to_owned()),
+                Ok(other) => Err(io::Error::other(format!("unexpected {other:?}"))),
+                Err(e) => Err(io::Error::other(format!("decode: {e:?}"))),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "M2.19 disposable-VM preparation client (see checkpoint-restore-preparation-report.md)"]
+    fn restore_prepare_vm_client() {
+        use std::io::Write as _;
+        use std::time::Instant;
+        let store = std::env::var("KIRI_PREP_STORE").unwrap_or_else(|_| "/var/lib/kiri".into());
+        let store_path = PathBuf::from(&store);
+        let ckpt = std::env::var("KIRI_PREP_CKPT").expect("KIRI_PREP_CKPT is required");
+        let new_id = std::env::var("KIRI_PREP_NEW_ID")
+            .unwrap_or_else(|_| "m219-restored-1".into());
+        let mode = std::env::var("KIRI_PREP_MODE").unwrap_or_else(|_| "prepare".into());
+        let hold_secs: u64 = std::env::var("KIRI_PREP_HOLD_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let timeout_secs: u64 = std::env::var("KIRI_PREP_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(600);
+        let init_bin = std::env::var("KIRI_INIT_BIN")
+            .unwrap_or_else(|_| "/opt/m219/bin/kiri-init".into());
+        let home = store_path.join("lab-home");
+        let _ = fs::create_dir_all(&home);
+        let agent_dir = store_path.join("m219-agentdir");
+        let _ = fs::remove_dir_all(&agent_dir);
+        fs::create_dir_all(&agent_dir).unwrap();
+        let listen_path = agent_dir.join(format!("h{}.sock", kiri_proto::HOST_PORT));
+        let listener = std::os::unix::net::UnixListener::bind(&listen_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut agent = std::process::Command::new(&init_bin)
+            .env("KIRI_AGENT_DIR", &agent_dir)
+            .env("KIRI_AGENT_DATA", &store_path)
+            .env("KIRI_DATA_DIR", &store_path)
+            .env("HOME", &home)
+            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn agent");
+        // Accept the agent's dial (bounded).
+        let mut stream = {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                match listener.accept() {
+                    Ok((s, _)) => break s,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            panic!("agent did not dial within 60s");
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(900)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+        let hello_frame = read_frame(&mut stream).expect("agent hello");
+        match kiri_proto::decode(&hello_frame) {
+            Ok(kiri_proto::Msg::Hello(h)) => {
+                assert_eq!(h.protocol, kiri_proto::PROTOCOL, "agent protocol");
+                println!("AGENT_HELLO protocol={}", h.protocol);
+            }
+            other => panic!("expected agent Hello, got {other:?}"),
+        }
+        let registry = Arc::new(CheckpointRegistry::open(&store_path).unwrap());
+        let origin = super::super::checkpoint_capture::origin_instance_id(&store_path)
+            .expect("origin instance id")
+            .to_string();
+        let socket_agent = SocketAgent {
+            stream: Mutex::new(stream),
+        };
+        let request = PrepareRequest {
+            checkpoint_id: ckpt.clone(),
+            new_container_id: new_id.clone(),
+            timeout: Duration::from_secs(timeout_secs),
+        };
+        let result = prepare_checkpoint_restore(&registry, &socket_agent, &origin, &request);
+        match result {
+            Ok(report) => {
+                println!(
+                    "PREPARE_OK attempt={} cgroup={} files={} staged={} stdout_inode={} stderr_inode={}",
+                    report.attempt_id,
+                    report.cgroup_name,
+                    report.criu_files_verified,
+                    report.staged_bytes,
+                    report.new_stdout_pipe_inode,
+                    report.new_stderr_pipe_inode
+                );
+                let _ = std::io::stdout().flush();
+                match mode.as_str() {
+                    "hold" => {
+                        println!("PREPARED_HOLDING");
+                        let _ = std::io::stdout().flush();
+                        std::thread::sleep(Duration::from_secs(hold_secs));
+                        let d = socket_agent
+                            .discard(&report.attempt_id, Duration::from_secs(60))
+                            .expect("discard after hold");
+                        println!("DISCARDED ok={} degraded={}", d.ok, d.degraded);
+                    }
+                    "keep" => {
+                        println!("PREPARED_HOLDING");
+                        let _ = std::io::stdout().flush();
+                        loop {
+                            std::thread::sleep(Duration::from_secs(3600));
+                        }
+                    }
+                    _ => {
+                        let d = socket_agent
+                            .discard(&report.attempt_id, Duration::from_secs(60))
+                            .expect("discard after prepare");
+                        println!("DISCARD_OK ok={} degraded={}", d.ok, d.degraded);
+                    }
+                }
+            }
+            Err(e) => {
+                println!(
+                    "PREPARE_ERR code={} stage={} reason={} degraded={} detail={}",
+                    e.code, e.stage, e.reason_code, e.degraded, e.detail
+                );
+                let _ = std::io::stdout().flush();
+                if mode != "expect-err" {
+                    panic!("preparation failed: {e}");
+                }
+            }
+        }
+        let _ = agent.kill();
+        let _ = agent.wait();
+    }
+
 }

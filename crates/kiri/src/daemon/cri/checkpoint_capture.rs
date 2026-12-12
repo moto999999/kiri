@@ -576,7 +576,7 @@ fn parse_inventory(lines: &[String]) -> Result<Vec<(String, u64)>, CaptureError>
     Ok(out)
 }
 
-fn origin_instance_id(store_root: &Path) -> Result<String, CaptureError> {
+pub(crate) fn origin_instance_id(store_root: &Path) -> Result<String, CaptureError> {
     let path = store_root.join("checkpoint-instance-id");
     let valid = |id: &str| {
         !id.is_empty()

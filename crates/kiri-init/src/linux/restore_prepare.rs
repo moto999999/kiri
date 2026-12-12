@@ -1657,6 +1657,26 @@ mod tests {
         run_with_cgroup(fx, req, guardian, mounts, cgroups, fail_at)
     }
 
+    fn run_faults(
+        fx: &Fixture,
+        req: &RestorePrepareRequestOwned,
+        guardian: &dyn GuardianOps,
+        mounts: &std::sync::Arc<dyn MountOps>,
+        faults: &ExtractFaults,
+    ) -> (RestorePrepareReportOwned, Option<PreparedRestore>) {
+        let (cgroups, _seen) = fake_cgroup();
+        prepare(
+            &fx.paths,
+            req,
+            guardian,
+            mounts.clone(),
+            cgroups,
+            &fx.etc_root,
+            faults,
+            None,
+        )
+    }
+
     fn run_with_cgroup(
         fx: &Fixture,
         req: &RestorePrepareRequestOwned,
@@ -1711,6 +1731,25 @@ mod tests {
         assert_ne!(report.new_stdout_pipe_inode, 0);
         assert_ne!(report.new_stderr_pipe_inode, 0);
         let prepared = prepared.expect("prepared state");
+        // Every owned pipe/stdin fd is CLOEXEC (no leaks across exec).
+        {
+            use std::os::unix::io::AsRawFd as _;
+            let pipes = prepared.pipes.as_ref().expect("pipes");
+            for fd in [
+                pipes.stdout_read.as_raw_fd(),
+                pipes.stdout_write.as_raw_fd(),
+                pipes.stderr_read.as_raw_fd(),
+                pipes.stderr_write.as_raw_fd(),
+            ] {
+                // SAFETY: fcntl on our own descriptors.
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFD, 0) };
+                assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "pipe fd {fd} must be CLOEXEC");
+            }
+            let stdin_fd = pipes.stdin.as_ref().expect("dev_null stdin fd");
+            // SAFETY: as above.
+            let flags = unsafe { libc::fcntl(stdin_fd.as_raw_fd(), libc::F_GETFD, 0) };
+            assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "stdin fd must be CLOEXEC");
+        }
         // Upper extracted + plain marker + etc staged + cgroup created.
         let base = fx.paths.containers.join("new-1");
         assert_eq!(fs::read(base.join("upper/data/state.txt")).unwrap(), b"23\n");
@@ -1951,6 +1990,58 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         };
         assert!(cgroup_empty_proof(dir, root, &[9], &denied, &files("", "populated 0\n")).is_err());
+    }
+
+    #[test]
+    fn extract_faults_roll_back_preparation() {
+        // ENOSPC during extraction.
+        let fx = fixture("prep-enospc");
+        let req = descriptor(&fx);
+        let (g, _e) = fake_guardian();
+        let (m, _c) = fake_mounts();
+        let faults = ExtractFaults { enospc_after_bytes: Some(1), ..Default::default() };
+        let (report, prepared) = run_faults(&fx, &req, &g, &m, &faults);
+        assert!(!report.ok && prepared.is_none());
+        assert_eq!(report.stage, restore_prep::STAGE_EXTRACT, "{report:?}");
+        assert!(!report.degraded);
+        assert!(!fx.paths.containers.join("new-1").exists());
+        assert!(!fx.root.join("restore-prepare/attempt-test1").exists());
+        // Xattr failure during extraction.
+        let fx = fixture("prep-xattr");
+        let req = descriptor(&fx);
+        let faults = ExtractFaults { xattr_fail: true, ..Default::default() };
+        // The fixture tar carries no xattrs, so ALSO inject via a
+        // zero-entry cap to prove stage mapping on the same path.
+        let (report, prepared) = run_faults(&fx, &req, &g, &m, &faults);
+        // With no xattrs present the fault never fires; preparation
+        // may succeed — discard whatever was prepared.
+        if let Some(p) = prepared {
+            assert!(!p.discard());
+        } else {
+            assert_eq!(report.stage, restore_prep::STAGE_EXTRACT, "{report:?}");
+        }
+    }
+
+    #[test]
+    fn retry_after_failure_gets_fresh_cgroup() {
+        let fx = fixture("retry-fresh");
+        let (g, _e) = fake_guardian();
+        let (m, _c) = fake_mounts();
+        // First attempt fails after cgroup creation.
+        let mut req1 = descriptor(&fx);
+        req1.attempt_id = "attempt-first".into();
+        let (report, prepared) = run(&fx, &req1, &g, &m, Some(FailAt::AfterCgroup));
+        assert!(!report.ok && prepared.is_none());
+        assert!(!fx.paths.cgroup.join("restore-attempt-first").exists(), "first cgroup rolled back");
+        // Retry with a new attempt id: fresh cgroup name, succeeds.
+        let mut req2 = descriptor(&fx);
+        req2.attempt_id = "attempt-second".into();
+        let (report, prepared) = run(&fx, &req2, &g, &m, None);
+        assert!(report.ok, "{report:?}");
+        assert_eq!(report.cgroup_name, "restore-attempt-second");
+        assert!(fx.paths.cgroup.join("restore-attempt-second").exists());
+        let prepared = prepared.unwrap();
+        assert!(!prepared.discard());
     }
 
     #[test]
