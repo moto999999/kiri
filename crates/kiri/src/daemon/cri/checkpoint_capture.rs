@@ -942,7 +942,14 @@ pub fn capture_checkpoint(
         destination_spec: DestinationSpec {
             argv,
             env: spec.env.clone(),
-            cwd: spec.cwd.clone(),
+            // Engine records an unset working directory as "" (image
+            // default); the destination record carries the effective
+            // absolute cwd a restored container would start in.
+            cwd: if spec.cwd.is_empty() {
+                "/".to_string()
+            } else {
+                spec.cwd.clone()
+            },
             user: spec.user.clone(),
             hostname: spec.hostname.clone(),
             domainname: spec.domainname.clone(),
