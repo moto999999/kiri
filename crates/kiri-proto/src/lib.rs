@@ -103,7 +103,7 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// checkpoint payload bytes moving only as ≤60 KiB pull chunks — never
 /// inside a report frame; an older agent's "unexpected" error would be
 /// taken as the next reply.
-pub const PROTOCOL: u16 = 17;
+pub const PROTOCOL: u16 = 18;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -916,6 +916,40 @@ pub mod checkpoint_stdio {
     pub const OTHER: u8 = 3;
     /// The fd is closed/absent.
     pub const ABSENT: u8 = 4;
+    /// The fd's identity could not be proven (vanished, unreadable, or
+    /// inconsistent sampled link). Distinct from ABSENT/OTHER so a
+    /// consumer fails closed instead of treating unknown as safe.
+    pub const UNKNOWN: u8 = 5;
+}
+
+/// Presence bits for the stopped-window security facts appended to a
+/// [`CheckpointCaptureReport`]: a field is on the wire iff its bit is set.
+pub mod checkpoint_sec {
+    pub const UID: u32 = 1 << 0;
+    pub const GID: u32 = 1 << 1;
+    pub const GROUPS: u32 = 1 << 2;
+    pub const CAP_EFF: u32 = 1 << 3;
+    pub const CAP_PRM: u32 = 1 << 4;
+    pub const CAP_INH: u32 = 1 << 5;
+    pub const CAP_BND: u32 = 1 << 6;
+    pub const CAP_AMB: u32 = 1 << 7;
+    pub const NO_NEW_PRIVS: u32 = 1 << 8;
+    pub const SECCOMP_MODE: u32 = 1 << 9;
+    pub const SECCOMP_FILTERS: u32 = 1 << 10;
+    pub const APPARMOR: u32 = 1 << 11;
+    pub const SELINUX: u32 = 1 << 12;
+    pub const ALL: u32 = (1 << 13) - 1;
+    /// Seccomp mode codes (status `Seccomp:` value).
+    pub const SECCOMP_DISABLED: u8 = 0;
+    pub const SECCOMP_STRICT: u8 = 1;
+    pub const SECCOMP_FILTER: u8 = 2;
+}
+
+/// Established-TCP tri-state in a capture report's stopped-window facts.
+pub mod checkpoint_tcp {
+    pub const UNKNOWN: u8 = 0;
+    pub const PRESENT: u8 = 1;
+    pub const ABSENT_PROVEN: u8 = 2;
 }
 
 /// One checkpoint preflight report, borrowed form (decoded frames).
@@ -1027,6 +1061,31 @@ pub struct CheckpointCaptureReport<'a> {
     /// (`criu/…`, `rootfs/upper.tar`, `external/…`).
     pub inventory: StrList<'a>,
     pub detail: &'a str,
+    // Stopped-window sampled facts (protocol 18), appended on the wire.
+    pub sampled_stdin_kind: u8,
+    pub sampled_stdout_kind: u8,
+    pub sampled_stderr_kind: u8,
+    pub stdin_inode: u64,
+    pub stdout_inode: u64,
+    pub stderr_inode: u64,
+    pub sec_present: u32,
+    pub sec_uid: u32,
+    pub sec_gid: u32,
+    pub sec_groups: StrList<'a>,
+    pub sec_cap_eff: u64,
+    pub sec_cap_prm: u64,
+    pub sec_cap_inh: u64,
+    pub sec_cap_bnd: u64,
+    pub sec_cap_amb: u64,
+    pub sec_no_new_privs: bool,
+    pub sec_seccomp_mode: u8,
+    pub sec_seccomp_filters: u32,
+    pub apparmor_label: &'a str,
+    pub selinux_label: &'a str,
+    pub net_present: u8,
+    pub net_interface_count: u32,
+    pub net_loopback_only: bool,
+    pub established_tcp: u8,
 }
 
 /// Owned [`CheckpointCaptureReport`].
@@ -1044,10 +1103,40 @@ pub struct CheckpointCaptureReportOwned {
     /// Decoded inventory lines (`path␉size`).
     pub inventory: Vec<String>,
     pub detail: String,
+    // Stopped-window sampled facts (protocol 18). Kinds are
+    // `checkpoint_stdio` codes; inodes are 0 when none was proven.
+    // Security fields are `None` when unproven (missing/malformed/
+    // permission-denied /proc data) — never zero-filled defaults.
+    pub sampled_stdin_kind: u8,
+    pub sampled_stdout_kind: u8,
+    pub sampled_stderr_kind: u8,
+    pub stdin_inode: u64,
+    pub stdout_inode: u64,
+    pub stderr_inode: u64,
+    pub sec_uid: Option<u32>,
+    pub sec_gid: Option<u32>,
+    pub sec_groups: Option<Vec<u32>>,
+    pub sec_cap_eff: Option<u64>,
+    pub sec_cap_prm: Option<u64>,
+    pub sec_cap_inh: Option<u64>,
+    pub sec_cap_bnd: Option<u64>,
+    pub sec_cap_amb: Option<u64>,
+    pub sec_no_new_privs: Option<bool>,
+    /// `checkpoint_sec::SECCOMP_*` code when proven.
+    pub sec_seccomp_mode: Option<u8>,
+    pub sec_seccomp_filters: Option<u32>,
+    /// `None` = unknown; `Some("")` = known unconfined/none.
+    pub apparmor_label: Option<String>,
+    pub selinux_label: Option<String>,
+    pub net_interface_count: Option<u32>,
+    pub net_loopback_only: Option<bool>,
+    /// `checkpoint_tcp` code.
+    pub established_tcp: u8,
 }
 
 impl CheckpointCaptureReport<'_> {
     pub fn to_owned(&self) -> CheckpointCaptureReportOwned {
+        let has = |bit: u32| self.sec_present & bit != 0;
         CheckpointCaptureReportOwned {
             state: self.state,
             resumed: self.resumed,
@@ -1060,6 +1149,40 @@ impl CheckpointCaptureReport<'_> {
             upper_files: self.upper_files,
             inventory: self.inventory.iter().map(String::from).collect(),
             detail: String::from(self.detail),
+            sampled_stdin_kind: self.sampled_stdin_kind,
+            sampled_stdout_kind: self.sampled_stdout_kind,
+            sampled_stderr_kind: self.sampled_stderr_kind,
+            stdin_inode: self.stdin_inode,
+            stdout_inode: self.stdout_inode,
+            stderr_inode: self.stderr_inode,
+            sec_uid: has(checkpoint_sec::UID).then_some(self.sec_uid),
+            sec_gid: has(checkpoint_sec::GID).then_some(self.sec_gid),
+            sec_groups: has(checkpoint_sec::GROUPS).then(|| {
+                self.sec_groups
+                    .iter()
+                    .map(|g| g.parse().unwrap_or(0))
+                    .collect()
+            }),
+            sec_cap_eff: has(checkpoint_sec::CAP_EFF).then_some(self.sec_cap_eff),
+            sec_cap_prm: has(checkpoint_sec::CAP_PRM).then_some(self.sec_cap_prm),
+            sec_cap_inh: has(checkpoint_sec::CAP_INH).then_some(self.sec_cap_inh),
+            sec_cap_bnd: has(checkpoint_sec::CAP_BND).then_some(self.sec_cap_bnd),
+            sec_cap_amb: has(checkpoint_sec::CAP_AMB).then_some(self.sec_cap_amb),
+            sec_no_new_privs: has(checkpoint_sec::NO_NEW_PRIVS)
+                .then_some(self.sec_no_new_privs),
+            sec_seccomp_mode: has(checkpoint_sec::SECCOMP_MODE)
+                .then_some(self.sec_seccomp_mode),
+            sec_seccomp_filters: has(checkpoint_sec::SECCOMP_FILTERS)
+                .then_some(self.sec_seccomp_filters),
+            apparmor_label: has(checkpoint_sec::APPARMOR)
+                .then(|| String::from(self.apparmor_label)),
+            selinux_label: has(checkpoint_sec::SELINUX)
+                .then(|| String::from(self.selinux_label)),
+            net_interface_count: (self.net_present & 1 != 0)
+                .then_some(self.net_interface_count),
+            net_loopback_only: (self.net_present & 2 != 0)
+                .then_some(self.net_loopback_only),
+            established_tcp: self.established_tcp,
         }
     }
 }
@@ -1898,6 +2021,60 @@ fn put_checkpoint_capture_report(
     put_u32(out, inventory_count);
     out.extend_from_slice(inventory_raw);
     put_str(out, &r.detail[..r.detail.floor_char_boundary(512)]);
+    // Stopped-window sampled facts (protocol 18), appended so the
+    // pre-18 prefix layout is preserved within the version.
+    out.push(r.sampled_stdin_kind);
+    out.push(r.sampled_stdout_kind);
+    out.push(r.sampled_stderr_kind);
+    put_u64(out, r.stdin_inode);
+    put_u64(out, r.stdout_inode);
+    put_u64(out, r.stderr_inode);
+    let mut present: u32 = 0;
+    if r.sec_uid.is_some() { present |= checkpoint_sec::UID; }
+    if r.sec_gid.is_some() { present |= checkpoint_sec::GID; }
+    if r.sec_groups.is_some() { present |= checkpoint_sec::GROUPS; }
+    if r.sec_cap_eff.is_some() { present |= checkpoint_sec::CAP_EFF; }
+    if r.sec_cap_prm.is_some() { present |= checkpoint_sec::CAP_PRM; }
+    if r.sec_cap_inh.is_some() { present |= checkpoint_sec::CAP_INH; }
+    if r.sec_cap_bnd.is_some() { present |= checkpoint_sec::CAP_BND; }
+    if r.sec_cap_amb.is_some() { present |= checkpoint_sec::CAP_AMB; }
+    if r.sec_no_new_privs.is_some() { present |= checkpoint_sec::NO_NEW_PRIVS; }
+    if r.sec_seccomp_mode.is_some() { present |= checkpoint_sec::SECCOMP_MODE; }
+    if r.sec_seccomp_filters.is_some() { present |= checkpoint_sec::SECCOMP_FILTERS; }
+    if r.apparmor_label.is_some() { present |= checkpoint_sec::APPARMOR; }
+    if r.selinux_label.is_some() { present |= checkpoint_sec::SELINUX; }
+    put_u32(out, present);
+    if let Some(v) = r.sec_uid { put_u32(out, v); }
+    if let Some(v) = r.sec_gid { put_u32(out, v); }
+    if let Some(groups) = &r.sec_groups {
+        // StrList convention (as for the inventory): count, then body.
+        put_u32(out, groups.len() as u32);
+        let strs: Vec<String> = groups.iter().map(|g| alloc::format!("{g}")).collect();
+        let mut raw = Vec::new();
+        StrList::put(&mut raw, &strs);
+        out.extend_from_slice(&raw[4..]);
+    }
+    if let Some(v) = r.sec_cap_eff { put_u64(out, v); }
+    if let Some(v) = r.sec_cap_prm { put_u64(out, v); }
+    if let Some(v) = r.sec_cap_inh { put_u64(out, v); }
+    if let Some(v) = r.sec_cap_bnd { put_u64(out, v); }
+    if let Some(v) = r.sec_cap_amb { put_u64(out, v); }
+    if let Some(v) = r.sec_no_new_privs { out.push(u8::from(v)); }
+    if let Some(v) = r.sec_seccomp_mode { out.push(v); }
+    if let Some(v) = r.sec_seccomp_filters { put_u32(out, v); }
+    if let Some(v) = &r.apparmor_label {
+        put_str(out, &v[..v.floor_char_boundary(256)]);
+    }
+    if let Some(v) = &r.selinux_label {
+        put_str(out, &v[..v.floor_char_boundary(256)]);
+    }
+    let mut net_present: u8 = 0;
+    if r.net_interface_count.is_some() { net_present |= 1; }
+    if r.net_loopback_only.is_some() { net_present |= 2; }
+    out.push(net_present);
+    if let Some(v) = r.net_interface_count { put_u32(out, v); }
+    if let Some(v) = r.net_loopback_only { out.push(u8::from(v)); }
+    out.push(r.established_tcp);
 }
 
 /// Encodes an owned [`CheckpointCaptureReportOwned`] as one frame.
@@ -2740,6 +2917,76 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             if detail.len() > 512 || inventory.count as usize > MAX_CHECKPOINT_FILES {
                 return Err(DecodeError::Truncated);
             }
+            let sampled_stdin_kind = r.u8()?;
+            let sampled_stdout_kind = r.u8()?;
+            let sampled_stderr_kind = r.u8()?;
+            if sampled_stdin_kind > checkpoint_stdio::UNKNOWN
+                || sampled_stdout_kind > checkpoint_stdio::UNKNOWN
+                || sampled_stderr_kind > checkpoint_stdio::UNKNOWN
+            {
+                return Err(DecodeError::Truncated);
+            }
+            let stdin_inode = r.u64()?;
+            let stdout_inode = r.u64()?;
+            let stderr_inode = r.u64()?;
+            let sec_present = r.u32()?;
+            if sec_present & !checkpoint_sec::ALL != 0 {
+                return Err(DecodeError::Truncated);
+            }
+            let has = |bit: u32| sec_present & bit != 0;
+            let sec_uid = if has(checkpoint_sec::UID) { r.u32()? } else { 0 };
+            let sec_gid = if has(checkpoint_sec::GID) { r.u32()? } else { 0 };
+            let sec_groups = if has(checkpoint_sec::GROUPS) {
+                let groups = r.list()?;
+                if groups.count > 256 {
+                    return Err(DecodeError::Truncated);
+                }
+                for g in groups.iter() {
+                    if g.parse::<u32>().is_err() {
+                        return Err(DecodeError::Truncated);
+                    }
+                }
+                groups
+            } else {
+                StrList::default()
+            };
+            let sec_cap_eff = if has(checkpoint_sec::CAP_EFF) { r.u64()? } else { 0 };
+            let sec_cap_prm = if has(checkpoint_sec::CAP_PRM) { r.u64()? } else { 0 };
+            let sec_cap_inh = if has(checkpoint_sec::CAP_INH) { r.u64()? } else { 0 };
+            let sec_cap_bnd = if has(checkpoint_sec::CAP_BND) { r.u64()? } else { 0 };
+            let sec_cap_amb = if has(checkpoint_sec::CAP_AMB) { r.u64()? } else { 0 };
+            let sec_no_new_privs = has(checkpoint_sec::NO_NEW_PRIVS) && r.u8()? != 0;
+            if has(checkpoint_sec::NO_NEW_PRIVS) {
+                // value already consumed above
+            }
+            let sec_seccomp_mode = if has(checkpoint_sec::SECCOMP_MODE) {
+                let mode = r.u8()?;
+                if mode > checkpoint_sec::SECCOMP_FILTER {
+                    return Err(DecodeError::Truncated);
+                }
+                mode
+            } else { 0 };
+            let sec_seccomp_filters = if has(checkpoint_sec::SECCOMP_FILTERS) { r.u32()? } else { 0 };
+            let apparmor_label = if has(checkpoint_sec::APPARMOR) {
+                let label = r.str()?;
+                if label.len() > 256 { return Err(DecodeError::Truncated); }
+                label
+            } else { "" };
+            let selinux_label = if has(checkpoint_sec::SELINUX) {
+                let label = r.str()?;
+                if label.len() > 256 { return Err(DecodeError::Truncated); }
+                label
+            } else { "" };
+            let net_present = r.u8()?;
+            if net_present & !0b11 != 0 {
+                return Err(DecodeError::Truncated);
+            }
+            let net_interface_count = if net_present & 1 != 0 { r.u32()? } else { 0 };
+            let net_loopback_only = net_present & 2 != 0 && r.u8()? != 0;
+            let established_tcp = r.u8()?;
+            if established_tcp > checkpoint_tcp::ABSENT_PROVEN {
+                return Err(DecodeError::Truncated);
+            }
             Msg::CheckpointCaptureReport(CheckpointCaptureReport {
                 state,
                 resumed,
@@ -2752,6 +2999,30 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 upper_files,
                 inventory,
                 detail,
+                sampled_stdin_kind,
+                sampled_stdout_kind,
+                sampled_stderr_kind,
+                stdin_inode,
+                stdout_inode,
+                stderr_inode,
+                sec_present,
+                sec_uid,
+                sec_gid,
+                sec_groups,
+                sec_cap_eff,
+                sec_cap_prm,
+                sec_cap_inh,
+                sec_cap_bnd,
+                sec_cap_amb,
+                sec_no_new_privs,
+                sec_seccomp_mode,
+                sec_seccomp_filters,
+                apparmor_label,
+                selinux_label,
+                net_present,
+                net_interface_count,
+                net_loopback_only,
+                established_tcp,
             })
         }
         kind::CHECKPOINT_FILE_QUERY => Msg::CheckpointFileQuery {
@@ -2936,9 +3207,10 @@ mod tests {
         let mut buf = Vec::new();
         encode_criu_probe_report(&mut buf, &bad);
         assert_eq!(decode(&buf), Err(DecodeError::Truncated));
-        // Protocol 17 is current: a pre-probe (15/16) agent is refused at
+        // Protocol 18 is current (checkpoint stopped-window facts): a pre-probe agent is refused at
         // the handshake, and its unknown kinds never reach a caller.
-        assert_eq!(PROTOCOL, 17);
+        assert_eq!(PROTOCOL, 18);
+        assert!(check_protocol(17).is_err());
         assert!(check_protocol(16).is_err());
         assert!(check_protocol(15).is_err());
     }
@@ -2992,6 +3264,28 @@ mod tests {
                 "rootfs/upper.tar\t1234".to_string(),
             ],
             detail: "ok".to_string(),
+                   sampled_stdin_kind: checkpoint_stdio::DEV_NULL,
+            sampled_stdout_kind: checkpoint_stdio::PIPE,
+            sampled_stderr_kind: checkpoint_stdio::PIPE,
+            stdin_inode: 0,
+            stdout_inode: 31_277,
+            stderr_inode: 31_278,
+            sec_uid: Some(0),
+            sec_gid: Some(0),
+            sec_groups: Some(vec![0]),
+            sec_cap_eff: Some(0x3fff_ffff),
+            sec_cap_prm: Some(0x3fff_ffff),
+            sec_cap_inh: Some(0),
+            sec_cap_bnd: Some(0x3fff_ffff),
+            sec_cap_amb: Some(0),
+            sec_no_new_privs: Some(true),
+            sec_seccomp_mode: Some(checkpoint_sec::SECCOMP_FILTER),
+            sec_seccomp_filters: Some(1),
+            apparmor_label: Some(String::new()),
+            selinux_label: None,
+            net_interface_count: Some(1),
+            net_loopback_only: Some(true),
+            established_tcp: checkpoint_tcp::ABSENT_PROVEN,
         };
         let mut buf = Vec::new();
         encode_checkpoint_capture_report(&mut buf, &capture);

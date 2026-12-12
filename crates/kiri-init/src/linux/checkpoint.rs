@@ -377,6 +377,291 @@ fn etc_sizes(run_etc_root: &Path, engine_id: &str) -> [u64; 3] {
     sizes
 }
 
+/// One sampled fd identity: `checkpoint_stdio` kind plus proven pipe
+/// inode (0 when none). Pure classification of a `/proc/<pid>/fd/<n>`
+/// link target — the race-safe call site reads the link while the tree
+/// is stopped (leave-stopped window) and re-verifies root identity.
+fn classify_fd_link(target: &str) -> (u8, u64) {
+    if target == "/dev/null" {
+        (checkpoint_stdio::DEV_NULL, 0)
+    } else if let Some(inner) = target
+        .strip_prefix("pipe:[")
+        .and_then(|t| t.strip_suffix(']'))
+    {
+        match inner.parse::<u64>() {
+            Ok(inode) if inode != 0 => (checkpoint_stdio::PIPE, inode),
+            _ => (checkpoint_stdio::UNKNOWN, 0),
+        }
+    } else if target.starts_with("/dev/pts/")
+        || target.starts_with("/dev/console")
+        || target.contains("/dev/ptmx")
+    {
+        (checkpoint_stdio::TTY, 0)
+    } else if target.is_empty() {
+        (checkpoint_stdio::UNKNOWN, 0)
+    } else {
+        (checkpoint_stdio::OTHER, 0)
+    }
+}
+
+/// Security facts parsed from one `/proc/<pid>/status` text. Every
+/// field is independently `Option`: missing or malformed lines stay
+/// unknown (never zero-filled, never a safe default).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StatusSecurity {
+    uid: Option<u32>,
+    gid: Option<u32>,
+    groups: Option<Vec<u32>>,
+    cap_eff: Option<u64>,
+    cap_prm: Option<u64>,
+    cap_inh: Option<u64>,
+    cap_bnd: Option<u64>,
+    cap_amb: Option<u64>,
+    no_new_privs: Option<bool>,
+    seccomp_mode: Option<u8>,
+    seccomp_filters: Option<u32>,
+}
+
+fn parse_status_security(text: &str) -> StatusSecurity {
+    let mut sec = StatusSecurity::default();
+    let first_u32 = |v: &str| v.split_whitespace().next().and_then(|t| t.parse().ok());
+    let hex_u64 = |v: &str| {
+        u64::from_str_radix(v.trim(), 16).ok()
+    };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "Uid" => sec.uid = first_u32(value),
+            "Gid" => sec.gid = first_u32(value),
+            "Groups" => {
+                let mut groups = Vec::new();
+                let mut ok = true;
+                for tok in value.split_whitespace() {
+                    match tok.parse::<u32>() {
+                        Ok(g) => groups.push(g),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // An empty Groups line is malformed for a live process;
+                // keep it unknown rather than "no groups".
+                sec.groups = if ok && !groups.is_empty() && groups.len() <= 256 {
+                    Some(groups)
+                } else {
+                    None
+                };
+            }
+            "CapEff" => sec.cap_eff = hex_u64(value),
+            "CapPrm" => sec.cap_prm = hex_u64(value),
+            "CapInh" => sec.cap_inh = hex_u64(value),
+            "CapBnd" => sec.cap_bnd = hex_u64(value),
+            "CapAmb" => sec.cap_amb = hex_u64(value),
+            "NoNewPrivs" => {
+                sec.no_new_privs = match value {
+                    "1" => Some(true),
+                    "0" => Some(false),
+                    _ => None,
+                };
+            }
+            "Seccomp" => {
+                sec.seccomp_mode = match value {
+                    "0" => Some(kiri_proto::checkpoint_sec::SECCOMP_DISABLED),
+                    "1" => Some(kiri_proto::checkpoint_sec::SECCOMP_STRICT),
+                    "2" => Some(kiri_proto::checkpoint_sec::SECCOMP_FILTER),
+                    _ => None,
+                };
+            }
+            "Seccomp_filters" => sec.seccomp_filters = value.parse().ok(),
+            _ => {}
+        }
+    }
+    sec
+}
+
+/// Parses `/proc/<pid>/net/dev` text into (interface_count,
+/// loopback_only). `None` components when the text is unreadable or
+/// has no data rows — never a guessed shape.
+fn parse_net_dev(text: &str) -> (Option<u32>, Option<bool>) {
+    let mut names: Vec<&str> = Vec::new();
+    for line in text.lines().skip(2) {
+        let Some((name, _)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        return (None, None);
+    }
+    let loopback_only = names.iter().all(|n| *n == "lo");
+    (Some(names.len() as u32), Some(loopback_only))
+}
+
+/// Established-TCP presence in one `/proc/<pid>/net/tcp{,6}` text:
+/// `Some(true)` if any socket is in state `01` (ESTABLISHED), `Some(false)`
+/// if the table parsed completely with none, `None` if unparseable.
+fn tcp_established_in(text: &str) -> Option<bool> {
+    // A real table starts with the header row; anything else (truncated
+    // or foreign text) is unparseable, not an empty table.
+    let mut lines = text.lines();
+    let header = lines.next()?;
+    if !header.contains("local_address") || !header.contains("rem_address") {
+        return None;
+    }
+    let mut rows = 0usize;
+    for line in lines {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // sl local rem st ... — state is field index 3.
+        let Some(state) = fields.get(3) else {
+            return None;
+        };
+        rows += 1;
+        if *state == "01" {
+            return Some(true);
+        }
+    }
+    let _ = rows;
+    Some(false)
+}
+
+/// Bounded read of a proc file (dev-provided sizes); errors are the
+/// caller's "unknown", never an empty-string fact.
+fn read_bounded(path: &str, max: usize) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() > max {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Samples the v2 runtime facts from the stopped root process: fd
+/// identities (inodes), `/proc` security status, LSM label, network
+/// shape and established-TCP state. Called only inside the verified
+/// leave-stopped window; root identity (pid + starttime) is verified
+/// before and after, and any mismatch or read failure degrades the
+/// affected fact to unknown rather than failing the capture (the
+/// artifact is then restore-ineligible, forensically still usable).
+fn sample_stopped_facts(root_pid: i32, expect_starttime: u64, report: &mut CheckpointCaptureReportOwned) {
+    let identity_ok = |pid: i32, starttime: u64| {
+        proc_stat_classified(pid)
+            .map(|t| t.starttime == starttime)
+            .unwrap_or(false)
+    };
+    if !identity_ok(root_pid, expect_starttime) {
+        return;
+    }
+    // Stdio identities from the actual captured-process FDs.
+    let mut kinds = [checkpoint_stdio::UNKNOWN; 3];
+    let mut inodes = [0u64; 3];
+    for fd in 0..3usize {
+        match fs::read_link(format!("/proc/{root_pid}/fd/{fd}")) {
+            Ok(target) => {
+                let (kind, inode) = classify_fd_link(&target.to_string_lossy());
+                kinds[fd] = kind;
+                inodes[fd] = inode;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                kinds[fd] = checkpoint_stdio::ABSENT;
+            }
+            Err(_) => {
+                kinds[fd] = checkpoint_stdio::UNKNOWN;
+            }
+        }
+    }
+    // Security status.
+    let sec = read_bounded(&format!("/proc/{root_pid}/status"), 64 * 1024)
+        .map(|t| parse_status_security(&t))
+        .unwrap_or_default();
+    report.sec_uid = sec.uid;
+    report.sec_gid = sec.gid;
+    report.sec_groups = sec.groups;
+    report.sec_cap_eff = sec.cap_eff;
+    report.sec_cap_prm = sec.cap_prm;
+    report.sec_cap_inh = sec.cap_inh;
+    report.sec_cap_bnd = sec.cap_bnd;
+    report.sec_cap_amb = sec.cap_amb;
+    report.sec_no_new_privs = sec.no_new_privs;
+    report.sec_seccomp_mode = sec.seccomp_mode;
+    report.sec_seccomp_filters = sec.seccomp_filters;
+    // LSM label: /proc/<pid>/attr/current holds the active LSM's label.
+    // SELinux context labels contain at least two ':' separators
+    // (user:role:type); AppArmor labels do not. A read failure or an
+    // unreadable file stays unknown for both — permission errors are
+    // never reported as an empty label. An empty file means the
+    // active LSM confines nothing (known unconfined for that LSM).
+    if let Some(raw) = read_bounded(&format!("/proc/{root_pid}/attr/current"), 512) {
+        let label = raw.trim_end_matches('\0').trim_end();
+        if label.is_empty() {
+            // Known: whichever LSM is active imposed no label. We
+            // cannot attribute emptiness to a specific LSM, so both
+            // stay unknown rather than claiming a proven empty.
+        } else if label.matches(':').count() >= 2 && !label.contains(' ') {
+            report.selinux_label = Some(label.to_string());
+        } else {
+            report.apparmor_label = Some(label.to_string());
+        }
+    }
+    // Network shape from the root's namespace tables.
+    if let Some(text) = read_bounded(&format!("/proc/{root_pid}/net/dev"), 64 * 1024) {
+        let (count, loopback_only) = parse_net_dev(&text);
+        report.net_interface_count = count;
+        report.net_loopback_only = loopback_only;
+    }
+    let tcp4 = read_bounded(&format!("/proc/{root_pid}/net/tcp"), 1024 * 1024)
+        .and_then(|t| tcp_established_in(&t));
+    let tcp6 = read_bounded(&format!("/proc/{root_pid}/net/tcp6"), 1024 * 1024)
+        .and_then(|t| tcp_established_in(&t));
+    report.established_tcp = match (tcp4, tcp6) {
+        (Some(true), _) | (_, Some(true)) => kiri_proto::checkpoint_tcp::PRESENT,
+        (Some(false), Some(false)) => kiri_proto::checkpoint_tcp::ABSENT_PROVEN,
+        _ => kiri_proto::checkpoint_tcp::UNKNOWN,
+    };
+    // Post-sample identity re-verification: if the process changed
+    // under us (impossible while stopped, checked anyway), every
+    // sampled fact is discarded back to unknown.
+    if !identity_ok(root_pid, expect_starttime) {
+        *report = CheckpointCaptureReportOwned {
+            sampled_stdin_kind: checkpoint_stdio::UNKNOWN,
+            sampled_stdout_kind: checkpoint_stdio::UNKNOWN,
+            sampled_stderr_kind: checkpoint_stdio::UNKNOWN,
+            ..report.clone()
+        };
+        report.sec_uid = None;
+        report.sec_gid = None;
+        report.sec_groups = None;
+        report.sec_cap_eff = None;
+        report.sec_cap_prm = None;
+        report.sec_cap_inh = None;
+        report.sec_cap_bnd = None;
+        report.sec_cap_amb = None;
+        report.sec_no_new_privs = None;
+        report.sec_seccomp_mode = None;
+        report.sec_seccomp_filters = None;
+        report.apparmor_label = None;
+        report.selinux_label = None;
+        report.net_interface_count = None;
+        report.net_loopback_only = None;
+        report.established_tcp = kiri_proto::checkpoint_tcp::UNKNOWN;
+        report.stdin_inode = 0;
+        report.stdout_inode = 0;
+        report.stderr_inode = 0;
+        return;
+    }
+    report.sampled_stdin_kind = kinds[0];
+    report.sampled_stdout_kind = kinds[1];
+    report.sampled_stderr_kind = kinds[2];
+    report.stdin_inode = inodes[0];
+    report.stdout_inode = inodes[1];
+    report.stderr_inode = inodes[2];
+}
+
 fn stdio_kinds(root_pid: i32) -> [u8; 3] {
     let mut kinds = [checkpoint_stdio::ABSENT; 3];
     for fd in 0..3 {
@@ -655,6 +940,28 @@ pub fn capture<R: ProbeRunner>(
         upper_files: 0,
         inventory: Vec::new(),
         detail: String::new(),
+            sampled_stdin_kind: checkpoint_stdio::UNKNOWN,
+            sampled_stdout_kind: checkpoint_stdio::UNKNOWN,
+            sampled_stderr_kind: checkpoint_stdio::UNKNOWN,
+            stdin_inode: 0,
+            stdout_inode: 0,
+            stderr_inode: 0,
+            sec_uid: None,
+            sec_gid: None,
+            sec_groups: None,
+            sec_cap_eff: None,
+            sec_cap_prm: None,
+            sec_cap_inh: None,
+            sec_cap_bnd: None,
+            sec_cap_amb: None,
+            sec_no_new_privs: None,
+            sec_seccomp_mode: None,
+            sec_seccomp_filters: None,
+            apparmor_label: None,
+            selinux_label: None,
+            net_interface_count: None,
+            net_loopback_only: None,
+            established_tcp: kiri_proto::checkpoint_tcp::UNKNOWN,
     };
     let fail = |report: &mut CheckpointCaptureReportOwned, state: u8, detail: String| {
         report.state = state;
@@ -888,6 +1195,15 @@ pub fn capture<R: ProbeRunner>(
                 }
             }
         }
+    }
+
+    // V2 stopped-window sampling (M2.18): the tree is still stopped
+    // (leave-stopped), so fd identities and /proc security facts read
+    // here correspond exactly to the dumped process state. Sampling
+    // never fails the capture — unprovable facts stay unknown and the
+    // artifact is restore-ineligible (forensically still usable).
+    if dump_state.is_none() && snapshot_state.is_none() {
+        sample_stopped_facts(expect_pid, expect_starttime, &mut report);
     }
 
     // Resume + verify on every path that attempted the dump. The
@@ -2055,5 +2371,59 @@ mod tests {
             calls.lock().unwrap().iter().any(|c| c == "resumed"),
             "verified resumption recorded with the watchdog"
         );
+    }
+
+    #[test]
+    fn classify_fd_link_covers_all_stdio_shapes() {
+        use kiri_proto::checkpoint_stdio as io;
+        assert_eq!(classify_fd_link("pipe:[31277]"), (io::PIPE, 31277));
+        assert_eq!(classify_fd_link("/dev/null"), (io::DEV_NULL, 0));
+        assert_eq!(classify_fd_link("/dev/pts/3"), (io::TTY, 0));
+        assert_eq!(classify_fd_link("/dev/console"), (io::TTY, 0));
+        assert_eq!(classify_fd_link("socket:[99]"), (io::OTHER, 0));
+        assert_eq!(classify_fd_link("/some/file"), (io::OTHER, 0));
+        // Malformed / zero pipe identities are unknown, never fabricated.
+        assert_eq!(classify_fd_link("pipe:[0]"), (io::UNKNOWN, 0));
+        assert_eq!(classify_fd_link("pipe:[abc]"), (io::UNKNOWN, 0));
+        assert_eq!(classify_fd_link("pipe:[]"), (io::UNKNOWN, 0));
+        assert_eq!(classify_fd_link(""), (io::UNKNOWN, 0));
+    }
+
+    #[test]
+    fn parse_status_security_is_field_independent_and_fail_closed() {
+        let text = "Name:\tcounter\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nGroups:\t1000 27 \nCapEff:\t0000000000000000\nCapPrm:\t0000000000000000\nCapInh:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\nNoNewPrivs:\t1\nSeccomp:\t2\nSeccomp_filters:\t2\n";
+        let sec = parse_status_security(text);
+        assert_eq!(sec.uid, Some(1000));
+        assert_eq!(sec.gid, Some(1000));
+        assert_eq!(sec.groups, Some(vec![1000, 27]));
+        assert_eq!(sec.cap_bnd, Some(0x1ff_ffff_ffff));
+        assert_eq!(sec.no_new_privs, Some(true));
+        assert_eq!(sec.seccomp_mode, Some(kiri_proto::checkpoint_sec::SECCOMP_FILTER));
+        assert_eq!(sec.seccomp_filters, Some(2));
+        // Missing lines stay unknown, malformed lines stay unknown,
+        // and neither poisons the fields that did parse.
+        let partial = parse_status_security("Uid:\t0\t0\t0\t0\nCapEff:\tnot-hex\nNoNewPrivs:\tyes\nSeccomp:\t9\n");
+        assert_eq!(partial.uid, Some(0));
+        assert_eq!(partial.cap_eff, None);
+        assert_eq!(partial.no_new_privs, None);
+        assert_eq!(partial.seccomp_mode, None);
+        assert_eq!(partial.gid, None);
+        // Empty Groups line is unknown, not "no groups".
+        assert_eq!(parse_status_security("Groups:\t\n").groups, None);
+        assert_eq!(parse_status_security("Groups:\t1 x 2\n").groups, None);
+    }
+
+    #[test]
+    fn net_dev_and_tcp_parsers() {
+        let one = "Inter-|   Receive                                                |Trans\n face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets...\n    lo: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(one), (Some(1), Some(true)));
+        let bridged = format!("{one}  eth0: 1 1 0 0\n");
+        assert_eq!(parse_net_dev(&bridged), (Some(2), Some(false)));
+        assert_eq!(parse_net_dev(""), (None, None));
+        let tcp_listen = "  sl  local_address rem_address   st\n   0: 00000000:0016 00000000:0000 0A 00000000:00000000\n";
+        assert_eq!(tcp_established_in(tcp_listen), Some(false));
+        let tcp_est = "  sl  local_address rem_address   st\n   0: 0100007F:9C40 0100007F:1F90 01 00000000:00000000\n";
+        assert_eq!(tcp_established_in(tcp_est), Some(true));
+        assert_eq!(tcp_established_in("garbage\n"), None);
     }
 }
