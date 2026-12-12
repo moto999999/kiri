@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use kiri_proto::{Exited, MAX_OUTPUT_CHUNK, MemoryPressure, Msg, Stats, Stream};
 
@@ -1125,14 +1125,14 @@ fn serve_loop(
                     continue;
                 }
                 Ok(Msg::Update { id, limits }) => match live_pid(procs, id) {
-                    Some(_) => match super::cgroup::apply_limits(&paths.cgroup.join(id), &limits) {
+                    Some(_) => match super::cgroup::apply_limits(&container_cgroup_dir(procs, &paths.cgroup, id), &limits) {
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&format!("update: {e}")).encode(&mut out),
                     },
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::Freeze { id, frozen }) => match freeze_target(procs, id, frozen) {
-                    Ok(_) => match super::cgroup::freeze(&paths.cgroup.join(id), frozen) {
+                    Ok(_) => match super::cgroup::freeze(&container_cgroup_dir(procs, &paths.cgroup, id), frozen) {
                         Ok(()) => Msg::Ack.encode(&mut out),
                         Err(e) => Msg::Error(&format!("freeze: {e}")).encode(&mut out),
                     },
@@ -1146,7 +1146,7 @@ fn serve_loop(
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
                 },
                 Ok(Msg::StatsQuery { id }) => match netns_pid(procs, id) {
-                    Some(pid) => match super::cgroup::stats(&paths.cgroup.join(id), pid) {
+                    Some(pid) => match super::cgroup::stats(&container_cgroup_dir(procs, &paths.cgroup, id), pid) {
                         Ok(s) => Msg::ContainerStats(s).encode(&mut out),
                         Err(e) => Msg::Error(&format!("stats: {e}")).encode(&mut out),
                     },
@@ -1154,7 +1154,7 @@ fn serve_loop(
                 },
                 Ok(Msg::TopQuery { id }) => match live_pid(procs, id) {
                     Some(_) => {
-                        let lines = super::cgroup::top(&paths.cgroup.join(id));
+                        let lines = super::cgroup::top(&container_cgroup_dir(procs, &paths.cgroup, id));
                         kiri_proto::encode_top(&mut out, &lines);
                     }
                     None => Msg::Error(&format!("container {id} is not running")).encode(&mut out),
@@ -1431,6 +1431,19 @@ fn memory_pressure_trigger() -> Option<std::fs::File> {
 /// one still filling a new volume reads as not running.
 fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid_t> {
     procs.iter().find(|(_, p)| p.run.id == id && p.enterable()).map(|(pid, _)| *pid)
+}
+
+/// The cgroup directory a container's lifecycle queries act on: its
+/// process's recorded teardown cgroup (a restored container's
+/// destination cgroup), falling back to the conventional
+/// `<root>/<id>` only when the process carries no teardown cgroup.
+fn container_cgroup_dir(procs: &HashMap<libc::pid_t, Proc>, root: &Path, id: &str) -> PathBuf {
+    procs
+        .values()
+        .find(|p| p.run.container.is_none() && p.run.id == id)
+        .and_then(|p| p.run.cgroup_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join(id))
 }
 
 /// A running container's init (not an exec), its root in place or not: for
@@ -2426,6 +2439,43 @@ mod running_tests {
         assert_eq!(got, Ok("new".to_owned()), "the new process is taken in while the writer is still writing");
         assert!(exited, "the old one's exit goes out");
         assert!(output > 0 && output <= super::LAST_OUTPUT_MAX, "its buffered output goes out, up to the limit: {output}");
+    }
+
+    #[test]
+    #[test]
+    fn restored_containers_resolve_to_their_destination_cgroup() {
+        use std::path::PathBuf;
+        // M2.22 §7: lifecycle queries must use the restored process's
+        // recorded destination cgroup, not <root>/<container-id>.
+        let mut procs = HashMap::new();
+        let restored = Process::restored_process(
+            "new-container-1",
+            4242,
+            None,
+            None,
+            None,
+            0,
+            PathBuf::from("/data/containers/new-container-1"),
+            PathBuf::from("/sys/fs/cgroup/kiri/restore-attempt-abc"),
+        );
+        procs.insert(4242, new_proc(restored, 0, 0));
+        procs.insert(100, new_proc(Process::for_test("normal-1", 100), 0, 0));
+        let root = PathBuf::from("/sys/fs/cgroup/kiri");
+        assert_eq!(
+            super::container_cgroup_dir(&procs, &root, "new-container-1"),
+            PathBuf::from("/sys/fs/cgroup/kiri/restore-attempt-abc"),
+            "restored: destination cgroup, not <root>/<id>"
+        );
+        assert_eq!(
+            super::container_cgroup_dir(&procs, &root, "normal-1"),
+            root.join("normal-1"),
+            "no teardown cgroup: conventional fallback"
+        );
+        assert_eq!(
+            super::container_cgroup_dir(&procs, &root, "unknown-1"),
+            root.join("unknown-1"),
+            "unknown id: conventional fallback (callers gate on liveness first)"
+        );
     }
 
     #[test]

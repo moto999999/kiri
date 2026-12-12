@@ -232,6 +232,18 @@ impl Process {
         }
     }
 
+    /// The cgroup directory this process actually lives in, from its
+    /// teardown record. For a normal container that is
+    /// `<cgroup root>/<id>`; for a restored container it is the fresh
+    /// destination cgroup (`restore-<attempt>`), whose leaf is not
+    /// the container id — lifecycle queries (freeze/stats/top/update)
+    /// must use this, never a derived `<root>/<id>` path (M2.22 §7).
+    /// `None` for execs (no teardown), whose cgroup is their
+    /// container's.
+    pub fn cgroup_dir(&self) -> Option<&std::path::Path> {
+        self.teardown.as_ref().map(|t| t.cgroup.as_path())
+    }
+
     /// Whether its root was in place when last settled (see `root`).
     /// Nothing may enter a container before its root is in place, and its
     /// output is not read until then (only a failure message can be there).
