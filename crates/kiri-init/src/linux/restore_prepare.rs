@@ -22,7 +22,6 @@
 //! cannot silently abandon owned state (the guardian additionally
 //! fast-stops on agent loss by design).
 
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -37,7 +36,7 @@ use kiri_proto::{
 use sha2::{Digest as _, Sha256};
 
 use super::container::Paths;
-use super::procfs::{ProcSource as _, RealProcSource, scan_all_processes};
+use super::procfs::{RealProcSource, scan_all_processes};
 use super::restore_extract::{ExtractFaults, ExtractLimits, extract_upper_tar};
 
 /// Fixed `/etc` payload destinations inside the container (agent
@@ -61,6 +60,9 @@ const COPY_CHUNK: usize = 64 * 1024;
 /// guardian lifecycle after a successful restore (M2.20) or after
 /// abort. Both must be safe to call exactly once in order.
 pub trait GuardianHandle: Send {
+    /// Proves the clone3 gate now (gated spawn + pidfd stored):
+    /// a host that cannot do this fails preparation, not restore.
+    fn prepare_gate(&mut self) -> Result<(), String>;
     fn abort(&mut self) -> Result<(), String>;
     fn disarm(&mut self) -> Result<(), String>;
 }
@@ -119,23 +121,6 @@ impl MountOps for RealMountOps {
     }
     fn release(&self, base: &Path) {
         super::roots::release(base)
-    }
-}
-
-/// Production guardian ops until the slice-6 guardian lands:
-/// fails closed (unsupported host) rather than faking a guardian.
-pub struct UnsupportedGuardianOps;
-
-impl GuardianOps for UnsupportedGuardianOps {
-    fn arm(
-        &self,
-        _attempt_id: &str,
-        _cgroup_path: &Path,
-    ) -> Result<Box<dyn GuardianHandle>, (String, String)> {
-        Err((
-            restore_prep::ERR_UNSUPPORTED_HOST.to_string(),
-            "restore guardian unavailable".to_string(),
-        ))
     }
 }
 
@@ -554,6 +539,9 @@ fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+// Fields are held for ownership (closing on rollback); the writer
+// ends stay with the agent until M2.20 hands them to CRIU.
+#[allow(dead_code)]
 struct Pipes {
     stdin: Option<OwnedFd>,
     stdout_read: OwnedFd,
@@ -584,6 +572,9 @@ fn make_pipe() -> io::Result<(OwnedFd, OwnedFd, u64)> {
 }
 
 /// A prepared (unstarted) restore attempt owned by the agent.
+/// Identity fields are provenance for the daemon/M2.20 adoption;
+/// the owned resources below are released by rollback/Drop.
+#[allow(dead_code)]
 pub struct PreparedRestore {
     pub attempt_id: String,
     pub checkpoint_id: String,
@@ -1242,7 +1233,7 @@ pub fn prepare(
 
         // ---- GUARDIAN: arm the lifecycle foundation.
         check_deadline(deadline, restore_prep::STAGE_GUARDIAN)?;
-        let handle = guardian_ops
+        let mut handle = guardian_ops
             .arm(&req.attempt_id, &cgroup_path)
             .map_err(|(code, detail)| PrepFail {
                 code,
@@ -1250,6 +1241,12 @@ pub fn prepare(
                 reason: String::new(),
                 detail,
             })?;
+        handle.prepare_gate().map_err(|e| PrepFail {
+            code: restore_prep::ERR_UNSUPPORTED_HOST.to_string(),
+            stage: restore_prep::STAGE_GUARDIAN,
+            reason: String::new(),
+            detail: format!("guardian gate preparation: {e}"),
+        })?;
         tx.guardian = Some(handle);
         if fail_at == Some(FailAt::AfterGuardian) {
             return Err(PrepFail::injected(FailAt::AfterGuardian));
@@ -1376,6 +1373,10 @@ mod tests {
         fail_abort: bool,
     }
     impl GuardianHandle for FakeHandle {
+        fn prepare_gate(&mut self) -> Result<(), String> {
+            self.events.lock().unwrap().push("prepare".into());
+            Ok(())
+        }
         fn abort(&mut self) -> Result<(), String> {
             self.events.lock().unwrap().push("abort".into());
             if self.fail_abort {

@@ -22,9 +22,8 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
 use std::path::Path;
 
 use tar::{Archive, EntryType};
@@ -634,12 +633,6 @@ pub fn extract_upper_tar(
     }
     let _ = fs::metadata(dest_dir.join(".")).map_err(|e| ExtractError::Io(e))?;
     Ok(stats)
-}
-
-/// True when `path` (an `OsStr` byte string from a tar header) is
-/// valid UTF-8 — kept for tests/callers that pre-check raw names.
-pub fn path_bytes_are_utf8(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok()
 }
 
 #[cfg(test)]

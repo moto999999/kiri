@@ -634,7 +634,7 @@ fn serve_loop(mut conn: File, paths: &Paths, procs: &mut HashMap<libc::pid_t, Pr
                         let (report, prepared) = super::restore_prepare::prepare(
                             paths,
                             &owned,
-                            &super::restore_prepare::UnsupportedGuardianOps,
+                            &super::restore_guardian::RealGuardianOps,
                             restore_mounts.clone(),
                             std::sync::Arc::new(super::restore_prepare::RealCgroupCtl),
                             std::path::Path::new("/run/kiri"),

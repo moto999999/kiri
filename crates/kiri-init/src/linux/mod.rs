@@ -67,6 +67,25 @@ pub fn main() {
         {
             checkpoint_watchdog::entry();
         }
+        // Restore guardian child (fd 3 = control socketpair) and its
+        // isolated clone3-gate selftest share the pre-init dispatch.
+        {
+            let mut args = std::env::args_os();
+            let _ = args.next();
+            if let Some(arg1) = args.next()
+                && arg1 == restore_guardian::GUARDIAN_ARGV
+                && args.next().is_none()
+            {
+                restore_guardian::entry();
+            }
+            let mut args = std::env::args_os();
+            let _ = args.next();
+            if let Some(arg1) = args.next()
+                && arg1 == restore_guardian::GUARDIAN_SELFTEST_ARGV
+            {
+                restore_guardian::selftest_entry();
+            }
+        }
     }
     install_panic_hook();
     let init_start_ns = boottime_ns();
