@@ -50,6 +50,8 @@ pub enum Reply {
     CheckpointFacts(kiri_proto::CheckpointFactsReportOwned),
     CheckpointCapture(kiri_proto::CheckpointCaptureReportOwned),
     CheckpointFile(Vec<u8>),
+    RestorePrepare(kiri_proto::RestorePrepareReportOwned),
+    RestorePrepareDiscard(kiri_proto::RestorePrepareDiscardReportOwned),
     Error(String),
 }
 
@@ -517,6 +519,12 @@ impl Channel {
                             Reply::CheckpointCapture(report.to_owned())
                         }
                         Ok(Msg::CheckpointFileData(data)) => Reply::CheckpointFile(data.to_vec()),
+                        Ok(Msg::RestorePrepareReport(report)) => {
+                            Reply::RestorePrepare(report.to_owned())
+                        }
+                        Ok(Msg::RestorePrepareDiscardReport(report)) => {
+                            Reply::RestorePrepareDiscard(report.to_owned())
+                        }
                         Ok(Msg::Error(e)) => Reply::Error(e.to_owned()),
                         Ok(other) => {
                             Reply::Error(format!("unexpected message from guest: {other:?}"))
@@ -1370,6 +1378,44 @@ impl VmLink {
             Reply::CheckpointFile(data) => Ok(data),
             other => Err(io::Error::other(format!(
                 "expected CheckpointFileData, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Prepares (never executes) a restore in the agent: the agent
+    /// stages and verifies the artifact payloads under the caller's
+    /// artifact lease, reconstructs rootfs/cgroup/stdio and arms the
+    /// guardian foundation. The descriptor is facts only (see
+    /// `RestorePrepareRequestOwned`); `call_timeout` must bound the
+    /// whole preparation.
+    pub fn restore_prepare(
+        &self,
+        request: &kiri_proto::RestorePrepareRequestOwned,
+        call_timeout: std::time::Duration,
+    ) -> io::Result<kiri_proto::RestorePrepareReportOwned> {
+        match self.call_timeout(call_timeout, |o| {
+            kiri_proto::encode_restore_prepare_request(o, request)
+        })? {
+            Reply::RestorePrepare(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected RestorePrepareReport, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Discards one prepared restore attempt in the agent
+    /// (idempotent rollback; degraded leftovers are reported).
+    pub fn restore_prepare_discard(
+        &self,
+        attempt_id: &str,
+        call_timeout: std::time::Duration,
+    ) -> io::Result<kiri_proto::RestorePrepareDiscardReportOwned> {
+        match self.call_timeout(call_timeout, |o| {
+            Msg::RestorePrepareDiscard { attempt_id }.encode(o)
+        })? {
+            Reply::RestorePrepareDiscard(report) => Ok(report),
+            other => Err(io::Error::other(format!(
+                "expected RestorePrepareDiscardReport, got {other:?}"
             ))),
         }
     }

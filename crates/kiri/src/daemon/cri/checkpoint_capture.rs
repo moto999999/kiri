@@ -1854,6 +1854,8 @@ mod tests {
             net_interface_count: Some(1),
             net_loopback_only: Some(true),
             established_tcp: checkpoint_tcp::ABSENT_PROVEN,
+            // checkpoint_lock::UNKNOWN: fake performs no lock proof.
+            lock_absence: 0,
         }
     }
 

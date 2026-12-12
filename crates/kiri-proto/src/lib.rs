@@ -102,8 +102,14 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// a capture report from the agent that owns the processes, with
 /// checkpoint payload bytes moving only as ≤60 KiB pull chunks — never
 /// inside a report frame; an older agent's "unexpected" error would be
-/// taken as the next reply.
-pub const PROTOCOL: u16 = 18;
+/// taken as the next reply. 19 (M2.19) appended the file-lock absence
+/// fact to `CheckpointCaptureReport` and added the restore-preparation
+/// exchange (`RestorePrepareQuery`/`Report`,
+/// `RestorePrepareDiscard`/`Report`, kinds 99–102): a bounded,
+/// daemon-validated preparation descriptor (facts only, never payload
+/// bytes or secrets) bound to the exact manifest by SHA-256, answered
+/// by a structured report with stable error codes.
+pub const PROTOCOL: u16 = 19;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -512,6 +518,23 @@ pub enum Msg<'a> {
     CheckpointDiscard {
         checkpoint_id: &'a str,
     },
+    /// Host → guest: prepare (never execute) a restore of one
+    /// verified v2 artifact into a fresh container identity: stage
+    /// and verify payloads under the daemon's artifact lease,
+    /// reconstruct rootfs/cgroup/stdio, arm the guardian foundation.
+    /// No CRIU restore runs. Answered by `RestorePrepareReport`.
+    RestorePrepareQuery(RestorePrepareRequest<'a>),
+    /// Guest → host: the preparation outcome (see
+    /// [`RestorePrepareReport`]).
+    RestorePrepareReport(RestorePrepareReport<'a>),
+    /// Host → guest: discard one prepared attempt (idempotent
+    /// rollback in reverse dependency order). Answered by
+    /// `RestorePrepareDiscardReport`.
+    RestorePrepareDiscard {
+        attempt_id: &'a str,
+    },
+    /// Guest → host: the discard outcome.
+    RestorePrepareDiscardReport(RestorePrepareDiscardReport<'a>),
     /// Host → guest: release a container started with [`run_flags::HOLD_EXEC`]
     /// to exec its program once secondary networks are attached. Answered by
     /// `Ack` or `Error`.
@@ -952,6 +975,87 @@ pub mod checkpoint_tcp {
     pub const ABSENT_PROVEN: u8 = 2;
 }
 
+/// File-lock tri-state sampled in the stopped window (protocol 19):
+/// the agent's complete FD-inventory × global `/proc/locks` proof
+/// (M2.19 §3.1). `PRESENT` means a lock on an inventoried inode was
+/// observed; `ABSENT_PROVEN` means the proof completed with no match;
+/// `UNKNOWN` is every incomplete/error case (fail closed).
+pub mod checkpoint_lock {
+    pub const UNKNOWN: u8 = 0;
+    pub const PRESENT: u8 = 1;
+    pub const ABSENT_PROVEN: u8 = 2;
+}
+
+/// Restore-preparation descriptor/report codes (protocol 19, kinds
+/// 99–102). The descriptor carries *facts extracted by the daemon
+/// from its strictly validated v2 manifest* — never payload bytes,
+/// never argv/env or other secret-bearing spec values — bound to
+/// the exact manifest bytes by `manifest_sha256_hex`, which the
+/// agent re-verifies against `manifest.json` in the shared registry
+/// before trusting any fact. The agent recomputes eligibility from
+/// these facts (the persisted verdict boolean is never sent) and
+/// independently re-verifies every payload checksum on disk.
+pub mod restore_prep {
+    // Namespace ownership codes (descriptor facts).
+    pub const NS_OWN: u8 = 0;
+    pub const NS_SHARED: u8 = 1;
+    pub const NS_HOST: u8 = 2;
+    pub const NS_JOINED: u8 = 3;
+    pub const NS_UNKNOWN: u8 = 4;
+    // Explicit configured network mode codes.
+    pub const NET_NONE: u8 = 0;
+    pub const NET_BRIDGE: u8 = 1;
+    pub const NET_HOST: u8 = 2;
+    pub const NET_CONTAINER: u8 = 3;
+    pub const NET_CUSTOM: u8 = 4;
+    pub const NET_OTHER: u8 = 5;
+    // Stream/stdin kinds (manifest stdio facts).
+    pub const STREAM_DEV_NULL: u8 = 0;
+    pub const STREAM_PIPE: u8 = 1;
+    pub const STREAM_TTY: u8 = 2;
+    pub const STREAM_OTHER: u8 = 3;
+    pub const STREAM_CLOSED: u8 = 4;
+    pub const STREAM_UNKNOWN: u8 = 5;
+    pub const STREAM_UNSUPPORTED: u8 = 6;
+    // Optional network-shape facts present-bits in the descriptor.
+    pub const SHAPE_INTERFACE_COUNT: u32 = 1 << 0;
+    pub const SHAPE_LOOPBACK_ONLY: u32 = 1 << 1;
+    /// `destination_spec.init` tri-state.
+    pub const INIT_ABSENT: u8 = 0;
+    pub const INIT_FALSE: u8 = 1;
+    pub const INIT_TRUE: u8 = 2;
+    // Transaction stages (report `stage` on failure).
+    pub const STAGE_NONE: u8 = 0;
+    pub const STAGE_VALIDATE: u8 = 1;
+    pub const STAGE_STAGE_COPY: u8 = 2;
+    pub const STAGE_VERIFY: u8 = 3;
+    pub const STAGE_LAYERS: u8 = 4;
+    pub const STAGE_EXTRACT: u8 = 5;
+    pub const STAGE_MOUNT: u8 = 6;
+    pub const STAGE_ETC: u8 = 7;
+    pub const STAGE_CGROUP: u8 = 8;
+    pub const STAGE_PIPES: u8 = 9;
+    pub const STAGE_GUARDIAN: u8 = 10;
+    pub const STAGE_COMMIT: u8 = 11;
+    pub const STAGE_MAX: u8 = 11;
+    // Stable structured error codes (report `error_code`; "" = ok).
+    pub const ERR_FORMAT_UNSUPPORTED: &str = "restore_format_unsupported";
+    pub const ERR_ARTIFACT_MISSING: &str = "restore_artifact_missing";
+    pub const ERR_ARTIFACT_CORRUPT: &str = "restore_artifact_corrupt";
+    pub const ERR_PROVENANCE_MISMATCH: &str = "restore_provenance_mismatch";
+    pub const ERR_INELIGIBLE: &str = "restore_ineligible";
+    pub const ERR_IMAGE_MISMATCH: &str = "restore_image_mismatch";
+    pub const ERR_UNSUPPORTED_HOST: &str = "restore_unsupported_host";
+    pub const ERR_PREPARATION_FAILED: &str = "restore_preparation_failed";
+    // Descriptor bounds (decoding enforces them).
+    pub const MAX_FILES: usize = 4096;
+    pub const MAX_LAYERS: usize = 64;
+    pub const MAX_ID_LEN: usize = 128;
+    pub const MAX_PATH_LEN: usize = 512;
+    pub const MAX_REGISTRY_ROOT_LEN: usize = 1024;
+    pub const MAX_DETAIL_LEN: usize = 512;
+}
+
 /// One checkpoint preflight report, borrowed form (decoded frames).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointFactsReport<'a> {
@@ -1086,6 +1190,8 @@ pub struct CheckpointCaptureReport<'a> {
     pub net_interface_count: u32,
     pub net_loopback_only: bool,
     pub established_tcp: u8,
+    /// `checkpoint_lock` code (protocol 19, appended on the wire).
+    pub lock_absence: u8,
 }
 
 /// Owned [`CheckpointCaptureReport`].
@@ -1132,6 +1238,9 @@ pub struct CheckpointCaptureReportOwned {
     pub net_loopback_only: Option<bool>,
     /// `checkpoint_tcp` code.
     pub established_tcp: u8,
+    /// `checkpoint_lock` code: stopped-window lock-absence proof
+    /// outcome (protocol 19). `UNKNOWN` unless the complete proof ran.
+    pub lock_absence: u8,
 }
 
 impl CheckpointCaptureReport<'_> {
@@ -1183,6 +1292,355 @@ impl CheckpointCaptureReport<'_> {
             net_loopback_only: (self.net_present & 2 != 0)
                 .then_some(self.net_loopback_only),
             established_tcp: self.established_tcp,
+            lock_absence: self.lock_absence,
+        }
+    }
+}
+
+/// One CRIU image inventory entry in a restore-preparation
+/// descriptor (owned form): artifact-relative path under `criu/`,
+/// exact size, bare lowercase sha256 hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePrepareFileOwned {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+}
+
+/// One checksummed payload in a preparation descriptor (owned
+/// form): the upper archive and the three `/etc` payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePreparePayloadOwned {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+}
+
+/// The restore-preparation request descriptor (owned form), built by
+/// the daemon from its strictly validated v2 manifest under an
+/// artifact lease and bound to the exact manifest bytes by
+/// `manifest_sha256_hex`. Facts only: no payload bytes, no argv/env
+/// or other secret-bearing spec values, and no persisted eligibility
+/// boolean (the agent recomputes from these facts).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePrepareRequestOwned {
+    pub checkpoint_id: String,
+    pub new_container_id: String,
+    /// Per-attempt token generated by the daemon; the agent's
+    /// preparation record is keyed by it (discard addresses it).
+    pub attempt_id: String,
+    pub timeout_secs: u32,
+    /// Absolute registry root the daemon verified the artifact
+    /// under; empty means the agent derives `<data>/checkpoints`.
+    pub registry_root: String,
+    /// The daemon instance the agent must match provenance against.
+    pub expected_origin_instance_id: String,
+    /// `origin_instance_id` recorded in the manifest (descriptor).
+    pub manifest_origin_instance_id: String,
+    /// Bare lowercase sha256 hex of the exact `manifest.json` bytes.
+    pub manifest_sha256_hex: String,
+    pub kernel_release: String,
+    pub architecture: String,
+    /// `restore_prep` cgroup-mode fact is carried as the manifest's
+    /// enum string instead: "v2" is the only eligible value.
+    pub cgroup_mode: String,
+    pub criu_version: String,
+    pub format_version: u32,
+    pub ns_pid: u8,
+    pub ns_net: u8,
+    pub ns_ipc: u8,
+    pub net_mode: u8,
+    pub net_shape_ns: u8,
+    /// `restore_prep::SHAPE_*` present-bits for the two Option facts.
+    pub shape_present: u32,
+    pub interface_count: u32,
+    pub loopback_only: bool,
+    /// `checkpoint_tcp` code.
+    pub established_tcp: u8,
+    pub stdin_kind: u8,
+    pub stdin_pipe_inode: u64,
+    pub stdout_kind: u8,
+    pub stdout_pipe_inode: u64,
+    pub stderr_kind: u8,
+    pub stderr_pipe_inode: u64,
+    pub tty: bool,
+    /// Presence bits for the 13 security facts (`checkpoint_sec`
+    /// bit meanings): eligibility needs every bit set, recomputed
+    /// by the agent from this mask.
+    pub sec_present: u32,
+    /// `checkpoint_lock` code recorded at capture.
+    pub file_locks: u8,
+    pub privileged: bool,
+    pub dest_init: u8,
+    pub has_bind_mount: bool,
+    pub has_volume: bool,
+    pub has_device: bool,
+    pub has_init_resource: bool,
+    pub has_tty_resource: bool,
+    pub limits: Limits,
+    pub criu_files: Vec<RestorePrepareFileOwned>,
+    pub upper: RestorePreparePayloadOwned,
+    /// `[hostname, hosts, resolv.conf]` payloads, in that order.
+    pub etc: [RestorePreparePayloadOwned; 3],
+    /// Ordered lower-layer digests (`sha256:<hex>` or bare hex).
+    pub layer_digests: Vec<String>,
+}
+
+/// Borrowed restore-preparation request (decoded frames). The file
+/// inventory rides as a `StrList` of `path␉size␉sha256hex` lines
+/// (the capture-inventory convention), keeping `Msg: Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestorePrepareRequest<'a> {
+    pub checkpoint_id: &'a str,
+    pub new_container_id: &'a str,
+    pub attempt_id: &'a str,
+    pub timeout_secs: u32,
+    pub registry_root: &'a str,
+    pub expected_origin_instance_id: &'a str,
+    pub manifest_origin_instance_id: &'a str,
+    pub manifest_sha256_hex: &'a str,
+    pub kernel_release: &'a str,
+    pub architecture: &'a str,
+    pub cgroup_mode: &'a str,
+    pub criu_version: &'a str,
+    pub format_version: u32,
+    pub ns_pid: u8,
+    pub ns_net: u8,
+    pub ns_ipc: u8,
+    pub net_mode: u8,
+    pub net_shape_ns: u8,
+    pub shape_present: u32,
+    pub interface_count: u32,
+    pub loopback_only: bool,
+    pub established_tcp: u8,
+    pub stdin_kind: u8,
+    pub stdin_pipe_inode: u64,
+    pub stdout_kind: u8,
+    pub stdout_pipe_inode: u64,
+    pub stderr_kind: u8,
+    pub stderr_pipe_inode: u64,
+    pub tty: bool,
+    pub sec_present: u32,
+    pub file_locks: u8,
+    pub privileged: bool,
+    pub dest_init: u8,
+    pub has_bind_mount: bool,
+    pub has_volume: bool,
+    pub has_device: bool,
+    pub has_init_resource: bool,
+    pub has_tty_resource: bool,
+    pub limits: Limits,
+    /// `path␉size␉sha256hex` lines.
+    pub criu_files: StrList<'a>,
+    pub upper_path: &'a str,
+    pub upper_size: u64,
+    pub upper_sha256_hex: &'a str,
+    pub etc_paths: [&'a str; 3],
+    pub etc_sizes: [u64; 3],
+    pub etc_sha256_hex: [&'a str; 3],
+    pub layer_digests: StrList<'a>,
+}
+
+/// One parsed `path␉size␉sha256hex` inventory line; `None` when
+/// malformed (decoding already rejects malformed lines, so the
+/// agent-side reparse is defense in depth).
+fn parse_prepare_file_line(line: &str) -> Option<(String, u64, String)> {
+    let mut parts = line.split('\t');
+    let path = parts.next()?;
+    let size: u64 = parts.next()?.parse().ok()?;
+    let hash = parts.next()?;
+    if parts.next().is_some() || path.is_empty() || !is_sha256_hex(hash) {
+        return None;
+    }
+    Some((String::from(path), size, String::from(hash)))
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl RestorePrepareRequest<'_> {
+    pub fn to_owned(&self) -> RestorePrepareRequestOwned {
+        RestorePrepareRequestOwned {
+            checkpoint_id: String::from(self.checkpoint_id),
+            new_container_id: String::from(self.new_container_id),
+            attempt_id: String::from(self.attempt_id),
+            timeout_secs: self.timeout_secs,
+            registry_root: String::from(self.registry_root),
+            expected_origin_instance_id: String::from(self.expected_origin_instance_id),
+            manifest_origin_instance_id: String::from(self.manifest_origin_instance_id),
+            manifest_sha256_hex: String::from(self.manifest_sha256_hex),
+            kernel_release: String::from(self.kernel_release),
+            architecture: String::from(self.architecture),
+            cgroup_mode: String::from(self.cgroup_mode),
+            criu_version: String::from(self.criu_version),
+            format_version: self.format_version,
+            ns_pid: self.ns_pid,
+            ns_net: self.ns_net,
+            ns_ipc: self.ns_ipc,
+            net_mode: self.net_mode,
+            net_shape_ns: self.net_shape_ns,
+            shape_present: self.shape_present,
+            interface_count: self.interface_count,
+            loopback_only: self.loopback_only,
+            established_tcp: self.established_tcp,
+            stdin_kind: self.stdin_kind,
+            stdin_pipe_inode: self.stdin_pipe_inode,
+            stdout_kind: self.stdout_kind,
+            stdout_pipe_inode: self.stdout_pipe_inode,
+            stderr_kind: self.stderr_kind,
+            stderr_pipe_inode: self.stderr_pipe_inode,
+            tty: self.tty,
+            sec_present: self.sec_present,
+            file_locks: self.file_locks,
+            privileged: self.privileged,
+            dest_init: self.dest_init,
+            has_bind_mount: self.has_bind_mount,
+            has_volume: self.has_volume,
+            has_device: self.has_device,
+            has_init_resource: self.has_init_resource,
+            has_tty_resource: self.has_tty_resource,
+            limits: self.limits,
+            criu_files: self
+                .criu_files
+                .iter()
+                .filter_map(parse_prepare_file_line)
+                .map(|(path, size_bytes, sha256_hex)| RestorePrepareFileOwned {
+                    path,
+                    size_bytes,
+                    sha256_hex,
+                })
+                .collect(),
+            upper: RestorePreparePayloadOwned {
+                path: String::from(self.upper_path),
+                size_bytes: self.upper_size,
+                sha256_hex: String::from(self.upper_sha256_hex),
+            },
+            etc: [
+                RestorePreparePayloadOwned {
+                    path: String::from(self.etc_paths[0]),
+                    size_bytes: self.etc_sizes[0],
+                    sha256_hex: String::from(self.etc_sha256_hex[0]),
+                },
+                RestorePreparePayloadOwned {
+                    path: String::from(self.etc_paths[1]),
+                    size_bytes: self.etc_sizes[1],
+                    sha256_hex: String::from(self.etc_sha256_hex[1]),
+                },
+                RestorePreparePayloadOwned {
+                    path: String::from(self.etc_paths[2]),
+                    size_bytes: self.etc_sizes[2],
+                    sha256_hex: String::from(self.etc_sha256_hex[2]),
+                },
+            ],
+            layer_digests: self.layer_digests.iter().map(String::from).collect(),
+        }
+    }
+}
+
+/// Restore-preparation outcome (owned form): identity/fact summary
+/// only — never payloads or workload values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePrepareReportOwned {
+    pub ok: bool,
+    /// One of the `restore_prep::ERR_*` codes; "" when `ok`.
+    pub error_code: String,
+    /// One of the `restore_prep::STAGE_*` codes (failure stage).
+    pub stage: u8,
+    /// Stable eligibility reason code on ineligibility (e.g.
+    /// `file_locks_unknown`); "" otherwise. Codes only, no values.
+    pub reason_code: String,
+    pub detail: String,
+    /// Cleanup/rollback did not fully succeed; state may be degraded.
+    pub degraded: bool,
+    pub attempt_id: String,
+    pub checkpoint_id: String,
+    pub new_container_id: String,
+    pub criu_files_verified: u32,
+    pub staged_bytes: u64,
+    /// Fresh destination cgroup leaf name (agent-generated).
+    pub cgroup_name: String,
+    /// Inodes of the fresh runtime pipes (0 when not prepared).
+    pub new_stdout_pipe_inode: u64,
+    pub new_stderr_pipe_inode: u64,
+    /// Mapped stdin kind code (dev_null/closed) when prepared.
+    pub stdin_kind: u8,
+}
+
+/// Borrowed restore-preparation outcome (decoded frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestorePrepareReport<'a> {
+    pub ok: bool,
+    pub error_code: &'a str,
+    pub stage: u8,
+    pub reason_code: &'a str,
+    pub detail: &'a str,
+    pub degraded: bool,
+    pub attempt_id: &'a str,
+    pub checkpoint_id: &'a str,
+    pub new_container_id: &'a str,
+    pub criu_files_verified: u32,
+    pub staged_bytes: u64,
+    pub cgroup_name: &'a str,
+    pub new_stdout_pipe_inode: u64,
+    pub new_stderr_pipe_inode: u64,
+    pub stdin_kind: u8,
+}
+
+impl RestorePrepareReport<'_> {
+    pub fn to_owned(&self) -> RestorePrepareReportOwned {
+        RestorePrepareReportOwned {
+            ok: self.ok,
+            error_code: String::from(self.error_code),
+            stage: self.stage,
+            reason_code: String::from(self.reason_code),
+            detail: String::from(self.detail),
+            degraded: self.degraded,
+            attempt_id: String::from(self.attempt_id),
+            checkpoint_id: String::from(self.checkpoint_id),
+            new_container_id: String::from(self.new_container_id),
+            criu_files_verified: self.criu_files_verified,
+            staged_bytes: self.staged_bytes,
+            cgroup_name: String::from(self.cgroup_name),
+            new_stdout_pipe_inode: self.new_stdout_pipe_inode,
+            new_stderr_pipe_inode: self.new_stderr_pipe_inode,
+            stdin_kind: self.stdin_kind,
+        }
+    }
+}
+
+/// Restore-preparation discard outcome (owned form).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePrepareDiscardReportOwned {
+    pub ok: bool,
+    pub error_code: String,
+    pub detail: String,
+    /// Cleanup incomplete; leftover state remains and is reported,
+    /// never hidden.
+    pub degraded: bool,
+    pub attempt_id: String,
+}
+
+/// Borrowed discard outcome (decoded frames).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestorePrepareDiscardReport<'a> {
+    pub ok: bool,
+    pub error_code: &'a str,
+    pub detail: &'a str,
+    pub degraded: bool,
+    pub attempt_id: &'a str,
+}
+
+impl RestorePrepareDiscardReport<'_> {
+    pub fn to_owned(&self) -> RestorePrepareDiscardReportOwned {
+        RestorePrepareDiscardReportOwned {
+            ok: self.ok,
+            error_code: String::from(self.error_code),
+            detail: String::from(self.detail),
+            degraded: self.degraded,
+            attempt_id: String::from(self.attempt_id),
         }
     }
 }
@@ -1809,6 +2267,10 @@ pub mod kind {
     pub const CHECKPOINT_FILE_QUERY: u16 = 96;
     pub const CHECKPOINT_FILE_DATA: u16 = 97;
     pub const CHECKPOINT_DISCARD: u16 = 98;
+    pub const RESTORE_PREPARE_QUERY: u16 = 99;
+    pub const RESTORE_PREPARE_REPORT: u16 = 100;
+    pub const RESTORE_PREPARE_DISCARD: u16 = 101;
+    pub const RESTORE_PREPARE_DISCARD_REPORT: u16 = 102;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2075,6 +2537,8 @@ fn put_checkpoint_capture_report(
     if let Some(v) = r.net_interface_count { put_u32(out, v); }
     if let Some(v) = r.net_loopback_only { out.push(u8::from(v)); }
     out.push(r.established_tcp);
+    // File-lock absence proof outcome (protocol 19), appended.
+    out.push(r.lock_absence);
 }
 
 /// Encodes an owned [`CheckpointCaptureReportOwned`] as one frame.
@@ -2083,6 +2547,130 @@ pub fn encode_checkpoint_capture_report(out: &mut Vec<u8>, report: &CheckpointCa
     StrList::put(&mut raw, &report.inventory);
     frame(out, kind::CHECKPOINT_CAPTURE_REPORT, |o| {
         put_checkpoint_capture_report(o, report, report.inventory.len() as u32, &raw[4..])
+    });
+}
+
+fn capped_str(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+
+fn put_restore_prepare_request(out: &mut Vec<u8>, r: &RestorePrepareRequestOwned) {
+    put_str(out, &r.checkpoint_id);
+    put_str(out, &r.new_container_id);
+    put_str(out, &r.attempt_id);
+    put_u32(out, r.timeout_secs);
+    put_str(out, &r.registry_root);
+    put_str(out, &r.expected_origin_instance_id);
+    put_str(out, &r.manifest_origin_instance_id);
+    put_str(out, &r.manifest_sha256_hex);
+    put_str(out, &r.kernel_release);
+    put_str(out, &r.architecture);
+    put_str(out, &r.cgroup_mode);
+    put_str(out, &r.criu_version);
+    put_u32(out, r.format_version);
+    out.push(r.ns_pid);
+    out.push(r.ns_net);
+    out.push(r.ns_ipc);
+    out.push(r.net_mode);
+    out.push(r.net_shape_ns);
+    put_u32(out, r.shape_present);
+    put_u32(out, r.interface_count);
+    out.push(u8::from(r.loopback_only));
+    out.push(r.established_tcp);
+    out.push(r.stdin_kind);
+    put_u64(out, r.stdin_pipe_inode);
+    out.push(r.stdout_kind);
+    put_u64(out, r.stdout_pipe_inode);
+    out.push(r.stderr_kind);
+    put_u64(out, r.stderr_pipe_inode);
+    out.push(u8::from(r.tty));
+    put_u32(out, r.sec_present);
+    out.push(r.file_locks);
+    out.push(u8::from(r.privileged));
+    out.push(r.dest_init);
+    out.push(u8::from(r.has_bind_mount));
+    out.push(u8::from(r.has_volume));
+    out.push(u8::from(r.has_device));
+    out.push(u8::from(r.has_init_resource));
+    out.push(u8::from(r.has_tty_resource));
+    put_limits(out, &r.limits);
+    // File inventory as StrList of `path␉size␉sha256hex` lines.
+    let lines: Vec<String> = r
+        .criu_files
+        .iter()
+        .map(|f| alloc::format!("{}\t{}\t{}", f.path, f.size_bytes, f.sha256_hex))
+        .collect();
+    put_u32(out, lines.len() as u32);
+    let mut raw = Vec::new();
+    StrList::put(&mut raw, &lines);
+    out.extend_from_slice(&raw[4..]);
+    put_str(out, &r.upper.path);
+    put_u64(out, r.upper.size_bytes);
+    put_str(out, &r.upper.sha256_hex);
+    for payload in &r.etc {
+        put_str(out, &payload.path);
+        put_u64(out, payload.size_bytes);
+        put_str(out, &payload.sha256_hex);
+    }
+    put_u32(out, r.layer_digests.len() as u32);
+    let mut raw = Vec::new();
+    StrList::put(&mut raw, &r.layer_digests);
+    out.extend_from_slice(&raw[4..]);
+}
+
+/// Encodes an owned [`RestorePrepareRequestOwned`] as one frame.
+pub fn encode_restore_prepare_request(
+    out: &mut Vec<u8>,
+    request: &RestorePrepareRequestOwned,
+) {
+    frame(out, kind::RESTORE_PREPARE_QUERY, |o| {
+        put_restore_prepare_request(o, request)
+    });
+}
+
+fn put_restore_prepare_report(out: &mut Vec<u8>, r: &RestorePrepareReportOwned) {
+    out.push(u8::from(r.ok));
+    put_str(out, &r.error_code);
+    out.push(r.stage);
+    put_str(out, &r.reason_code);
+    put_str(out, capped_str(&r.detail, restore_prep::MAX_DETAIL_LEN));
+    out.push(u8::from(r.degraded));
+    put_str(out, &r.attempt_id);
+    put_str(out, &r.checkpoint_id);
+    put_str(out, &r.new_container_id);
+    put_u32(out, r.criu_files_verified);
+    put_u64(out, r.staged_bytes);
+    put_str(out, &r.cgroup_name);
+    put_u64(out, r.new_stdout_pipe_inode);
+    put_u64(out, r.new_stderr_pipe_inode);
+    out.push(r.stdin_kind);
+}
+
+/// Encodes an owned [`RestorePrepareReportOwned`] as one frame.
+pub fn encode_restore_prepare_report(out: &mut Vec<u8>, report: &RestorePrepareReportOwned) {
+    frame(out, kind::RESTORE_PREPARE_REPORT, |o| {
+        put_restore_prepare_report(o, report)
+    });
+}
+
+fn put_restore_prepare_discard_report(
+    out: &mut Vec<u8>,
+    r: &RestorePrepareDiscardReportOwned,
+) {
+    out.push(u8::from(r.ok));
+    put_str(out, &r.error_code);
+    put_str(out, capped_str(&r.detail, restore_prep::MAX_DETAIL_LEN));
+    out.push(u8::from(r.degraded));
+    put_str(out, &r.attempt_id);
+}
+
+/// Encodes an owned [`RestorePrepareDiscardReportOwned`] as one frame.
+pub fn encode_restore_prepare_discard_report(
+    out: &mut Vec<u8>,
+    report: &RestorePrepareDiscardReportOwned,
+) {
+    frame(out, kind::RESTORE_PREPARE_DISCARD_REPORT, |o| {
+        put_restore_prepare_discard_report(o, report)
     });
 }
 
@@ -2494,6 +3082,22 @@ impl Msg<'_> {
             }
             Msg::CheckpointDiscard { checkpoint_id } => {
                 frame(out, kind::CHECKPOINT_DISCARD, |o| put_str(o, checkpoint_id))
+            }
+            Msg::RestorePrepareQuery(r) => frame(out, kind::RESTORE_PREPARE_QUERY, |o| {
+                put_restore_prepare_request(o, &r.to_owned())
+            }),
+            Msg::RestorePrepareReport(r) => {
+                frame(out, kind::RESTORE_PREPARE_REPORT, |o| {
+                    put_restore_prepare_report(o, &r.to_owned())
+                })
+            }
+            Msg::RestorePrepareDiscard { attempt_id } => {
+                frame(out, kind::RESTORE_PREPARE_DISCARD, |o| put_str(o, attempt_id))
+            }
+            Msg::RestorePrepareDiscardReport(r) => {
+                frame(out, kind::RESTORE_PREPARE_DISCARD_REPORT, |o| {
+                    put_restore_prepare_discard_report(o, &r.to_owned())
+                })
             }
             Msg::StartExec { id } => frame(out, kind::START_EXEC, |o| put_str(o, id)),
             Msg::Listening(lines) => frame(out, kind::LISTENING, |o| {
@@ -2987,6 +3591,10 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
             if established_tcp > checkpoint_tcp::ABSENT_PROVEN {
                 return Err(DecodeError::Truncated);
             }
+            let lock_absence = r.u8()?;
+            if lock_absence > checkpoint_lock::ABSENT_PROVEN {
+                return Err(DecodeError::Truncated);
+            }
             Msg::CheckpointCaptureReport(CheckpointCaptureReport {
                 state,
                 resumed,
@@ -3023,6 +3631,7 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
                 net_interface_count,
                 net_loopback_only,
                 established_tcp,
+                lock_absence,
             })
         }
         kind::CHECKPOINT_FILE_QUERY => Msg::CheckpointFileQuery {
@@ -3041,6 +3650,218 @@ pub fn decode(frame: &[u8]) -> Result<Msg<'_>, DecodeError> {
         kind::CHECKPOINT_DISCARD => Msg::CheckpointDiscard {
             checkpoint_id: r.str()?,
         },
+        kind::RESTORE_PREPARE_QUERY => {
+            let checkpoint_id = r.str()?;
+            let new_container_id = r.str()?;
+            let attempt_id = r.str()?;
+            let timeout_secs = r.u32()?;
+            let registry_root = r.str()?;
+            let expected_origin_instance_id = r.str()?;
+            let manifest_origin_instance_id = r.str()?;
+            let manifest_sha256_hex = r.str()?;
+            let kernel_release = r.str()?;
+            let architecture = r.str()?;
+            let cgroup_mode = r.str()?;
+            let criu_version = r.str()?;
+            let format_version = r.u32()?;
+            let ns_pid = r.u8()?;
+            let ns_net = r.u8()?;
+            let ns_ipc = r.u8()?;
+            let net_mode = r.u8()?;
+            let net_shape_ns = r.u8()?;
+            let shape_present = r.u32()?;
+            let interface_count = r.u32()?;
+            let loopback_only = r.u8()? != 0;
+            let established_tcp = r.u8()?;
+            let stdin_kind = r.u8()?;
+            let stdin_pipe_inode = r.u64()?;
+            let stdout_kind = r.u8()?;
+            let stdout_pipe_inode = r.u64()?;
+            let stderr_kind = r.u8()?;
+            let stderr_pipe_inode = r.u64()?;
+            let tty = r.u8()? != 0;
+            let sec_present = r.u32()?;
+            let file_locks = r.u8()?;
+            let privileged = r.u8()? != 0;
+            let dest_init = r.u8()?;
+            let has_bind_mount = r.u8()? != 0;
+            let has_volume = r.u8()? != 0;
+            let has_device = r.u8()? != 0;
+            let has_init_resource = r.u8()? != 0;
+            let has_tty_resource = r.u8()? != 0;
+            let limits = read_limits(&mut r)?;
+            let criu_files = r.list()?;
+            let upper_path = r.str()?;
+            let upper_size = r.u64()?;
+            let upper_sha256_hex = r.str()?;
+            let mut etc_paths = [""; 3];
+            let mut etc_sizes = [0u64; 3];
+            let mut etc_sha256_hex = [""; 3];
+            for i in 0..3 {
+                etc_paths[i] = r.str()?;
+                etc_sizes[i] = r.u64()?;
+                etc_sha256_hex[i] = r.str()?;
+            }
+            let layer_digests = r.list()?;
+            // Bounds: every string bounded, codes in range, hashes
+            // well-formed, inventories within their caps.
+            let ids_ok = checkpoint_id.len() <= restore_prep::MAX_ID_LEN
+                && new_container_id.len() <= restore_prep::MAX_ID_LEN
+                && attempt_id.len() <= restore_prep::MAX_ID_LEN
+                && registry_root.len() <= restore_prep::MAX_REGISTRY_ROOT_LEN
+                && expected_origin_instance_id.len() <= restore_prep::MAX_ID_LEN
+                && manifest_origin_instance_id.len() <= restore_prep::MAX_ID_LEN
+                && kernel_release.len() <= 128
+                && architecture.len() <= 32
+                && cgroup_mode.len() <= 16
+                && criu_version.len() <= 32
+                && upper_path.len() <= restore_prep::MAX_PATH_LEN
+                && etc_paths.iter().all(|p| p.len() <= restore_prep::MAX_PATH_LEN);
+            let hashes_ok = is_sha256_hex(manifest_sha256_hex)
+                && is_sha256_hex(upper_sha256_hex)
+                && etc_sha256_hex.iter().all(|h| is_sha256_hex(h));
+            let codes_ok = ns_pid <= restore_prep::NS_UNKNOWN
+                && ns_net <= restore_prep::NS_UNKNOWN
+                && ns_ipc <= restore_prep::NS_UNKNOWN
+                && net_shape_ns <= restore_prep::NS_UNKNOWN
+                && net_mode <= restore_prep::NET_OTHER
+                && established_tcp <= checkpoint_tcp::ABSENT_PROVEN
+                && stdin_kind <= restore_prep::STREAM_UNSUPPORTED
+                && stdout_kind <= restore_prep::STREAM_UNSUPPORTED
+                && stderr_kind <= restore_prep::STREAM_UNSUPPORTED
+                && file_locks <= checkpoint_lock::ABSENT_PROVEN
+                && dest_init <= restore_prep::INIT_TRUE
+                && shape_present & !(restore_prep::SHAPE_INTERFACE_COUNT
+                    | restore_prep::SHAPE_LOOPBACK_ONLY) == 0
+                && sec_present & !checkpoint_sec::ALL == 0;
+            let files_ok = criu_files.count as usize <= restore_prep::MAX_FILES
+                && criu_files
+                    .iter()
+                    .all(|line| line.len() <= 640 && parse_prepare_file_line(line).is_some());
+            let layers_ok = layer_digests.count as usize <= restore_prep::MAX_LAYERS
+                && layer_digests.iter().all(|d| !d.is_empty() && d.len() <= 128);
+            if !ids_ok || !hashes_ok || !codes_ok || !files_ok || !layers_ok {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::RestorePrepareQuery(RestorePrepareRequest {
+                checkpoint_id,
+                new_container_id,
+                attempt_id,
+                timeout_secs,
+                registry_root,
+                expected_origin_instance_id,
+                manifest_origin_instance_id,
+                manifest_sha256_hex,
+                kernel_release,
+                architecture,
+                cgroup_mode,
+                criu_version,
+                format_version,
+                ns_pid,
+                ns_net,
+                ns_ipc,
+                net_mode,
+                net_shape_ns,
+                shape_present,
+                interface_count,
+                loopback_only,
+                established_tcp,
+                stdin_kind,
+                stdin_pipe_inode,
+                stdout_kind,
+                stdout_pipe_inode,
+                stderr_kind,
+                stderr_pipe_inode,
+                tty,
+                sec_present,
+                file_locks,
+                privileged,
+                dest_init,
+                has_bind_mount,
+                has_volume,
+                has_device,
+                has_init_resource,
+                has_tty_resource,
+                limits,
+                criu_files,
+                upper_path,
+                upper_size,
+                upper_sha256_hex,
+                etc_paths,
+                etc_sizes,
+                etc_sha256_hex,
+                layer_digests,
+            })
+        }
+        kind::RESTORE_PREPARE_REPORT => {
+            let ok = r.u8()? != 0;
+            let error_code = r.str()?;
+            let stage = r.u8()?;
+            let reason_code = r.str()?;
+            let detail = r.str()?;
+            let degraded = r.u8()? != 0;
+            let attempt_id = r.str()?;
+            let checkpoint_id = r.str()?;
+            let new_container_id = r.str()?;
+            let criu_files_verified = r.u32()?;
+            let staged_bytes = r.u64()?;
+            let cgroup_name = r.str()?;
+            let new_stdout_pipe_inode = r.u64()?;
+            let new_stderr_pipe_inode = r.u64()?;
+            let stdin_kind = r.u8()?;
+            if stage > restore_prep::STAGE_MAX
+                || detail.len() > restore_prep::MAX_DETAIL_LEN
+                || error_code.len() > 64
+                || reason_code.len() > 64
+                || attempt_id.len() > restore_prep::MAX_ID_LEN
+                || checkpoint_id.len() > restore_prep::MAX_ID_LEN
+                || new_container_id.len() > restore_prep::MAX_ID_LEN
+                || cgroup_name.len() > restore_prep::MAX_ID_LEN
+                || stdin_kind > restore_prep::STREAM_UNSUPPORTED
+            {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::RestorePrepareReport(RestorePrepareReport {
+                ok,
+                error_code,
+                stage,
+                reason_code,
+                detail,
+                degraded,
+                attempt_id,
+                checkpoint_id,
+                new_container_id,
+                criu_files_verified,
+                staged_bytes,
+                cgroup_name,
+                new_stdout_pipe_inode,
+                new_stderr_pipe_inode,
+                stdin_kind,
+            })
+        }
+        kind::RESTORE_PREPARE_DISCARD => Msg::RestorePrepareDiscard {
+            attempt_id: r.str()?,
+        },
+        kind::RESTORE_PREPARE_DISCARD_REPORT => {
+            let ok = r.u8()? != 0;
+            let error_code = r.str()?;
+            let detail = r.str()?;
+            let degraded = r.u8()? != 0;
+            let attempt_id = r.str()?;
+            if detail.len() > restore_prep::MAX_DETAIL_LEN
+                || error_code.len() > 64
+                || attempt_id.len() > restore_prep::MAX_ID_LEN
+            {
+                return Err(DecodeError::Truncated);
+            }
+            Msg::RestorePrepareDiscardReport(RestorePrepareDiscardReport {
+                ok,
+                error_code,
+                detail,
+                degraded,
+                attempt_id,
+            })
+        }
         kind::START_EXEC => Msg::StartExec { id: r.str()? },
         kind::NET_ATTACH => Msg::NetAttach {
             id: r.str()?,
@@ -3207,9 +4028,11 @@ mod tests {
         let mut buf = Vec::new();
         encode_criu_probe_report(&mut buf, &bad);
         assert_eq!(decode(&buf), Err(DecodeError::Truncated));
-        // Protocol 18 is current (checkpoint stopped-window facts): a pre-probe agent is refused at
-        // the handshake, and its unknown kinds never reach a caller.
-        assert_eq!(PROTOCOL, 18);
+        // Protocol 19 is current (restore preparation + lock fact): a
+        // pre-19 agent is refused at the handshake, and its unknown
+        // kinds never reach a caller.
+        assert_eq!(PROTOCOL, 19);
+        assert!(check_protocol(18).is_err());
         assert!(check_protocol(17).is_err());
         assert!(check_protocol(16).is_err());
         assert!(check_protocol(15).is_err());
@@ -3286,6 +4109,7 @@ mod tests {
             net_interface_count: Some(1),
             net_loopback_only: Some(true),
             established_tcp: checkpoint_tcp::ABSENT_PROVEN,
+            lock_absence: checkpoint_lock::ABSENT_PROVEN,
         };
         let mut buf = Vec::new();
         encode_checkpoint_capture_report(&mut buf, &capture);
@@ -3337,6 +4161,208 @@ mod tests {
             panic!("expected facts report, got {decoded:?}");
         };
         assert!(r.detail.len() <= 512);
+    }
+
+    #[test]
+    fn restore_prepare_round_trips_and_bounds() {
+        let hash = "a".repeat(64);
+        let request = RestorePrepareRequestOwned {
+            checkpoint_id: "ckpt-1".into(),
+            new_container_id: "new-1".into(),
+            attempt_id: "attempt-1".into(),
+            timeout_secs: 120,
+            registry_root: "/var/lib/kiri/checkpoints".into(),
+            expected_origin_instance_id: "inst-1".into(),
+            manifest_origin_instance_id: "inst-1".into(),
+            manifest_sha256_hex: hash.clone(),
+            kernel_release: "6.8.0-test".into(),
+            architecture: "x86_64".into(),
+            cgroup_mode: "v2".into(),
+            criu_version: "4.3.1".into(),
+            format_version: 2,
+            ns_pid: restore_prep::NS_OWN,
+            ns_net: restore_prep::NS_OWN,
+            ns_ipc: restore_prep::NS_OWN,
+            net_mode: restore_prep::NET_NONE,
+            net_shape_ns: restore_prep::NS_OWN,
+            shape_present: restore_prep::SHAPE_INTERFACE_COUNT
+                | restore_prep::SHAPE_LOOPBACK_ONLY,
+            interface_count: 1,
+            loopback_only: true,
+            established_tcp: checkpoint_tcp::ABSENT_PROVEN,
+            stdin_kind: restore_prep::STREAM_DEV_NULL,
+            stdin_pipe_inode: 0,
+            stdout_kind: restore_prep::STREAM_PIPE,
+            stdout_pipe_inode: 31_277,
+            stderr_kind: restore_prep::STREAM_PIPE,
+            stderr_pipe_inode: 31_278,
+            tty: false,
+            sec_present: checkpoint_sec::ALL,
+            file_locks: checkpoint_lock::ABSENT_PROVEN,
+            privileged: false,
+            dest_init: restore_prep::INIT_ABSENT,
+            has_bind_mount: false,
+            has_volume: false,
+            has_device: false,
+            has_init_resource: false,
+            has_tty_resource: false,
+            limits: Limits::default(),
+            criu_files: vec![RestorePrepareFileOwned {
+                path: "criu/core-1.img".into(),
+                size_bytes: 200,
+                sha256_hex: hash.clone(),
+            }],
+            upper: RestorePreparePayloadOwned {
+                path: "rootfs/upper.tar".into(),
+                size_bytes: 1_234,
+                sha256_hex: hash.clone(),
+            },
+            etc: [
+                RestorePreparePayloadOwned {
+                    path: "external/etc-hostname".into(),
+                    size_bytes: 3,
+                    sha256_hex: hash.clone(),
+                },
+                RestorePreparePayloadOwned {
+                    path: "external/etc-hosts".into(),
+                    size_bytes: 4,
+                    sha256_hex: hash.clone(),
+                },
+                RestorePreparePayloadOwned {
+                    path: "external/etc-resolv.conf".into(),
+                    size_bytes: 5,
+                    sha256_hex: hash.clone(),
+                },
+            ],
+            layer_digests: vec![format!("sha256:{}", "b".repeat(64))],
+        };
+        let mut buf = Vec::new();
+        encode_restore_prepare_request(&mut buf, &request);
+        assert!(buf.len() <= MAX_FRAME);
+        let Msg::RestorePrepareQuery(r) = decode(&buf).unwrap() else {
+            panic!("expected prepare query");
+        };
+        assert_eq!(r.to_owned(), request);
+        // Msg::encode round-trips the borrowed form too.
+        round(Msg::RestorePrepareQuery(RestorePrepareRequest {
+            checkpoint_id: "ckpt-1",
+            new_container_id: "new-1",
+            attempt_id: "attempt-1",
+            timeout_secs: 1,
+            registry_root: "",
+            expected_origin_instance_id: "i",
+            manifest_origin_instance_id: "i",
+            manifest_sha256_hex: &"a".repeat(64),
+            kernel_release: "k",
+            architecture: "x86_64",
+            cgroup_mode: "v2",
+            criu_version: "4.3.1",
+            format_version: 2,
+            ns_pid: 0,
+            ns_net: 0,
+            ns_ipc: 0,
+            net_mode: 0,
+            net_shape_ns: 0,
+            shape_present: 0,
+            interface_count: 0,
+            loopback_only: false,
+            established_tcp: 0,
+            stdin_kind: 0,
+            stdin_pipe_inode: 0,
+            stdout_kind: 1,
+            stdout_pipe_inode: 9,
+            stderr_kind: 1,
+            stderr_pipe_inode: 10,
+            tty: false,
+            sec_present: 0,
+            file_locks: 0,
+            privileged: false,
+            dest_init: 0,
+            has_bind_mount: false,
+            has_volume: false,
+            has_device: false,
+            has_init_resource: false,
+            has_tty_resource: false,
+            limits: Limits::default(),
+            criu_files: StrList::default(),
+            upper_path: "rootfs/upper.tar",
+            upper_size: 1,
+            upper_sha256_hex: &"a".repeat(64),
+            etc_paths: ["external/a", "external/b", "external/c"],
+            etc_sizes: [1, 1, 1],
+            etc_sha256_hex: [&"a".repeat(64), &"a".repeat(64), &"a".repeat(64)],
+            layer_digests: StrList::default(),
+        }));
+
+        let report = RestorePrepareReportOwned {
+            ok: true,
+            error_code: String::new(),
+            stage: restore_prep::STAGE_NONE,
+            reason_code: String::new(),
+            detail: "prepared".into(),
+            degraded: false,
+            attempt_id: "attempt-1".into(),
+            checkpoint_id: "ckpt-1".into(),
+            new_container_id: "new-1".into(),
+            criu_files_verified: 1,
+            staged_bytes: 1_434,
+            cgroup_name: "restore-attempt-1".into(),
+            new_stdout_pipe_inode: 99,
+            new_stderr_pipe_inode: 100,
+            stdin_kind: restore_prep::STREAM_DEV_NULL,
+        };
+        let mut buf = Vec::new();
+        encode_restore_prepare_report(&mut buf, &report);
+        let Msg::RestorePrepareReport(r) = decode(&buf).unwrap() else {
+            panic!("expected prepare report");
+        };
+        assert_eq!(r.to_owned(), report);
+
+        round(Msg::RestorePrepareDiscard {
+            attempt_id: "attempt-1",
+        });
+        let discard = RestorePrepareDiscardReportOwned {
+            ok: false,
+            error_code: restore_prep::ERR_PREPARATION_FAILED.into(),
+            detail: "cgroup not empty".into(),
+            degraded: true,
+            attempt_id: "attempt-1".into(),
+        };
+        let mut buf = Vec::new();
+        encode_restore_prepare_discard_report(&mut buf, &discard);
+        let Msg::RestorePrepareDiscardReport(r) = decode(&buf).unwrap() else {
+            panic!("expected discard report");
+        };
+        assert_eq!(r.to_owned(), discard);
+
+        // Bounds: excess files, malformed hashes and bad codes are
+        // refused at decode.
+        let mut bad = request.clone();
+        bad.criu_files = (0..(restore_prep::MAX_FILES + 1))
+            .map(|_| RestorePrepareFileOwned {
+                path: "criu/x.img".into(),
+                size_bytes: 1,
+                sha256_hex: hash.clone(),
+            })
+            .collect();
+        let mut buf = Vec::new();
+        encode_restore_prepare_request(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        let mut bad = request.clone();
+        bad.manifest_sha256_hex = "zz".into();
+        let mut buf = Vec::new();
+        encode_restore_prepare_request(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        let mut bad = request.clone();
+        bad.file_locks = 99;
+        let mut buf = Vec::new();
+        encode_restore_prepare_request(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
+        let mut bad = request.clone();
+        bad.sec_present = u32::MAX;
+        let mut buf = Vec::new();
+        encode_restore_prepare_request(&mut buf, &bad);
+        assert_eq!(decode(&buf), Err(DecodeError::Truncated));
     }
 
     #[test]

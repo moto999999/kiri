@@ -1192,6 +1192,7 @@ pub fn capture<R: ProbeRunner>(
             net_interface_count: None,
             net_loopback_only: None,
             established_tcp: kiri_proto::checkpoint_tcp::UNKNOWN,
+            lock_absence: kiri_proto::checkpoint_lock::UNKNOWN,
     };
     let fail = |report: &mut CheckpointCaptureReportOwned, state: u8, detail: String| {
         report.state = state;
