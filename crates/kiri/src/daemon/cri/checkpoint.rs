@@ -693,6 +693,16 @@ pub enum SeccompMode {
 /// state is restore-ineligible; no field here cryptographically
 /// authenticates CRIU-restored credentials (a future restore verifies
 /// restored creds against these recorded facts and kills on mismatch).
+///
+/// LSM label semantics (explicit, M2.19 §3.3): `Some("")` means
+/// *proven none* for that LSM — either the LSM was active and the
+/// process was proven unconfined under it, or the LSM was proven not
+/// enabled on the capture host via the kernel's active-LSM list
+/// (`/sys/kernel/security/lsm`). `None` always means unknown
+/// (activity unproven, or active but label unreadable/unattributable).
+/// Existing v2 artifacts are unaffected: a pre-M2.19 `Some("")` was
+/// already only ever emitted for proven-unconfined, and `None`
+/// artifacts remain restore-ineligible exactly as before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecurityContext {

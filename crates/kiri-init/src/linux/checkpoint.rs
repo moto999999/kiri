@@ -534,11 +534,247 @@ fn tcp_established_in(text: &str) -> Option<bool> {
 /// Bounded read of a proc file (dev-provided sizes); errors are the
 /// caller's "unknown", never an empty-string fact.
 fn read_bounded(path: &str, max: usize) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    read_bounded_classified(path, max).ok()
+}
+
+/// Bounded read preserving the I/O error kind: some callers must
+/// distinguish "genuinely absent" (`ENOENT`) from permission/other
+/// failures — an absent IPv6 table is evidence, a permission error
+/// is not (M2.19 §3.2). Oversize/invalid UTF-8 is `InvalidData`.
+fn read_bounded_classified(path: &str, max: usize) -> Result<String, std::io::Error> {
+    let bytes = fs::read(path)?;
     if bytes.len() > max {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "proc file exceeds bound",
+        ));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
+}
+
+/// One address family's established-TCP verdict in a netns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TcpFamily {
+    /// Table read and parsed; no established socket.
+    NoneEstablished,
+    /// Table read and parsed; an established (state `01`) socket exists.
+    Established,
+    /// The family's table cannot prove absence (unreadable, oversize,
+    /// malformed, or — for IPv4 — missing): fail closed.
+    Unknown,
+    /// IPv6 is genuinely unavailable in this netns: the tcp6 table is
+    /// absent (`ENOENT`) *and* `if_inet6` is absent (`ENOENT`), which
+    /// the kernel only produces when the IPv6 stack itself is not
+    /// present for the namespace (no IPv6 sockets can exist). Distinct
+    /// from a readable empty table and from every error case.
+    Unavailable,
+}
+
+/// Classifies one family's table read through the injected seam.
+fn tcp_family(
+    table: Result<String, std::io::Error>,
+    unavailable_proven: bool,
+) -> TcpFamily {
+    match table {
+        Ok(text) => match tcp_established_in(&text) {
+            Some(true) => TcpFamily::Established,
+            Some(false) => TcpFamily::NoneEstablished,
+            None => TcpFamily::Unknown,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && unavailable_proven => {
+            TcpFamily::Unavailable
+        }
+        Err(_) => TcpFamily::Unknown,
+    }
+}
+
+/// Established-TCP tri-state (`checkpoint_tcp` code) for a netns,
+/// through the injected reader `read(path) -> Result<String, io::Error>`
+/// (paths are the three `/proc/<pid>/net/...` names). Rules (M2.19
+/// §3.2): any parsed established socket proves `Present` (dominates);
+/// both families proven none-established — where IPv6 *unavailable*
+/// (tcp6 `ENOENT` + if_inet6 `ENOENT`) counts as proven none — is
+/// `AbsentProven`; every other combination (permission errors, I/O
+/// errors, oversize, malformed headers, tcp6 `ENOENT` while if_inet6
+/// exists, missing IPv4 table) stays `Unknown`. A missing/empty
+/// table is never silently `AbsentProven` without the corroborating
+/// `if_inet6` absence.
+fn established_tcp_state(
+    read: &dyn Fn(&str) -> Result<String, std::io::Error>,
+) -> u8 {
+    let v4 = tcp_family(read("tcp"), false);
+    let v6_table = read("tcp6");
+    let v6_unavailable = matches!(&v6_table, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        && matches!(read("if_inet6"), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    let v6 = tcp_family(v6_table, v6_unavailable);
+    let proven_none = |f: TcpFamily| {
+        matches!(f, TcpFamily::NoneEstablished | TcpFamily::Unavailable)
+    };
+    if v4 == TcpFamily::Established || v6 == TcpFamily::Established {
+        kiri_proto::checkpoint_tcp::PRESENT
+    } else if proven_none(v4) && proven_none(v6) {
+        kiri_proto::checkpoint_tcp::ABSENT_PROVEN
+    } else {
+        kiri_proto::checkpoint_tcp::UNKNOWN
+    }
+}
+
+/// One LSM label's applicability state (M2.19 §3.3), before mapping
+/// to the v2 schema's `Option<String>` (`Label`/`NotEnabled` →
+/// `Some(..)`, `Unknown` → `None`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LsmLabel {
+    /// LSM active and its label read (`""` = proven unconfined).
+    Label(String),
+    /// LSM not active on this host, proven via the kernel's active-LSM
+    /// list (`/sys/kernel/security/lsm`): no label exists to read.
+    NotEnabled,
+    /// Active (or activity unknown) but the label could not be read
+    /// or attributed: fail closed.
+    Unknown,
+}
+
+/// Parses `/sys/kernel/security/lsm` content (comma-separated active
+/// LSM names) into a set. `None` when malformed (empty tokens,
+/// characters outside `[a-z0-9_]`): a malformed list proves nothing
+/// about which LSMs are active. An empty (all-whitespace) list is a
+/// proven empty set — the kernel lists no LSMs when none are active.
+fn parse_active_lsms(text: &str) -> Option<std::collections::HashSet<String>> {
+    let mut set = std::collections::HashSet::new();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(set);
+    }
+    for token in trimmed.split(',') {
+        let token = token.trim();
+        if token.is_empty()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return None;
+        }
+        set.insert(token.to_string());
+    }
+    Some(set)
+}
+
+/// Whether a label string is SELinux-context-shaped
+/// (`user:role:type[:level...]`, no spaces, context charset). Used
+/// only to attribute the shared `attr/current` value when *both*
+/// AppArmor and SELinux are active; single-LSM hosts need no shape
+/// heuristic (the active list names the only candidate).
+fn is_selinux_shaped(label: &str) -> bool {
+    if label.contains(' ') || label.matches(':').count() < 2 {
+        return false;
+    }
+    let parts: Vec<&str> = label.split(':').collect();
+    parts.iter().all(|p| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b',' | b':'))
+    })
+}
+
+/// Cleans one raw label: strips the trailing NUL/whitespace `attr`
+/// files carry. Returns `None` for an interior NUL/control byte or
+/// an overlong label (malformed — never a guessed label).
+fn clean_label(raw: &str) -> Option<String> {
+    let cleaned = raw.trim_end_matches('\0').trim_end();
+    if cleaned.len() > 512
+        || cleaned
+            .bytes()
+            .any(|b| b == 0 || (b < 0x20 && b != b'\t'))
+    {
         return None;
     }
-    String::from_utf8(bytes).ok()
+    Some(cleaned.to_string())
+}
+
+/// Attributes per-LSM labels for the root process (M2.19 §3.3).
+/// `active` is the parsed `/sys/kernel/security/lsm` list (`None` =
+/// unreadable/malformed: both labels stay unknown). `read_attr(name)`
+/// reads one attr file by short name (`"current"`, `"apparmor/current"`,
+/// `"selinux/current"`) for the process and returns its raw content
+/// or the classified I/O error. Resolution per LSM:
+///
+/// * not in the active list → [`LsmLabel::NotEnabled`] (proven);
+/// * a per-LSM attr file exists → its label (empty = proven
+///   unconfined for that LSM);
+/// * otherwise the shared `attr/current`: attributed to the sole
+///   active candidate when exactly one of AppArmor/SELinux is
+///   active; when both are active, attributed by SELinux shape
+///   (the other LSM stays unknown — one shared file cannot prove
+///   two labels), and an empty shared file proves neither;
+/// * any read error (other than a missing per-LSM file, which falls
+///   back) or malformed label → [`LsmLabel::Unknown`].
+fn attribute_lsm_labels(
+    active: &Option<std::collections::HashSet<String>>,
+    read_attr: &dyn Fn(&str) -> Result<String, std::io::Error>,
+) -> (LsmLabel, LsmLabel) {
+    let Some(active) = active else {
+        return (LsmLabel::Unknown, LsmLabel::Unknown);
+    };
+    let apparmor_on = active.contains("apparmor");
+    let selinux_on = active.contains("selinux");
+    let shared_result = read_attr("current");
+    let shared_present = shared_result.is_ok();
+    let shared = shared_result.ok().and_then(|raw| clean_label(&raw));
+    let per_lsm = |name: &str, on: bool| -> LsmLabel {
+        if !on {
+            return LsmLabel::NotEnabled;
+        }
+        match read_attr(&format!("{name}/current")) {
+            Ok(raw) => return clean_label(&raw).map_or(LsmLabel::Unknown, LsmLabel::Label),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return LsmLabel::Unknown,
+        }
+        if apparmor_on && selinux_on {
+            // One shared file, two candidates: attribute by shape
+            // only; the unattributed LSM stays unknown.
+            if !shared_present {
+                return LsmLabel::Unknown;
+            }
+            let Some(label) = &shared else {
+                return LsmLabel::Unknown;
+            };
+            if label.is_empty() {
+                return LsmLabel::Unknown;
+            }
+            let selinux_shaped = is_selinux_shaped(label);
+            if (name == "selinux") == selinux_shaped {
+                LsmLabel::Label(label.clone())
+            } else {
+                LsmLabel::Unknown
+            }
+        } else {
+            // Exactly one candidate is active (this one): the shared
+            // file is its label, empty included.
+            if !shared_present {
+                return LsmLabel::Unknown;
+            }
+            shared
+                .clone()
+                .map_or(LsmLabel::Unknown, LsmLabel::Label)
+        }
+    };
+    (
+        per_lsm("apparmor", apparmor_on),
+        per_lsm("selinux", selinux_on),
+    )
+}
+
+/// Maps an attributed LSM state onto the v2/proto label option:
+/// proven label → `Some(label)`, proven not-enabled → `Some("")`
+/// (the schema defines `""` as proven-none: see `SecurityContext`),
+/// unknown → `None`.
+fn lsm_label_option(state: &LsmLabel) -> Option<String> {
+    match state {
+        LsmLabel::Label(label) => Some(label.clone()),
+        LsmLabel::NotEnabled => Some(String::new()),
+        LsmLabel::Unknown => None,
+    }
 }
 
 /// Samples the v2 runtime facts from the stopped root process: fd
@@ -590,39 +826,33 @@ fn sample_stopped_facts(root_pid: i32, expect_starttime: u64, report: &mut Check
     report.sec_no_new_privs = sec.no_new_privs;
     report.sec_seccomp_mode = sec.seccomp_mode;
     report.sec_seccomp_filters = sec.seccomp_filters;
-    // LSM label: /proc/<pid>/attr/current holds the active LSM's label.
-    // SELinux context labels contain at least two ':' separators
-    // (user:role:type); AppArmor labels do not. A read failure or an
-    // unreadable file stays unknown for both — permission errors are
-    // never reported as an empty label. An empty file means the
-    // active LSM confines nothing (known unconfined for that LSM).
-    if let Some(raw) = read_bounded(&format!("/proc/{root_pid}/attr/current"), 512) {
-        let label = raw.trim_end_matches('\0').trim_end();
-        if label.is_empty() {
-            // Known: whichever LSM is active imposed no label. We
-            // cannot attribute emptiness to a specific LSM, so both
-            // stay unknown rather than claiming a proven empty.
-        } else if label.matches(':').count() >= 2 && !label.contains(' ') {
-            report.selinux_label = Some(label.to_string());
-        } else {
-            report.apparmor_label = Some(label.to_string());
-        }
-    }
+    // LSM labels (M2.19 §3.3): the active-LSM list from
+    // /sys/kernel/security/lsm is authoritative for *which* LSMs can
+    // label this process; each label is then read from the process's
+    // attr files and attributed per `attribute_lsm_labels`. An LSM
+    // proven not enabled maps to Some("") (proven-none); an active
+    // LSM whose label is unreadable or unattributable stays None.
+    let active_lsms = read_bounded_classified("/sys/kernel/security/lsm", 512)
+        .ok()
+        .and_then(|text| parse_active_lsms(&text));
+    let (apparmor, selinux) = attribute_lsm_labels(&active_lsms, &|name: &str| {
+        read_bounded_classified(&format!("/proc/{root_pid}/attr/{name}"), 512)
+    });
+    report.apparmor_label = lsm_label_option(&apparmor);
+    report.selinux_label = lsm_label_option(&selinux);
     // Network shape from the root's namespace tables.
     if let Some(text) = read_bounded(&format!("/proc/{root_pid}/net/dev"), 64 * 1024) {
         let (count, loopback_only) = parse_net_dev(&text);
         report.net_interface_count = count;
         report.net_loopback_only = loopback_only;
     }
-    let tcp4 = read_bounded(&format!("/proc/{root_pid}/net/tcp"), 1024 * 1024)
-        .and_then(|t| tcp_established_in(&t));
-    let tcp6 = read_bounded(&format!("/proc/{root_pid}/net/tcp6"), 1024 * 1024)
-        .and_then(|t| tcp_established_in(&t));
-    report.established_tcp = match (tcp4, tcp6) {
-        (Some(true), _) | (_, Some(true)) => kiri_proto::checkpoint_tcp::PRESENT,
-        (Some(false), Some(false)) => kiri_proto::checkpoint_tcp::ABSENT_PROVEN,
-        _ => kiri_proto::checkpoint_tcp::UNKNOWN,
-    };
+    // Established TCP (M2.19 §3.2): family-classified reads distinguish
+    // a parsed empty table, a genuinely unavailable IPv6 stack
+    // (tcp6 + if_inet6 both ENOENT), and every error/malformed case,
+    // which stays UNKNOWN.
+    report.established_tcp = established_tcp_state(&|name: &str| {
+        read_bounded_classified(&format!("/proc/{root_pid}/net/{name}"), 1024 * 1024)
+    });
     // Post-sample identity re-verification: if the process changed
     // under us (impossible while stopped, checked anyway), every
     // sampled fact is discarded back to unknown.
@@ -2425,5 +2655,143 @@ mod tests {
         let tcp_est = "  sl  local_address rem_address   st\n   0: 0100007F:9C40 0100007F:1F90 01 00000000:00000000\n";
         assert_eq!(tcp_established_in(tcp_est), Some(true));
         assert_eq!(tcp_established_in("garbage\n"), None);
+    }
+
+    #[test]
+    fn established_tcp_state_distinguishes_every_family_state() {
+        use std::io;
+        let header = "  sl  local_address rem_address   st\n";
+        let listening = format!("{header}   0: 00000000:0016 00000000:0000 0A\n");
+        let established = format!("{header}   0: 0100007F:9C40 0100007F:1F90 01\n");
+        // Injected reader over the three short names. Each source is
+        // (error-kind, payload); "@NF" payload encodes an error of
+        // that kind, anything else is Ok content. A fresh error is
+        // built per call (io::Error is not Clone).
+        type Src = (io::ErrorKind, String);
+        let materialize = |src: &Src| -> Result<String, io::Error> {
+            if src.1 == "@NF" {
+                Err(io::Error::from(src.0))
+            } else {
+                Ok(src.1.clone())
+            }
+        };
+        let run = |tcp: Src, tcp6: Src, inet6: Src| {
+            established_tcp_state(&move |name: &str| match name {
+                "tcp" => materialize(&tcp),
+                "tcp6" => materialize(&tcp6),
+                "if_inet6" => materialize(&inet6),
+                _ => Err(io::Error::from(io::ErrorKind::NotFound)),
+            })
+        };
+        let ok = |s: &str| (io::ErrorKind::NotFound, s.to_string());
+        let nf_src = || (io::ErrorKind::NotFound, "@NF".to_string());
+        let denied_src = || (io::ErrorKind::PermissionDenied, "@NF".to_string());
+        let absent = kiri_proto::checkpoint_tcp::ABSENT_PROVEN;
+        let present = kiri_proto::checkpoint_tcp::PRESENT;
+        let unknown = kiri_proto::checkpoint_tcp::UNKNOWN;
+        // Both tables parsed, none established -> proven absent.
+        assert_eq!(run(ok(&listening), ok(&listening), ok("")), absent);
+        // Header-only tables are parsed-empty, still proven absent.
+        assert_eq!(run(ok(header), ok(header), ok("")), absent);
+        // Established in either family proves present.
+        assert_eq!(run(ok(&established), ok(&listening), ok("")), present);
+        assert_eq!(run(ok(&listening), ok(&established), ok("")), present);
+        // Present dominates even when the other family is unreadable.
+        assert_eq!(run(ok(&established), denied_src(), ok("")), present);
+        // IPv6 genuinely unavailable: tcp6 ENOENT + if_inet6 ENOENT.
+        assert_eq!(run(ok(&listening), nf_src(), nf_src()), absent);
+        // tcp6 ENOENT while if_inet6 exists: not proof — unknown.
+        assert_eq!(run(ok(&listening), nf_src(), ok("")), unknown);
+        // tcp6 ENOENT + if_inet6 permission error: unknown.
+        assert_eq!(run(ok(&listening), nf_src(), denied_src()), unknown);
+        // Permission/I/O errors and malformed tables stay unknown.
+        assert_eq!(run(denied_src(), ok(&listening), ok("")), unknown);
+        assert_eq!(run(ok(&listening), denied_src(), ok("")), unknown);
+        assert_eq!(run(ok("garbage\n"), ok(&listening), ok("")), unknown);
+        assert_eq!(run(ok(&listening), ok("garbage\n"), ok("")), unknown);
+        // Missing IPv4 table is never unavailable-proof.
+        assert_eq!(run(nf_src(), ok(&listening), ok("")), unknown);
+        assert_eq!(run(nf_src(), nf_src(), nf_src()), unknown);
+    }
+
+    #[test]
+    fn lsm_attribution_by_active_list() {
+        use std::collections::HashSet;
+        use std::io;
+        let set = |names: &[&str]| -> Option<HashSet<String>> {
+            parse_active_lsms(&names.join(","))
+        };
+        // Files are (name, Ok-content) or (name, Err-kind-tagged ""):
+        // "@DENIED" content encodes a fresh permission error per call.
+        let reader = |files: Vec<(&'static str, &'static str)>| {
+            move |name: &str| -> Result<String, io::Error> {
+                match files.iter().find(|(n, _)| *n == name) {
+                    Some((_, content)) if *content != "@DENIED" => Ok((*content).to_string()),
+                    Some(_) => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    None => Err(io::Error::from(io::ErrorKind::NotFound)),
+                }
+            }
+        };
+        // AppArmor-only host: label read for AppArmor, SELinux proven
+        // not enabled (Some("") at the schema mapping).
+        let (aa, se) = attribute_lsm_labels(
+            &set(&["landlock", "apparmor"]),
+            &reader(vec![("current", "kiri-default (enforce)\0")]),
+        );
+        assert_eq!(aa, LsmLabel::Label("kiri-default (enforce)".into()));
+        assert_eq!(se, LsmLabel::NotEnabled);
+        assert_eq!(lsm_label_option(&se), Some(String::new()));
+        // SELinux-only host with an empty (unconfined) label.
+        let (aa, se) = attribute_lsm_labels(
+            &set(&["selinux"]),
+            &reader(vec![("current", "")]),
+        );
+        assert_eq!(aa, LsmLabel::NotEnabled);
+        assert_eq!(se, LsmLabel::Label(String::new()));
+        // No LSMs active (proven empty list): both not enabled.
+        let (aa, se) = attribute_lsm_labels(&parse_active_lsms("  \n"), &reader(vec![]));
+        assert_eq!((aa, se), (LsmLabel::NotEnabled, LsmLabel::NotEnabled));
+        // Active list unreadable/malformed: both unknown, never guessed.
+        let (aa, se) = attribute_lsm_labels(
+            &None,
+            &reader(vec![("current", "kiri-default (enforce)")]),
+        );
+        assert_eq!((aa, se), (LsmLabel::Unknown, LsmLabel::Unknown));
+        assert_eq!(parse_active_lsms("apparmor,,selinux"), None);
+        assert_eq!(parse_active_lsms("appar mor"), None);
+        assert_eq!(parse_active_lsms("APPARMOR"), None);
+        // Both active, shared file holds a SELinux context: SELinux
+        // attributed, AppArmor unknown (one file cannot prove both).
+        let ctx = "system_u:system_r:container_t:s0:c1,c2";
+        let (aa, se) = attribute_lsm_labels(
+            &set(&["apparmor", "selinux"]),
+            &reader(vec![("current", ctx)]),
+        );
+        assert_eq!(se, LsmLabel::Label(ctx.into()));
+        assert_eq!(aa, LsmLabel::Unknown);
+        // Both active, per-LSM file exists for AppArmor: it wins.
+        let (aa, se) = attribute_lsm_labels(
+            &set(&["apparmor", "selinux"]),
+            &reader(vec![
+                ("current", ctx),
+                ("apparmor/current", "prof (enforce)"),
+            ]),
+        );
+        assert_eq!(aa, LsmLabel::Label("prof (enforce)".into()));
+        assert_eq!(se, LsmLabel::Label(ctx.into()));
+        // Active AppArmor but label unreadable (permission): unknown
+        // for AppArmor only; SELinux still proven not enabled.
+        let (aa, se) = attribute_lsm_labels(
+            &set(&["apparmor"]),
+            &reader(vec![("current", "@DENIED")]),
+        );
+        assert_eq!(aa, LsmLabel::Unknown);
+        assert_eq!(se, LsmLabel::NotEnabled);
+        // Malformed label (interior NUL) stays unknown.
+        let (aa, _) = attribute_lsm_labels(
+            &set(&["apparmor"]),
+            &reader(vec![("current", "a\0b")]),
+        );
+        assert_eq!(aa, LsmLabel::Unknown);
     }
 }

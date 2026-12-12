@@ -236,6 +236,21 @@ ambient` (u64 bitmasks), `no_new_privs`, `seccomp_mode`
 (missing/malformed/permission-denied): a permission error is not an
 empty label and a missing field is not a safe default. `Some("")`
 means known-unconfined. Unknown security state is restore-ineligible.
+
+**M2.19 LSM-label semantics (clarification, no format change):**
+`apparmor_label` / `selinux_label` use three states: `Some("<label>")`
+= LSM active, label read; `Some("")` = *proven none* — the LSM was
+active and the process proven unconfined under it, **or** the LSM
+was proven not enabled on the capture host via
+`/sys/kernel/security/lsm` (the authoritative active-LSM list);
+`None` = unknown (activity unproven, or active but unreadable /
+unattributable). The empty string therefore never means "not
+looked". No existing artifact changes meaning: pre-M2.19 `Some("")`
+values were already proven-unconfined only, and `None` artifacts
+remain restore-ineligible as before. A future format version could
+distinguish unconfined from not-enabled if restore-time exact
+LSM-state equality ever requires it; v2 eligibility needs only
+proven-vs-unknown.
 Exactness policy for a future restore: restored credentials/caps must
 match the captured sets exactly (kernel-forced differences kill the
 restore; no subset relaxation is claimed as safe). No field here
