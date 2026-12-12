@@ -1095,6 +1095,36 @@ fn check_deadline(deadline: Instant, stage: u8) -> Result<(), PrepFail> {
     Ok(())
 }
 
+/// Timed staging pause for disposable-VM fault labs (M2.22 §5),
+/// compiled only with `--features restore-fault-hooks`: when
+/// `KIRI_RESTORE_FAULT_HOOK=staging:<secs>`, log a marker and sleep
+/// that long at the start of artifact staging, giving the harness a
+/// deterministic window to kill the daemon/agent mid-preparation.
+/// The sleep blocks this loop iteration by design (staging is
+/// synchronous); the marker distinguishes it from production.
+#[cfg(feature = "restore-fault-hooks")]
+fn staging_pause() {
+    if let Some(secs) = parse_staging_pause(
+        &std::env::var("KIRI_RESTORE_FAULT_HOOK").unwrap_or_default(),
+    ) {
+        eprintln!(
+            "kiri-restore-fault-hook: staging pause {}s pid={}",
+            secs.as_secs_f64(),
+            std::process::id()
+        );
+        std::thread::sleep(secs);
+    }
+}
+
+#[cfg(not(feature = "restore-fault-hooks"))]
+fn staging_pause() {}
+
+#[cfg(feature = "restore-fault-hooks")]
+fn parse_staging_pause(raw: &str) -> Option<std::time::Duration> {
+    let secs: f64 = raw.strip_prefix("staging:")?.parse().ok()?;
+    (secs >= 0.0 && secs.is_finite()).then(|| std::time::Duration::from_secs_f64(secs))
+}
+
 fn base_report(req: &RestorePrepareRequestOwned) -> RestorePrepareReportOwned {
     RestorePrepareReportOwned {
         ok: false,
@@ -1140,6 +1170,7 @@ pub fn prepare(
     let run = |tx: &mut Tx, report: &mut RestorePrepareReportOwned| -> Result<(), PrepFail> {
         // ---- VALIDATE: descriptor shape + eligibility recomputation.
         validate_descriptor(req)?;
+        staging_pause();
 
         // ---- Resolve the artifact through the trusted registry root.
         let registry_root: PathBuf = if req.registry_root.is_empty() {
@@ -2247,6 +2278,19 @@ mod tests {
         let (report, _) = run(&fx, &req, &g, &m, None);
         assert_eq!(report.error_code, restore_prep::ERR_ARTIFACT_CORRUPT, "{report:?}");
         let _ = &mut req.clone();
+    }
+
+    #[test]
+    #[cfg(feature = "restore-fault-hooks")]
+    #[test]
+    fn staging_pause_parses_only_its_own_hook_form() {
+        use std::time::Duration;
+        assert_eq!(parse_staging_pause("staging:2.5"), Some(Duration::from_secs_f64(2.5)));
+        assert_eq!(parse_staging_pause("staging:0"), Some(Duration::ZERO));
+        assert_eq!(parse_staging_pause("staging:-1"), None);
+        assert_eq!(parse_staging_pause("staging:abc"), None);
+        assert_eq!(parse_staging_pause("after-validation"), None);
+        assert_eq!(parse_staging_pause(""), None);
     }
 
     #[test]

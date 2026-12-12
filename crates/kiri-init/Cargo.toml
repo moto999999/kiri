@@ -23,5 +23,12 @@ ruzstd = "0.9"
 # Black-box watchdog process tests (socketpair/pre_exec plumbing).
 libc = "0.2"
 
+[features]
+# Timed staging pause for checkpoint-restore fault labs (M2.22), armed
+# by KIRI_RESTORE_FAULT_HOOK=staging:<secs>. Absent from ordinary
+# builds. (The restore-executor barrier pauses under KIRI_RESTORE_FAULT
+# predate this feature; see restore_exec.rs.)
+restore-fault-hooks = []
+
 [lints]
 workspace = true

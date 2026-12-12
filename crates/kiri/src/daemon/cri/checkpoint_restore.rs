@@ -494,6 +494,37 @@ fn fail_intent(
     err(code, detail.into()).with_container(id, degraded)
 }
 
+/// Deterministic transaction-boundary hook (M2.22 §5). Compiled only
+/// with `--features restore-fault-hooks` (never a release build): when
+/// `KIRI_RESTORE_FAULT_HOOK` names `point`, log an unmistakable marker
+/// and park this thread until the test harness kills the process (or
+/// `KIRI_RESTORE_FAULT_HOOK_SECS` seconds elapse, for unit tests).
+/// This is a test-harness mechanism inside the transaction thread —
+/// no HTTP route, no IPC, no production configuration can arm it in
+/// an ordinary build (the code does not exist there).
+#[cfg(feature = "restore-fault-hooks")]
+fn fault_park(point: &str) {
+    if std::env::var("KIRI_RESTORE_FAULT_HOOK").ok().as_deref() != Some(point) {
+        return;
+    }
+    eprintln!(
+        "kiri-restore-fault-hook: parked at {point} pid={}",
+        std::process::id()
+    );
+    match std::env::var("KIRI_RESTORE_FAULT_HOOK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
+        Some(secs) => std::thread::sleep(Duration::from_secs_f64(secs.max(0.0))),
+        None => loop {
+            std::thread::sleep(Duration::from_millis(10));
+        },
+    }
+}
+
+#[cfg(not(feature = "restore-fault-hooks"))]
+fn fault_park(_point: &str) {}
+
 /// Daemon-side fallback for agent/guardian loss (M2.22 §4): only
 /// when the agent link is known lost (facts/discard cannot succeed
 /// through it) and the attempt's cgroup identity was recorded at
@@ -717,6 +748,7 @@ pub fn restore_checkpoint(
         }
     }
 
+    fault_park("after-validation");
     // Identity reservation, durable before the agent is contacted.
     let _layer_pin = engine.pin_layers(m.image.layers.iter().map(|l| l.digest.as_str()));
     let intent = RestoreIntent {
@@ -762,6 +794,7 @@ pub fn restore_checkpoint(
             ),
         })?;
 
+    fault_park("after-reserved");
     if let Err(e) = engine.set_restore_phase(&id, RestorePhase::Preparing, "", 0, "", false) {
         engine.discard_restore_reservation(&id);
         return Err(RestoreError::new(
@@ -771,6 +804,7 @@ pub fn restore_checkpoint(
         ));
     }
 
+    fault_park("after-preparing");
     // Agent preparation (stages + verifies private copies under the
     // lease; M2.19 transaction, discarding itself on failure).
     let prepare_agent = PrepareAdapter(agent);
@@ -860,6 +894,7 @@ pub fn restore_checkpoint(
         ));
     }
 
+    fault_park("after-staging");
     if let Err(e) =
         engine.set_restore_phase(&id, RestorePhase::Restoring, &attempt_id, 0, "", false)
     {
@@ -877,6 +912,7 @@ pub fn restore_checkpoint(
         ));
     }
 
+    fault_park("after-restoring");
     // Agent execution: CRIU restore to adoption (M2.20). The daemon
     // publishes nothing until this commits.
     let execute_agent = ExecuteAdapter(agent);
@@ -888,14 +924,12 @@ pub fn restore_checkpoint(
                 && r.checkpoint_id == request.checkpoint_id
                 && r.root_pid > 0 =>
         {
+            fault_park("after-execute-report");
             match engine.publish_restored_container(&id, r.root_pid) {
-                Ok(()) => Ok(outcome(
-                    engine,
-                    &id,
-                    &request.checkpoint_id,
-                    false,
-                    r.degraded,
-                )),
+                Ok(()) => {
+                    fault_park("after-running-persist");
+                    Ok(outcome(engine, &id, &request.checkpoint_id, false, r.degraded))
+                }
                 Err(e) => {
                     // publish_* already reverted the in-memory record
                     // to AgentCommitted; persist that reconciliation
@@ -1686,6 +1720,30 @@ mod tests {
         let (_, intent) = f.engine.restore_by_token("token-a").unwrap();
         assert_eq!(intent.phase, RestorePhase::Degraded);
         assert!(intent.degraded);
+    }
+
+    #[cfg(feature = "restore-fault-hooks")]
+    #[test]
+    fn fault_park_only_parks_at_the_named_point() {
+        // SAFETY: env mutation is confined to this test's unique hook
+        // names; other tests' park points never match them, and the
+        // variables are removed before returning.
+        unsafe {
+            // Non-matching point: returns at once even with no SECS bound.
+            std::env::set_var("KIRI_RESTORE_FAULT_HOOK", "some-other-point");
+            std::env::remove_var("KIRI_RESTORE_FAULT_HOOK_SECS");
+            let began = std::time::Instant::now();
+            fault_park("after-validation");
+            assert!(began.elapsed() < Duration::from_secs(1));
+            // Matching point with a small bound: parks, then returns.
+            std::env::set_var("KIRI_RESTORE_FAULT_HOOK", "unit-point");
+            std::env::set_var("KIRI_RESTORE_FAULT_HOOK_SECS", "0.05");
+            let began = std::time::Instant::now();
+            fault_park("unit-point");
+            assert!(began.elapsed() >= Duration::from_millis(40), "parked for the bound");
+            std::env::remove_var("KIRI_RESTORE_FAULT_HOOK");
+            std::env::remove_var("KIRI_RESTORE_FAULT_HOOK_SECS");
+        }
     }
 
     #[test]

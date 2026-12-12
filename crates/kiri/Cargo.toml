@@ -86,6 +86,12 @@ fault-inject = ["kiri-image/fault-inject"]
 # with KIRI_BUILD_PORTS_TEST=1 on the engine) for tests/golden_run.rs. Never on in
 # a release build.
 build-test-routes = []
+# Deterministic pre-commit fault hooks for checkpoint restore (M2.22):
+# park-the-transaction points in the daemon orchestrator, armed only by
+# the KIRI_RESTORE_FAULT_HOOK environment variable in a build made with
+# this feature (disposable-VM labs). The code does not exist in ordinary
+# production builds. Never on in a release build.
+restore-fault-hooks = []
 
 [lints]
 workspace = true
