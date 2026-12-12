@@ -1,0 +1,55 @@
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Someone could be eavesdropping on you right now (man-in-the-middle attack)!
+It is also possible that a host key has just been changed.
+The fingerprint for the ED25519 key sent by the remote host is
+SHA256:54BHyoykrAh72ySlLo/JgZi/OeudRA8lyC5x343Mv/4.
+Please contact your system administrator.
+Add correct host key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts to get rid of this message.
+Offending ED25519 key in /home/juanr/Proyectos/kiri-cri/lab/1a-netns/ssh/known_hosts:7
+Password authentication is disabled to avoid man-in-the-middle attacks.
+Keyboard-interactive authentication is disabled to avoid man-in-the-middle attacks.
+=== guest env ===
+6.8.0-147-generic
+Version: 4.3.1
+Looks good.
+criu_check_rc=0
+=== stack + image ===
+=== V2 CAPTURE (--network none) ===
+container m218-none mode=none cid=4b7a81d7f386da4feee3dd303dc7f95aa98e0c7db334ec1f71a7eb748f8c2a5d host_pid=13982 starttime=5867 upper=/var/lib/kiri/containers/4b7a81d7f386da4feee3dd303dc7f95aa98e0c7db334ec1f71a7eb748f8c2a5d/upper
+13962 /opt/m218/bin/kiri-init
+M218: original fds before capture: fd0=/dev/null fd1=pipe:[29163] fd2=pipe:[29164] pid=13982
+M218: pre: counter=20 state.txt=20
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1458 filtered out; finished in 0.13s
+
+M218: post: counter=36 state=36 root_state=S
+V2_NONE_OK ckpt= ckpt-a4dba097781468d798b6 criu_files= 36 file_locks= unknown seccomp= filter tcp= unknown reasons= ['established_tcp_unknown', 'file_locks_unknown', 'incomplete_security_facts']
+=== CORRUPTION DETECTION (published CRIU image) ===
+CORRUPT_DETECTED criu/cgroup.img
+=== BRIDGED CAPTURE (G12 regression) ===
+container m218-bridge mode=bridge cid=7ed4baa90097b6b2d5bc98987b9569e8e052c3d402e033dfbd58e3919e8ab32b host_pid=14092 starttime=6593 upper=/var/lib/kiri/containers/7ed4baa90097b6b2d5bc98987b9569e8e052c3d402e033dfbd58e3919e8ab32b/upper
+13962 /opt/m218/bin/kiri-init
+
+running 1 test
+CKPT_OK
+test daemon::cri::server::tests::checkpoint_container_vm_client ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1458 filtered out; finished in 0.13s
+
+BRIDGED_INELIGIBLE_OK reasons= ['unsupported_network_mode', 'unknown_network_shape', 'established_tcp_unknown', 'file_locks_unknown', 'incomplete_security_facts']
+=== WATCHDOG REGRESSION (agent SIGKILL during stopped window) ===
+/tmp/m218/scripts/guest-02-run218.sh: line 29: 13901 Killed                  env KIRI_SOCKET="$SOCK" KIRI_DATA_DIR=/var/lib/kiri HOME=/var/lib/kiri-lab-home nohup /opt/m218/bin/kiri daemon >> /var/log/kiri-m218-daemon.log 2>&1
+container m218-kill mode=none cid=f5a4c23d8e56add41ee5c16cd92660ebb3928eeb4023cd2efa7c5f997cc8c5c1 host_pid=14240 starttime=7222 upper=/var/lib/kiri/containers/f5a4c23d8e56add41ee5c16cd92660ebb3928eeb4023cd2efa7c5f997cc8c5c1/upper
+14226 /opt/m218/bin/kiri-init
+M218: kill window=criu-running watchdog=14276 root_state=t
+M218: SIGKILL agent 14226; verifying watchdog recovery
+WATCHDOG_REGRESSION_OK pre=16 post=56
+=== RESULT fail=0 ===
+RESULT_OK

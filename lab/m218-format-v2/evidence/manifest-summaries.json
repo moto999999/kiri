@@ -1,0 +1,196 @@
+{
+ "bridged": {
+  "apparmor_label": "kiri-default (enforce)",
+  "checkpoint_id": "ckpt-652307da1cc9a56c1298",
+  "criu_file_count": 36,
+  "criu_files_sha256": {
+   "criu/cgroup.img": "1ae649939de68750aa7dce9287a12861f2d7abd90c84283132ae10362a5bc5ce",
+   "criu/core-1.img": "551369eeff2483f6520abdc9d7c48cc0b7bdff08936cb7496e73f55341e49f89",
+   "criu/core-2.img": "b58e5ae984bb4b0d684730c7adec3d271798f07741f130faf0da6dd854692c95",
+   "criu/fdinfo-2.img": "485b2eeba08efe67223e34eb47e3de73a3d57b07071838b0c02c8623a4000308",
+   "criu/fdinfo-3.img": "485b2eeba08efe67223e34eb47e3de73a3d57b07071838b0c02c8623a4000308",
+   "criu/files.img": "b9e08f4eb23ead7dd29bf391138ea7d28d43bf3749bdbba4c9c48c16298be074",
+   "criu/fs-1.img": "d1bf53ec82aa2bfd1483187f10c20505637db5c9d04de8c064e4ceea36ad83e5",
+   "criu/fs-2.img": "5944b6b2efea3c4b3ad57992eda7cb901cf93748a5e1cf84660d394bed15503f",
+   "criu/ids-1.img": "74dfd6c53abb0d632082248997259135ce24183cab4c81f3bfcc9d711f95692d",
+   "criu/ids-2.img": "83f4830825b89ec07f62e7fff9fa3e915f565500761fee428d69a9840e738340",
+   "criu/ifaddr-10.img": "02973ddc84658e5395d9367d44720ae4bbec7e7d76c3db205a767e3f018b4d8a",
+   "criu/inventory.img": "3170623e309482111f04375341a0041efb1b19e6fd9f168c77d10cc61dccdfca",
+   "criu/ip6tables-10.img": "ad7303844fdaf14c5789c67b7e0bcb9b1b3e060f611a489a2460bda08c3a1690",
+   "criu/ipcns-var-11.img": "2c6811e94d6ee6661be7bbfbc5ba6fd86325e32599233fb8fe872e79b4047e22",
+   "criu/iptables-10.img": "d10c32165361a517ab5ef711fb96da2927e9e2d14b3ce80d5ad18a290268570f",
+   "criu/mm-1.img": "be92ec14b97518dd64ce9418b286f4290029a13e3694745022924fd690534ee9",
+   "criu/mm-2.img": "be92ec14b97518dd64ce9418b286f4290029a13e3694745022924fd690534ee9",
+   "criu/mountpoints-13.img": "efa301a2be8555baa8d8e1f59b8f4b7a39da696f5a279c69fb49cdcc53c95900",
+   "criu/netdev-10.img": "7566a8361e8ef449b222f373972b80ccc8e1630e7eb082f8e4fa6d0659204c34",
+   "criu/netns-10.img": "d006e7ed543235d34ed92bfe6b046ac7c98127856b45acff6c2e2552f778eb30",
+   "criu/pagemap-1.img": "07d04e4b3047b62a8784f2729f85da039f493475494a4cc23a45a86d21e0a24e",
+   "criu/pagemap-2.img": "925d33eb95a13c75a6069f8b7b46c6527f685b1d485221438fbaad01b08920a1",
+   "criu/pages-1.img": "97279051fa710f73402b40d35f896f4afe6848c5eecd95a062eae00d2293767a",
+   "criu/pages-2.img": "f095dac3432fc4104c7d4bd32be662938c0bb2f4f5c24f19c8cee4e0220efb59",
+   "criu/pstree.img": "febb2eca694429b2f38c3ec10955823e449a36fd4a23870894fff046e2bd226c",
+   "criu/route-10.img": "96460d433ef1157c1c66261404f84c826519926ffe71903617e7cbe8c79096f9",
+   "criu/route6-10.img": "3e2c69b7763302ce3b6dea623d7fa4757b01b065d6f8424fbabcad2400a1463f",
+   "criu/rule-10.img": "91b2bb288d9eb8a398dc126878467355de81f9580e0c2b11c90aab1767a11783",
+   "criu/seccomp.img": "33dd04251536db89db2fdcd5cb4bcae7790f350d294e4f20ad77b9a3a8dd0267",
+   "criu/timens-0.img": "f3768e84891ead0c40ac32a3594cc81686993f3c252b53d4ebb76288c35f5f2e",
+   "criu/tmpfs-dev-61.tar.gz.img": "6a1319632c19d4e6631040e8b0894514177161a053aec1df14e1736f8a2047e1",
+   "criu/tmpfs-dev-63.tar.gz.img": "952ad36351a2fa785c74c30870cb02195512c96a143509c63beb6724e4940bb3",
+   "criu/tmpfs-dev-64.tar.gz.img": "952ad36351a2fa785c74c30870cb02195512c96a143509c63beb6724e4940bb3",
+   "criu/tmpfs-dev-65.tar.gz.img": "952ad36351a2fa785c74c30870cb02195512c96a143509c63beb6724e4940bb3",
+   "criu/tmpfs-dev-66.tar.gz.img": "952ad36351a2fa785c74c30870cb02195512c96a143509c63beb6724e4940bb3",
+   "criu/utsns-12.img": "94af1853c685e20a8c459b0762e01c5cdb2c10312badd74af2902c8622e723a2"
+  },
+  "eligibility": {
+   "eligible": false,
+   "policy_version": 1,
+   "reasons": [
+    "unsupported_network_mode",
+    "unknown_network_shape",
+    "established_tcp_unknown",
+    "file_locks_unknown",
+    "incomplete_security_facts"
+   ]
+  },
+  "file_locks": "unknown",
+  "format_version": 2,
+  "manifest_sha256": "fb796a542478d915d2f212726891aa3694bb01ff9fbcf48dd698e5d02dbb9daa",
+  "network": {
+   "mode": {
+    "kind": "bridge"
+   },
+   "shape": {
+    "established_tcp": "unknown",
+    "interface_count": 2,
+    "loopback_only": false,
+    "netns_ownership": "own"
+   }
+  },
+  "security_present": {
+   "apparmor_label": true,
+   "cap_ambient": true,
+   "cap_bounding": true,
+   "cap_effective": true,
+   "cap_inheritable": true,
+   "cap_permitted": true,
+   "gid": true,
+   "no_new_privs": true,
+   "seccomp_filter_count": true,
+   "seccomp_mode": true,
+   "selinux_label": false,
+   "supplementary_gids": true,
+   "uid": true
+  },
+  "stdio": {
+   "stderr": {
+    "kind": "pipe",
+    "pipe_inode": 29802
+   },
+   "stdin": {
+    "kind": "dev_null",
+    "pipe_inode": null
+   },
+   "stdout": {
+    "kind": "pipe",
+    "pipe_inode": 29801
+   },
+   "tty": false
+  }
+ },
+ "network-none": {
+  "apparmor_label": "kiri-default (enforce)",
+  "checkpoint_id": "ckpt-a4dba097781468d798b6",
+  "criu_file_count": 36,
+  "criu_files_sha256": {
+   "criu/cgroup.img": "9305cbb7df5067d8e20b4bb136441ede3a0f1784c6db02c4cb9b9b5b70de4cfa",
+   "criu/core-1.img": "083c95a32101f42588d36f4ce1631d9c72129b3ed04e32a42eacd12ae836c394",
+   "criu/core-2.img": "1f40f4ca288cbb8307e401f4214e96895d71caeeb4735b178052764548407fdf",
+   "criu/fdinfo-2.img": "485b2eeba08efe67223e34eb47e3de73a3d57b07071838b0c02c8623a4000308",
+   "criu/fdinfo-3.img": "485b2eeba08efe67223e34eb47e3de73a3d57b07071838b0c02c8623a4000308",
+   "criu/files.img": "d832720634352786c8a161f5698c3490e544b5bf9840f870a58905247bca0210",
+   "criu/fs-1.img": "d1bf53ec82aa2bfd1483187f10c20505637db5c9d04de8c064e4ceea36ad83e5",
+   "criu/fs-2.img": "5944b6b2efea3c4b3ad57992eda7cb901cf93748a5e1cf84660d394bed15503f",
+   "criu/ids-1.img": "74dfd6c53abb0d632082248997259135ce24183cab4c81f3bfcc9d711f95692d",
+   "criu/ids-2.img": "83f4830825b89ec07f62e7fff9fa3e915f565500761fee428d69a9840e738340",
+   "criu/ifaddr-10.img": "196f3fe0fe0396e837797c2f6674aa9c94e065a8545b98bd6f4b6b85ae4b975b",
+   "criu/inventory.img": "890f64b5e6ff5f80f9c3060cea72c02a5879537825be09d66704e484961ef275",
+   "criu/ip6tables-10.img": "de52438431063217b74fb68711c3d7c25796e3b10ab995d0dddd27d1ad24b0b9",
+   "criu/ipcns-var-11.img": "2c6811e94d6ee6661be7bbfbc5ba6fd86325e32599233fb8fe872e79b4047e22",
+   "criu/iptables-10.img": "80142b64c5328bf18644789fc681cbf6430eedcb934155ccdef49f1ad66d1548",
+   "criu/mm-1.img": "af92b845512f1b998c5413e5f5ce9d8c01fd7cadbd1ac94f9a1407c5e8a8998f",
+   "criu/mm-2.img": "af92b845512f1b998c5413e5f5ce9d8c01fd7cadbd1ac94f9a1407c5e8a8998f",
+   "criu/mountpoints-13.img": "21b99ff839cf29480dd1f989fe5f5ca04cbac294e274d334be2b510fdbce80ed",
+   "criu/netdev-10.img": "cd61135e54ba2a00c662f5d5b128fa6de962febb6c34ea4dea763d2bd8ba6686",
+   "criu/netns-10.img": "d006e7ed543235d34ed92bfe6b046ac7c98127856b45acff6c2e2552f778eb30",
+   "criu/pagemap-1.img": "cb44e5cfec10b86b8d35705e0c521defb30329d506fcfa3b6cd7009421dfae5a",
+   "criu/pagemap-2.img": "57e19f04951a003aaf4c6c1a5dfee833e81c1b7d09b720229ac773848ed0b836",
+   "criu/pages-1.img": "1a6fea71263edf494635955fa0863a5c4459f2ab2a27906988352aba7fb308b5",
+   "criu/pages-2.img": "6a5796a530d9cacc659e5b979caadd3c845290c2c7d781511b611ccba05f7b9e",
+   "criu/pstree.img": "febb2eca694429b2f38c3ec10955823e449a36fd4a23870894fff046e2bd226c",
+   "criu/route-10.img": "3e2c69b7763302ce3b6dea623d7fa4757b01b065d6f8424fbabcad2400a1463f",
+   "criu/route6-10.img": "3e2c69b7763302ce3b6dea623d7fa4757b01b065d6f8424fbabcad2400a1463f",
+   "criu/rule-10.img": "d46c5a2d6b72818d9b5efbc1786aae62ea15635e246de5b54c155ab299881bbc",
+   "criu/seccomp.img": "33dd04251536db89db2fdcd5cb4bcae7790f350d294e4f20ad77b9a3a8dd0267",
+   "criu/timens-0.img": "a452306f99715b5fe047fcf43fe83d96fe0e117412ca7e058bf3878932c31cb2",
+   "criu/tmpfs-dev-50.tar.gz.img": "da4ef7b92b525b5c3c03d8f0f6bc36c3bbd0a98e0e939b58945560025f509731",
+   "criu/tmpfs-dev-52.tar.gz.img": "3ef23b6aa7c1fb078c2189b09e232d79396ccf6a4304c20a32d4f323730e20f8",
+   "criu/tmpfs-dev-53.tar.gz.img": "3ef23b6aa7c1fb078c2189b09e232d79396ccf6a4304c20a32d4f323730e20f8",
+   "criu/tmpfs-dev-54.tar.gz.img": "3ef23b6aa7c1fb078c2189b09e232d79396ccf6a4304c20a32d4f323730e20f8",
+   "criu/tmpfs-dev-55.tar.gz.img": "3ef23b6aa7c1fb078c2189b09e232d79396ccf6a4304c20a32d4f323730e20f8",
+   "criu/utsns-12.img": "24a187710f190526d80e38f51cfda9d05469083403cfded1a5055e9ba93e8e17"
+  },
+  "eligibility": {
+   "eligible": false,
+   "policy_version": 1,
+   "reasons": [
+    "established_tcp_unknown",
+    "file_locks_unknown",
+    "incomplete_security_facts"
+   ]
+  },
+  "file_locks": "unknown",
+  "format_version": 2,
+  "manifest_sha256": "a4f21e74a7a5b4797fc4be7a302be970e8816db555365e3199aba478c13375a3",
+  "network": {
+   "mode": {
+    "kind": "none"
+   },
+   "shape": {
+    "established_tcp": "unknown",
+    "interface_count": 1,
+    "loopback_only": true,
+    "netns_ownership": "own"
+   }
+  },
+  "security_present": {
+   "apparmor_label": true,
+   "cap_ambient": true,
+   "cap_bounding": true,
+   "cap_effective": true,
+   "cap_inheritable": true,
+   "cap_permitted": true,
+   "gid": true,
+   "no_new_privs": true,
+   "seccomp_filter_count": true,
+   "seccomp_mode": true,
+   "selinux_label": false,
+   "supplementary_gids": true,
+   "uid": true
+  },
+  "stdio": {
+   "stderr": {
+    "kind": "pipe",
+    "pipe_inode": 29164
+   },
+   "stdin": {
+    "kind": "dev_null",
+    "pipe_inode": null
+   },
+   "stdout": {
+    "kind": "pipe",
+    "pipe_inode": 29163
+   },
+   "tty": false
+  }
+ }
+}
