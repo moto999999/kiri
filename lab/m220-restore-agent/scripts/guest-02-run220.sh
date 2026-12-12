@@ -404,7 +404,12 @@ export KIRI_PREP_STORE=/var/lib/kiri KIRI_PREP_CKPT="$ELIGIBLE_CKPT" KIRI_PREP_N
 export KIRI_INIT_BIN=/opt/m220/bin/kiri-init KIRI_AGENT_LOG="$M/logs/agent-s11.log"
 export KIRI_RESTORE_FAULT="pause-pre-resume:25" KIRI_EXEC_MODE=keep KIRI_EXEC_EXPECT=err
 export KIRI_EXEC_TIMEOUT_SECS=180 KIRI_EXEC_UNRELATED=0 KIRI_EXEC_OBSERVE_SECS=0 KIRI_EXEC_KILL_AFTER=0
-exec "$M/exec-client" daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client --ignored --exact --nocapture
+# The wrapper stays alive after the client exits on agent EOF
+# (like the production daemon/supervisor): unit teardown must not
+# SIGKILL the guardian before its C3 recovery completes.
+"$M/exec-client" daemon::cri::checkpoint_prepare::tests::restore_execute_vm_client --ignored --exact --nocapture || true
+echo S11_CLIENT_DONE
+sleep 60
 EOS
 chmod +x "$M/run-s11.sh"
 systemd-run --unit=m220sysd --property=KillMode=mixed "$M/run-s11.sh" > "$M/logs/exec-s11.log" 2>&1 &

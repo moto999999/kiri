@@ -84,13 +84,13 @@ echo "guest-02 exit=$RC"
 
 echo "=== collect guest evidence ==="
 "${SSH_CMD[@]}" "sudo tar -cf - /tmp/m220/state /tmp/m220/logs /var/log/kiri-m220-daemon.log 2>/dev/null" > "$M_ROOT/logs/guest-evidence.tar" 2>/dev/null || true
-mkdir -p "$M_ROOT/evidence"
-"${SSH_CMD[@]}" "sudo cp /tmp/m220/state/summary-none.json /tmp/m220/logs/*.log /tmp/ 2>/dev/null; sudo chmod 644 /tmp/*.log /tmp/summary-none.json 2>/dev/null; echo ok" >/dev/null 2>&1 || true
+mkdir -p "$M_ROOT/evidence/unpacked"
+tar -xf "$M_ROOT/logs/guest-evidence.tar" -C "$M_ROOT/evidence/unpacked" 2>/dev/null || true
 for f in summary-none.json; do
-  "${SCP_CMD[@]}" "$SSH_USER@127.0.0.1:/tmp/$f" "$M_ROOT/evidence/$f" 2>/dev/null || true
+  cp "$M_ROOT/evidence/unpacked/tmp/m220/state/$f" "$M_ROOT/evidence/$f" 2>/dev/null || true
 done
 for f in exec-s1.log exec-s2.log exec-s3.log exec-s4.log exec-s5.log exec-s6.log exec-s7.log exec-s8.log exec-s9.log exec-s10.log exec-s10r.log exec-s11.log agent-s1.log agent-s2.log agent-s3.log agent-s4.log agent-s5.log agent-s6.log agent-s7.log agent-s8.log agent-s9.log agent-s10.log agent-s10r.log agent-s11.log ckpt-none.log summary-none.log evidence.txt guardian-selftest.log journal-s11.log; do
-  "${SCP_CMD[@]}" "$SSH_USER@127.0.0.1:/tmp/$f" "$M_ROOT/evidence/$f" 2>/dev/null || true
+  cp "$M_ROOT/evidence/unpacked/tmp/m220/logs/$f" "$M_ROOT/evidence/$f" 2>/dev/null || true
 done
 ls -lh "$M_ROOT/logs/" "$M_ROOT/evidence/"
 
