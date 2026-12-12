@@ -1,14 +1,20 @@
 //! One vsock connection to the guest agent, shared by every daemon thread.
 //!
-//! The agent answers requests in the order it receives them, and tags
-//! container output and exits with the container id. So: senders take the
-//! write lock, queue a reply slot and write; a single reader thread hands each
-//! reply to the oldest waiting slot and each container event to the engine.
+//! Requests carry a correlation id in the frame header (protocol 21):
+//! senders take the write lock, register a reply slot under a fresh id,
+//! stamp the id and write; a single reader thread hands each reply to
+//! the slot registered under its id and each unsolicited container event
+//! (id 0) to the engine. Matching by id — not arrival order — is what
+//! lets the agent answer one request asynchronously (restore execution,
+//! the delayed `Usage` job) while serving others meanwhile: a `Stats`
+//! reply can no longer be delivered to the restore-execute caller
+//! (the M2.21 VM FIFO failure), and a late reply to a timed-out async
+//! request is dropped as stale instead of satisfying the next caller.
 
 // The file-view replies serve the Finder view, which only macOS has.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
@@ -53,6 +59,7 @@ pub enum Reply {
     RestorePrepare(kiri_proto::RestorePrepareReportOwned),
     RestorePrepareDiscard(kiri_proto::RestorePrepareDiscardReportOwned),
     RestoreExecute(kiri_proto::RestoreExecuteReportOwned),
+    Usage(Vec<String>),
     Error(String),
 }
 
@@ -134,9 +141,10 @@ struct Channel {
     abort_conn: Arc<File>,
     /// Stdin credit per running process; see `input`.
     windows: Arc<Windows>,
-    /// The guest's latest `Usage` lines, for `usage`.
-    usage: Arc<UsageSlot>,
-    pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>>,
+    /// Correlated reply slots by request id (protocol 21), plus the
+    /// monotonic allocator. Ids start at 1 and are never reused on this
+    /// link; exhaustion fails closed before anything is sent.
+    pending: Arc<Mutex<Pending>>,
     fast_timeout: std::time::Duration,
     long_timeout: std::time::Duration,
     /// Count of long RPCs (`send_layer`, `run`, `AwaitStart`, `ping`, `trim_disk`)
@@ -408,12 +416,66 @@ impl Windows {
     }
 }
 
-/// Where the reader thread leaves `Usage` for whoever asked: a count of
-/// answers so far, and the latest one.
+/// Reply slots awaiting their correlated answer, and the id allocator.
+/// `next` is the next id to hand out; once it has handed out `u64::MAX`
+/// the allocator is exhausted (`exhausted`) and every further correlated
+/// call fails before sending, rather than ever reusing an id a late
+/// reply could still carry.
 #[derive(Default)]
-struct UsageSlot {
-    lines: Mutex<(u64, Option<Vec<String>>)>,
-    arrived: Condvar,
+struct Pending {
+    by_id: HashMap<u64, SyncSender<Reply>>,
+    next: u64,
+    exhausted: bool,
+}
+
+impl Pending {
+    fn fresh(first_id: u64) -> Pending {
+        Pending {
+            by_id: HashMap::new(),
+            next: if first_id == 0 { 1 } else { first_id },
+            exhausted: false,
+        }
+    }
+
+    /// Takes the next correlation id, or `None` when exhausted. The id
+    /// 0 is reserved for unsolicited frames and never allocated.
+    fn allocate(&mut self) -> Option<u64> {
+        if self.exhausted || self.next == 0 {
+            return None;
+        }
+        let id = self.next;
+        if id == u64::MAX {
+            self.exhausted = true;
+        } else {
+            self.next += 1;
+        }
+        Some(id)
+    }
+
+    /// Hands `reply` to the slot registered under `id`. Returns false
+    /// when no such slot exists — unknown, duplicate, or stale (the
+    /// caller already timed out and its slot was removed): the reply is
+    /// dropped, never delivered to a different request.
+    fn deliver(&mut self, id: u64, reply: Reply) -> bool {
+        match self.by_id.remove(&id) {
+            Some(slot) => {
+                let _ = slot.send(reply);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.by_id.remove(&id);
+    }
+
+    /// Fails every outstanding request (link loss).
+    fn drain(&mut self, reply: &str) {
+        for (_, slot) in self.by_id.drain() {
+            let _ = slot.send(Reply::Error(reply.to_owned()));
+        }
+    }
 }
 
 impl Channel {
@@ -424,35 +486,43 @@ impl Channel {
         long_timeout: std::time::Duration,
         on_event: impl Fn(Event<'_>) + Send + 'static,
     ) -> io::Result<Channel> {
-        let pending: Arc<Mutex<VecDeque<SyncSender<Reply>>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
+        Self::new_with_first_id(conn, write_timeout, fast_timeout, long_timeout, 1, on_event)
+    }
+
+    fn new_with_first_id(
+        conn: File,
+        write_timeout: std::time::Duration,
+        fast_timeout: std::time::Duration,
+        long_timeout: std::time::Duration,
+        first_id: u64,
+        on_event: impl Fn(Event<'_>) + Send + 'static,
+    ) -> io::Result<Channel> {
+        let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(Pending::fresh(first_id)));
         let mut reader = conn.try_clone()?;
         let abort_conn = Arc::new(conn.try_clone()?);
         let queue = pending.clone();
         let windows = Arc::new(Windows::default());
         let wins = windows.clone();
-        let usage = Arc::new(UsageSlot::default());
-        let slot = usage.clone();
         std::thread::Builder::new()
             .name("kiri-vm-reader".into())
             .spawn(move || {
                 let mut frame = Vec::with_capacity(64 * 1024);
                 while read_frame(&mut reader, &mut frame).is_ok() {
+                    // Correlation first: unsolicited events carry id 0 and
+                    // are handled below; a reply is delivered only to the
+                    // pending slot registered under its own id — never to
+                    // whichever caller happens to be oldest.
+                    let reply_id = kiri_proto::request_id(&frame);
                     let msg = kiri_proto::decode(&frame);
                     let reply = match msg {
                         Ok(Msg::Output { id, stream, data }) => {
                             on_event(Event::Output { id, stream, data });
                             continue;
                         }
-                        // Not a reply: the guest measures on a thread and sends
-                        // this when done, between other replies.
+                        // The delayed `Usage` job's answer: correlated like
+                        // every other reply (its id is the UsageQuery's).
                         Ok(Msg::Usage(lines)) => {
-                            let mut g = slot.lines.lock().unwrap_or_else(|e| e.into_inner());
-                            g.0 += 1;
-                            g.1 = Some(lines.iter().map(str::to_owned).collect());
-                            drop(g);
-                            slot.arrived.notify_all();
-                            continue;
+                            Reply::Usage(lines.iter().map(str::to_owned).collect())
                         }
                         Ok(Msg::Exited(e)) => {
                             wins.close(e.id);
@@ -535,17 +605,33 @@ impl Channel {
                         }
                         Err(e) => Reply::Error(format!("bad frame from guest: {e:?}")),
                     };
-                    if let Some(slot) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
-                    {
-                        let _ = slot.send(reply);
+                    if reply_id == 0 {
+                        // A reply-shaped frame with no correlation id cannot
+                        // be attributed to any request (a pre-21 agent is
+                        // refused at the handshake, so this is a stray):
+                        // drop it rather than hand it to an innocent caller.
+                        eprintln!("kiri-vm-reader: dropped an uncorrelated reply: {reply:?}");
+                        continue;
+                    }
+                    let delivered = queue
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .deliver(reply_id, reply);
+                    if !delivered {
+                        // Unknown, duplicate, or stale (timed-out async
+                        // caller): explicitly not delivered anywhere.
+                        eprintln!(
+                            "kiri-vm-reader: dropped a stale or unknown reply (request {reply_id})"
+                        );
                     }
                 }
                 // Publish loss before waking callers: a retry must not borrow
                 // this dead link while the engine is still accounting exits.
                 wins.lose();
-                for slot in queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-                    let _ = slot.send(Reply::Error("the VM stopped".into()));
-                }
+                queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .drain("the VM stopped");
                 on_event(Event::Lost);
                 wins.finish_loss();
             })?;
@@ -553,7 +639,6 @@ impl Channel {
             writer: Mutex::new(Writer::new(conn, write_timeout)),
             abort_conn,
             windows,
-            usage,
             pending,
             fast_timeout,
             long_timeout,
@@ -580,12 +665,32 @@ impl Channel {
         encode: impl FnOnce(&mut Vec<u8>),
         body: Option<(File, u64)>,
     ) -> io::Result<Reply> {
+        self.call_with_mode(timeout, is_long, true, encode, body)
+    }
+
+    /// `disconnect_on_timeout`: for requests the agent handles inline on
+    /// its single loop, a timeout means the loop itself is wedged — the
+    /// stream is torn down (#948) so the VM is restarted rather than
+    /// left apparently alive. For requests the agent answers
+    /// asynchronously while its loop keeps serving others (restore
+    /// execution, the `Usage` job), a timeout only abandons this slot:
+    /// the late reply arrives uncorrelated to any live slot, is dropped
+    /// as stale, and the link and every other caller stay correct.
+    fn call_with_mode(
+        &self,
+        timeout: std::time::Duration,
+        is_long: bool,
+        disconnect_on_timeout: bool,
+        encode: impl FnOnce(&mut Vec<u8>),
+        body: Option<(File, u64)>,
+    ) -> io::Result<Reply> {
         let _long = is_long.then(|| {
             self.long_in_flight
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             LongCallGuard(&self.long_in_flight)
         });
         let (tx, rx) = mpsc::sync_channel(1);
+        let request_id;
         {
             let mut w = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if self.windows.lock().lost {
@@ -595,15 +700,30 @@ impl Channel {
             encode(&mut w.out);
             // Too large: refused before a reply slot is queued for it.
             w.fits()?;
-            // Queue the slot before writing, so the reply can never arrive first.
+            // Register the slot under a fresh id before writing, so the
+            // reply can never arrive first; stamp the same id into the
+            // frame header. Exhaustion fails closed here, unsent.
             {
                 let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 if self.windows.lock().lost {
                     return Err(io::Error::other("the VM stopped"));
                 }
-                pending.push_back(tx);
+                let Some(id) = pending.allocate() else {
+                    return Err(io::Error::other(
+                        "guest agent request-id space exhausted on this link",
+                    ));
+                };
+                request_id = id;
+                pending.by_id.insert(id, tx);
             }
-            w.write(&self.windows, body)?;
+            kiri_proto::stamp_request_id(&mut w.out, request_id);
+            if let Err(e) = w.write(&self.windows, body) {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(request_id);
+                return Err(e);
+            }
         }
         let began = std::time::Instant::now();
         let mut deadline = began + timeout;
@@ -613,6 +733,10 @@ impl Channel {
                 Ok(Reply::Error(e)) => return Err(io::Error::other(e)),
                 Ok(r) => return Ok(r),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(request_id);
                     return Err(io::Error::other("the VM stopped"));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -627,9 +751,18 @@ impl Channel {
                         deadline = deadline.max(extended);
                         continue;
                     }
-                    // `pending` is a positional FIFO: never leave the stream
-                    // open after abandoning a reply slot (#948).
-                    self.disconnect();
+                    // Abandon only this request's slot: its late reply, if
+                    // it ever comes, finds no slot and is dropped as stale
+                    // — it can never satisfy a different caller. Inline
+                    // requests additionally tear the link down (#948): a
+                    // wedged agent loop must restart the VM, not linger.
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(request_id);
+                    if disconnect_on_timeout {
+                        self.disconnect();
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "guest agent timed out",
@@ -653,6 +786,17 @@ impl Channel {
         body: Option<(File, u64)>,
     ) -> io::Result<Reply> {
         self.call_with(self.long_timeout, true, encode, body)
+    }
+
+    /// A request the agent answers asynchronously (restore execution,
+    /// the `Usage` job): its timeout abandons only its own slot and
+    /// leaves the link — and every other in-flight request — intact.
+    fn call_async(
+        &self,
+        timeout: std::time::Duration,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<Reply> {
+        self.call_with_mode(timeout, true, false, encode, None)
     }
 
     fn send(&self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
@@ -756,6 +900,18 @@ impl VmLink {
         self.rpc.call_with(timeout, true, encode, None)
     }
 
+    /// Sends a request the agent answers asynchronously (restore
+    /// execution): a timeout abandons only this request's slot; the
+    /// agent's late report is dropped as stale by correlation, and the
+    /// caller reconciles from facts instead of re-executing.
+    fn call_async_timeout(
+        &self,
+        timeout: std::time::Duration,
+        encode: impl FnOnce(&mut Vec<u8>),
+    ) -> io::Result<Reply> {
+        self.rpc.call_async(timeout, encode)
+    }
+
     /// Sends a message that has no reply.
     fn send(&self, encode: impl FnOnce(&mut Vec<u8>)) -> io::Result<()> {
         self.rpc.send(encode)
@@ -765,27 +921,14 @@ impl VmLink {
     /// `KIND NAME BYTES` lines of `Msg::Usage`, or None if they don't come
     /// within `wait` or the VM stops.
     pub fn usage(&self, wait: std::time::Duration) -> Option<Vec<String>> {
-        let asked = self
-            .rpc
-            .usage
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
-        self.send(|o| Msg::UsageQuery.encode(o)).ok()?;
-        let g = self
-            .rpc
-            .usage
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let (g, _) = self
-            .rpc
-            .usage
-            .arrived
-            .wait_timeout_while(g, wait, |g| g.0 == asked)
-            .unwrap_or_else(|e| e.into_inner());
-        if g.0 == asked { None } else { g.1.clone() }
+        // The guest measures in a child and answers when done, between
+        // other replies: an async correlated call, so a late answer to a
+        // caller that stopped waiting is dropped as stale, never handed
+        // to the next request (and never disconnects the link).
+        match self.rpc.call_async(wait, |o| Msg::UsageQuery.encode(o)) {
+            Ok(Reply::Usage(lines)) => Some(lines),
+            _ => None,
+        }
     }
 
     /// Checks whether `digest` is unpacked in the guest with verified `expected_diff_id`
@@ -1436,7 +1579,7 @@ impl VmLink {
         timeout_secs: u32,
         call_timeout: std::time::Duration,
     ) -> io::Result<kiri_proto::RestoreExecuteReportOwned> {
-        match self.call_timeout(call_timeout, |o| {
+        match self.call_async_timeout(call_timeout, |o| {
             Msg::RestoreExecuteQuery {
                 attempt_id,
                 timeout_secs,
@@ -1990,15 +2133,18 @@ mod tests {
             ));
             read_frame(&mut peer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::Ping(0))));
+            let ping_id = kiri_proto::request_id(&frame);
             // Simulate slow work taking 3x `fast_timeout` (150 ms > 50 ms).
             std::thread::sleep(Duration::from_millis(150));
             out.clear();
             Msg::Pong(0).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, ping_id);
             peer_file.write_all(&out).unwrap();
 
             // 2. Answer the queued fast call (`StatsRequest`) right after.
             read_frame(&mut peer_file, &mut frame).unwrap();
             assert!(matches!(kiri_proto::decode(&frame), Ok(Msg::StatsRequest)));
+            let stats_id = kiri_proto::request_id(&frame);
             out.clear();
             Msg::Stats(Stats {
                 uptime_ns: 1,
@@ -2012,6 +2158,7 @@ mod tests {
                 mem_committed_kib: None,
             })
             .encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, stats_id);
             peer_file.write_all(&out).unwrap();
             peer_file
         });
@@ -2057,6 +2204,7 @@ mod tests {
             let mut out = Vec::new();
             for _ in 0..5 {
                 read_frame(&mut peer_file, &mut frame).unwrap();
+                let req_id = kiri_proto::request_id(&frame);
                 out.clear();
                 match kiri_proto::decode(&frame) {
                     Ok(Msg::Ping(v)) => Msg::Pong(v).encode(&mut out),
@@ -2064,6 +2212,7 @@ mod tests {
                     Err(_) if kiri_proto::takes_no_reply(&frame) => continue,
                     Err(e) => Msg::Error(&format!("bad frame: {e:?}")).encode(&mut out),
                 }
+                kiri_proto::stamp_request_id(&mut out, req_id);
                 peer_file.write_all(&out).unwrap();
             }
             peer_file
@@ -2079,6 +2228,7 @@ mod tests {
                 .send(|o| {
                     o.extend_from_slice(&((HEADER - 4) as u32).to_le_bytes());
                     o.extend_from_slice(&k.to_le_bytes());
+                    o.extend_from_slice(&[0; 8]); // correlation id (protocol 21)
                 })
                 .unwrap();
         }
@@ -2089,6 +2239,336 @@ mod tests {
             "expected Pong in lockstep, got {reply:?}"
         );
         let _keep_peer_open = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+    }
+
+    fn test_channel(peer: UnixStream) -> Arc<Channel> {
+        Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(peer).into(),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                |_| {},
+            )
+            .unwrap(),
+        )
+    }
+
+    fn stats_msg(uptime: u64) -> Msg<'static> {
+        Msg::Stats(Stats {
+            uptime_ns: uptime,
+            mem_total_kib: 1024,
+            mem_available_kib: 512,
+            agent_rss_kib: 64,
+            mem_used_kib: 256,
+            mem_stall: 0,
+            oom_kills: 0,
+            mem_balloon_kib: None,
+            mem_committed_kib: None,
+        })
+    }
+
+    /// The M2.21 VM FIFO failure, reproduced against the correlation
+    /// table: an async request (the restore-execute shape) is answered
+    /// AFTER a concurrent Stats request. Each caller must receive its
+    /// own reply — under positional FIFO matching the Stats reply was
+    /// delivered to the async caller and the late report stranded.
+    #[test]
+    fn out_of_order_replies_reach_only_their_own_callers() {
+        use std::io::Write as _;
+        use std::time::Duration;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = test_channel(socket);
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut ids = [0u64; 2];
+            for slot in &mut ids {
+                read_frame(&mut peer_file, &mut frame).unwrap();
+                *slot = kiri_proto::request_id(&frame);
+                match kiri_proto::decode(&frame) {
+                    Ok(Msg::Ping(_)) => {}
+                    Ok(Msg::StatsRequest) => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            // Identify by replying in reverse kind order: the caller that
+            // sent Ping must not see Stats, and vice versa. We learn which
+            // id was Ping from the frames themselves (re-read not needed:
+            // the first frame read was the first written, by the sleeps
+            // in the test body).
+            let (ping_id, stats_id) = (ids[0], ids[1]);
+            let mut out = Vec::new();
+            stats_msg(9).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, stats_id);
+            peer_file.write_all(&out).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            out.clear();
+            Msg::Pong(0).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, ping_id);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let ch = channel.clone();
+        let async_caller = std::thread::spawn(move || {
+            ch.call_async(Duration::from_secs(2), |o| Msg::Ping(1).encode(o))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let stats_reply = channel.call(|o| Msg::StatsRequest.encode(o), None).unwrap();
+        assert!(matches!(stats_reply, Reply::Stats(s) if s.uptime_ns == 9), "{stats_reply:?}");
+        let async_reply = async_caller.join().unwrap().unwrap();
+        assert!(matches!(async_reply, Reply::Pong), "{async_reply:?}");
+        let _keep = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+    }
+
+    /// A timed-out async request's slot is removed; its late reply is
+    /// dropped as stale and cannot satisfy the next caller, and the
+    /// link survives for unrelated calls (normal lifecycle during a
+    /// restore).
+    #[test]
+    fn timed_out_async_requests_late_reply_is_dropped_not_delivered() {
+        use std::io::Write as _;
+        use std::time::Duration;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = test_channel(socket);
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let ping_id = kiri_proto::request_id(&frame);
+            std::thread::sleep(Duration::from_millis(250)); // late reply below
+            Msg::Pong(0).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, ping_id);
+            peer_file.write_all(&out).unwrap();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let stats_id = kiri_proto::request_id(&frame);
+            out.clear();
+            stats_msg(3).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, stats_id);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let err = channel
+            .call_async(Duration::from_millis(60), |o| Msg::Ping(1).encode(o))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(!channel.windows.lock().lost, "an async timeout must not lose the link");
+        let reply = channel.call(|o| Msg::StatsRequest.encode(o), None).unwrap();
+        assert!(matches!(reply, Reply::Stats(s) if s.uptime_ns == 3), "{reply:?}");
+        let _keep = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+    }
+
+    /// Unknown ids, duplicates of a delivered id, and uncorrelated
+    /// (id 0) reply-shaped frames are dropped explicitly; each live
+    /// caller still gets exactly its own correct error type/None.
+    #[test]
+    fn unknown_duplicate_and_uncorrelated_replies_are_dropped() {
+        use std::io::Write as _;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = test_channel(socket);
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            let mut pong = |peer_file: &mut File, out: &mut Vec<u8>, id: u64| {
+                out.clear();
+                Msg::Pong(0).encode(out);
+                kiri_proto::stamp_request_id(out, id);
+                peer_file.write_all(out).unwrap();
+            };
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let first = kiri_proto::request_id(&frame);
+            pong(&mut peer_file, &mut out, 999_999); // unknown id
+            pong(&mut peer_file, &mut out, 0); // uncorrelated
+            pong(&mut peer_file, &mut out, first); // the real reply
+            pong(&mut peer_file, &mut out, first); // duplicate
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let second = kiri_proto::request_id(&frame);
+            pong(&mut peer_file, &mut out, second);
+            peer_file
+        });
+        let r1 = channel.call(|o| Msg::Ping(1).encode(o), None).unwrap();
+        assert!(matches!(r1, Reply::Pong), "{r1:?}");
+        let r2 = channel.call(|o| Msg::Ping(2).encode(o), None).unwrap();
+        assert!(matches!(r2, Reply::Pong), "{r2:?}");
+        let _keep = guest.join().unwrap();
+        assert!(!channel.windows.lock().lost);
+    }
+
+    /// A reply whose payload is malformed is still routed by its header
+    /// id to its own caller, as that caller's error.
+    #[test]
+    fn malformed_reply_goes_to_its_own_caller_as_error() {
+        use std::io::Write as _;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = test_channel(socket);
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let id = kiri_proto::request_id(&frame);
+            let mut out = Vec::new();
+            stats_msg(1).encode(&mut out);
+            out.truncate(HEADER + 3);
+            let len = (out.len() - 4) as u32;
+            out[..4].copy_from_slice(&len.to_le_bytes());
+            kiri_proto::stamp_request_id(&mut out, id);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let err = channel.call(|o| Msg::Ping(1).encode(o), None).unwrap_err();
+        assert!(err.to_string().contains("bad frame"), "{err}");
+        let _keep = guest.join().unwrap();
+    }
+
+    /// Disconnect fails every outstanding pending request with the
+    /// transport error, each caller receiving its own failure.
+    #[test]
+    fn disconnect_fails_every_pending_request() {
+        use std::time::Duration;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = test_channel(socket);
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            drop(peer_file); // link loss with both requests outstanding
+        });
+        let ch = channel.clone();
+        let t = std::thread::spawn(move || {
+            ch.call_async(Duration::from_secs(5), |o| Msg::Ping(1).encode(o))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let main_err = channel
+            .call_async(Duration::from_secs(5), |o| Msg::StatsRequest.encode(o))
+            .unwrap_err();
+        let async_err = t.join().unwrap().unwrap_err();
+        for e in [&main_err, &async_err] {
+            assert!(e.to_string().contains("the VM stopped"), "{e}");
+        }
+        guest.join().unwrap();
+        assert!(channel.windows.is_lost());
+    }
+
+    /// Request-id allocation fails closed at exhaustion: ids are never
+    /// reused while a late reply could exist.
+    #[test]
+    fn pending_table_never_reuses_ids_and_drops_stale() {
+        let (tx, _rx) = mpsc::sync_channel::<Reply>(1);
+        let mut p = Pending::fresh(u64::MAX);
+        assert_eq!(p.allocate(), Some(u64::MAX));
+        assert_eq!(p.allocate(), None, "exhausted allocator fails closed");
+        assert_eq!(p.allocate(), None);
+        p.by_id.insert(7, tx);
+        assert!(!p.deliver(9, Reply::Pong), "unknown id");
+        assert!(p.deliver(7, Reply::Pong), "owning slot");
+        assert!(!p.deliver(7, Reply::Pong), "duplicate after delivery");
+        p.remove(7); // already gone: a no-op, not a panic
+        let mut q = Pending::fresh(0);
+        assert_eq!(q.allocate(), Some(1), "id 0 is never allocated");
+        assert_eq!(q.allocate(), Some(2));
+    }
+
+    /// Channel-level overflow: after the last ids the next correlated
+    /// call fails before sending, without losing the link.
+    #[test]
+    fn request_id_exhaustion_fails_closed_without_sending() {
+        use std::io::Write as _;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let channel = Arc::new(
+            Channel::new_with_first_id(
+                std::os::fd::OwnedFd::from(socket).into(),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                u64::MAX - 1,
+                |_| {},
+            )
+            .unwrap(),
+        );
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                read_frame(&mut peer_file, &mut frame).unwrap();
+                let id = kiri_proto::request_id(&frame);
+                out.clear();
+                Msg::Pong(0).encode(&mut out);
+                kiri_proto::stamp_request_id(&mut out, id);
+                peer_file.write_all(&out).unwrap();
+            }
+            peer_file
+        });
+        assert!(matches!(
+            channel.call(|o| Msg::Ping(1).encode(o), None).unwrap(),
+            Reply::Pong
+        ));
+        assert!(matches!(
+            channel.call(|o| Msg::Ping(2).encode(o), None).unwrap(),
+            Reply::Pong
+        ));
+        let err = channel.call(|o| Msg::Ping(3).encode(o), None).unwrap_err();
+        assert!(err.to_string().contains("request-id space exhausted"), "{err}");
+        assert!(!channel.windows.lock().lost, "exhaustion refuses the call, not the link");
+        let _keep = guest.join().unwrap();
+    }
+
+    /// Unsolicited events (id 0) still route to the engine in order,
+    /// interleaved with a correlated reply.
+    #[test]
+    fn unsolicited_events_flow_alongside_correlated_replies() {
+        use std::io::Write as _;
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut peer_file: File = std::os::fd::OwnedFd::from(peer).into();
+        let events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let ev = events.clone();
+        let channel = Arc::new(
+            Channel::new(
+                std::os::fd::OwnedFd::from(socket).into(),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                std::time::Duration::from_secs(2),
+                move |e| {
+                    let s = match e {
+                        Event::Output { id, data, .. } => {
+                            format!("output {id} {}", String::from_utf8_lossy(data))
+                        }
+                        Event::Exited { id, code, .. } => format!("exited {id} {code}"),
+                        Event::Lost => "lost".to_string(),
+                        Event::Pressure { .. } => "pressure".to_string(),
+                    };
+                    ev.lock().unwrap().push(s);
+                },
+            )
+            .unwrap(),
+        );
+        let guest = std::thread::spawn(move || {
+            let mut frame = Vec::new();
+            read_frame(&mut peer_file, &mut frame).unwrap();
+            let id = kiri_proto::request_id(&frame);
+            let mut out = Vec::new();
+            Msg::Output { id: "c1", stream: Stream::Stdout, data: b"hello" }.encode(&mut out);
+            peer_file.write_all(&out).unwrap();
+            out.clear();
+            Msg::Pong(0).encode(&mut out);
+            kiri_proto::stamp_request_id(&mut out, id);
+            peer_file.write_all(&out).unwrap();
+            peer_file
+        });
+        let reply = channel.call(|o| Msg::Ping(1).encode(o), None).unwrap();
+        assert!(matches!(reply, Reply::Pong), "{reply:?}");
+        let _keep = guest.join().unwrap();
+        // The event is delivered by the reader thread before the reply
+        // slot is handed out; give the (already-run) match a moment.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let seen = events.lock().unwrap().clone();
+        assert_eq!(seen, vec!["output c1 hello".to_string()], "{seen:?}");
         assert!(!channel.windows.lock().lost);
     }
 }

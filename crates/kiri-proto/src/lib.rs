@@ -1,8 +1,12 @@
 //! Wire protocol between the Kiri host and the guest agent.
 //!
-//! Every frame is `len: u32 LE | kind: u16 LE | payload`, where `len` counts
-//! `kind` plus `payload`. Encoding writes into a caller-owned buffer and
-//! decoding borrows from one, so steady-state traffic never allocates.
+//! Every frame is `len: u32 LE | kind: u16 LE | request_id: u64 LE |
+//! payload`, where `len` counts `kind`, `request_id` and `payload`.
+//! Encoding writes into a caller-owned buffer and decoding borrows from
+//! one, so steady-state traffic never allocates. `request_id` is 0 for
+//! unsolicited/fire-and-forget frames and for the plain [`Msg::encode`]
+//! default; a correlated request carries a non-zero id that its reply
+//! echoes (protocol 21, see [`PROTOCOL`]).
 //!
 //! Strings are `u32 len | bytes`; string lists are `u32 count | strings`.
 //! A [`Msg::LayerBegin`] frame is followed by exactly `size` raw bytes of the
@@ -44,8 +48,9 @@ pub const HOST_PORT: u32 = 1024;
 /// which keeps a misbehaving peer from making us allocate without bound.
 pub const MAX_FRAME: usize = 1 << 20;
 
-/// Bytes before the payload: length plus kind.
-pub const HEADER: usize = 6;
+/// Bytes before the payload: length (4) plus kind (2) plus the
+/// correlation request id (8, protocol 21).
+pub const HEADER: usize = 14;
 
 /// Largest frame body a sender may emit so the whole frame stays within
 /// `MAX_FRAME`. A reply built from guest- or container-controlled content (a
@@ -114,8 +119,19 @@ pub const INPUT_WINDOW: usize = 4 << 20;
 /// restore capabilities to the preparation descriptor (adoption
 /// verification needs the values, not only their presence mask),
 /// and added the agent-internal restore-execution exchange
-/// (`RestoreExecuteQuery`/`Report`, kinds 103–104).
-pub const PROTOCOL: u16 = 20;
+/// (`RestoreExecuteQuery`/`Report`, kinds 103–104). 21 (M2.22) added a
+/// `u64` correlation `request_id` to every frame header (after `kind`, so
+/// the kind offset is unchanged): a host request sent with a non-zero id
+/// gets its reply — including `Error` — stamped with the same id, so the
+/// host can match replies to pending requests by id instead of by arrival
+/// order. This matters once the agent answers one request asynchronously
+/// (restore execution, the `Usage` job) while serving others meanwhile:
+/// positional matching delivered a `Stats` reply to the restore caller
+/// (M2.21 VM finding). Unsolicited frames (`Output`, `Exited`,
+/// `MemoryPressure`, `InputConsumed`, `Hello`) keep id 0. An older agent
+/// never stamps an id, and an older host would misread the header, so the
+/// strict version handshake refuses it rather than guessing.
+pub const PROTOCOL: u16 = 21;
 
 /// Most warning lines a `CriuProbeReport` may carry (probe output is
 /// bounded at the source; decoding enforces the same bound).
@@ -3027,7 +3043,35 @@ fn frame(out: &mut Vec<u8>, kind: u16, body: impl FnOnce(&mut Vec<u8>)) {
     body(out);
     let len = (out.len() - start - 4) as u32;
     out[start..start + 4].copy_from_slice(&len.to_le_bytes());
-    out[start + 4..start + HEADER].copy_from_slice(&kind.to_le_bytes());
+    out[start + 4..start + 6].copy_from_slice(&kind.to_le_bytes());
+    // Bytes 6..HEADER are the request id: zero here, stamped by the
+    // sender's transport (`stamp_request_id`) when the frame correlates
+    // a reply to a request.
+}
+
+/// The correlation id of one encoded frame: 0 when the frame has no
+/// complete header, or when it is unsolicited/fire-and-forget. Readable
+/// even when the payload fails to decode, so a bad reply can still be
+/// delivered (as an error) to its own request only.
+pub fn request_id(frame: &[u8]) -> u64 {
+    if frame.len() < HEADER {
+        return 0;
+    }
+    u64::from_le_bytes(frame[6..HEADER].try_into().unwrap_or([0; 8]))
+}
+
+/// Stamps `id` into the header of the frame just encoded at the start of
+/// `out` (the transports encode exactly one frame per buffer). A no-op
+/// for id 0 and for a buffer too short to hold a header.
+pub fn stamp_request_id(out: &mut Vec<u8>, id: u64) {
+    if id != 0 && out.len() >= HEADER {
+        out[6..HEADER].copy_from_slice(&id.to_le_bytes());
+    }
+}
+
+/// Decodes one complete frame, returning its correlation id alongside.
+pub fn decode_with_id(frame: &[u8]) -> Result<(u64, Msg<'_>), DecodeError> {
+    Ok((request_id(frame), decode(frame)?))
 }
 
 impl Msg<'_> {
@@ -3479,7 +3523,8 @@ impl<'a> Reader<'a> {
 /// is available, so readers can size exactly one read for the body.
 pub fn frame_len(header: &[u8; 4]) -> Result<usize, DecodeError> {
     let len = u32::from_le_bytes(*header) as usize;
-    if len < 2 || len + 4 > MAX_FRAME {
+    // `len` counts kind (2) + request_id (8) + payload.
+    if len < HEADER - 4 || len + 4 > MAX_FRAME {
         return Err(DecodeError::TooLarge(len));
     }
     Ok(len + 4)
@@ -4376,10 +4421,11 @@ mod tests {
         let mut buf = Vec::new();
         encode_criu_probe_report(&mut buf, &bad);
         assert_eq!(decode(&buf), Err(DecodeError::Truncated));
-        // Protocol 19 is current (restore preparation + lock fact): a
-        // pre-19 agent is refused at the handshake, and its unknown
-        // kinds never reach a caller.
-        assert_eq!(PROTOCOL, 20);
+        // Protocol 21 is current (frame correlation id): a pre-21 agent
+        // is refused at the handshake, and its unstamped replies never
+        // reach a caller.
+        assert_eq!(PROTOCOL, 21);
+        assert!(check_protocol(20).is_err());
         assert!(check_protocol(18).is_err());
         assert!(check_protocol(17).is_err());
         assert!(check_protocol(16).is_err());
@@ -5591,11 +5637,11 @@ mod tests {
     fn fs_list_stays_within_max_frame_at_boundary_and_utf8() {
         // Each encoded entry takes 36 + name.len() bytes; body starts with 4-byte count.
         // Pick an entry name length that lands right on MAX_BODY:
-        // MAX_BODY = 1_048_570; 4 + 10_485 * 100 (64-byte names) = 1_048_504,
-        // leaving 66 bytes -> a 30-byte name fills 36 + 30 = 66 bytes to hit
-        // MAX_BODY (and MAX_FRAME) to the exact byte.
+        // MAX_BODY = 1_048_562 (protocol 21's wider header); 4 + 10_485 * 100
+        // (64-byte names) = 1_048_504, leaving 58 bytes -> a 22-byte name
+        // fills 36 + 22 = 58 bytes to hit MAX_BODY (and MAX_FRAME) exactly.
         let mut names: Vec<String> = (0..10_485).map(|i| format!("{i:064}")).collect();
-        names.push("b".repeat(30));
+        names.push("b".repeat(22));
         names.push("overflow".to_owned());
         let entries: Vec<FsEntry<'_>> = names
             .iter()
@@ -5726,5 +5772,34 @@ mod tests {
             fmt_err_chain(&dup_outer),
             format!("context: failed to unpack `/tmp/layer/a`: {want_root}")
         );
+    }
+
+    #[test]
+    fn correlation_ids_round_trip_and_default_to_zero() {
+        // Plain encode is uncorrelated (0); stamping sets the header id
+        // without disturbing kind, length or payload.
+        let mut buf = Vec::new();
+        Msg::Ping(7).encode(&mut buf);
+        assert_eq!(request_id(&buf), 0);
+        assert_eq!(decode_with_id(&buf).unwrap().0, 0);
+        stamp_request_id(&mut buf, 0x0102_0304_0506_0708);
+        assert_eq!(request_id(&buf), 0x0102_0304_0506_0708);
+        let (id, msg) = decode_with_id(&buf).unwrap();
+        assert_eq!((id, msg), (0x0102_0304_0506_0708, Msg::Ping(7)));
+        // A short buffer has no id; stamping zero is a no-op everywhere.
+        assert_eq!(request_id(&buf[..HEADER - 1]), 0);
+        assert_eq!(request_id(&[]), 0);
+        let mut short = vec![1u8, 2];
+        stamp_request_id(&mut short, 9);
+        assert_eq!(short, vec![1, 2]);
+        // The id survives a payload that fails to decode (a truncated
+        // Ping body): routing can still find the owning request.
+        let mut bad = Vec::new();
+        Msg::Ping(1).encode(&mut bad);
+        stamp_request_id(&mut bad, 42);
+        bad.truncate(HEADER + 3);
+        assert_eq!(request_id(&bad), 42);
+        assert!(decode_with_id(&bad).is_err());
+        const { assert!(PROTOCOL >= 21) };
     }
 }

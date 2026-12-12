@@ -231,6 +231,13 @@ fn serve_loop(
     // `linux/restore_exec.rs`). Its RPC/guardian fds join the poll
     // set below; the loop keeps serving everything else meanwhile.
     let mut restore_exec: Option<super::restore_exec::RestoreExec> = None;
+    // Protocol 21 correlation: the request id of the in-flight async
+    // restore-execute query, stamped onto its (later) report; and the
+    // ids of `UsageQuery`s awaiting the measurement job, each stamped
+    // onto its own copy of the answer. Synchronous replies are stamped
+    // with their request's id at the single write site below.
+    let mut restore_reply_id: u64 = 0;
+    let mut pending_usage_ids: Vec<u64> = Vec::new();
     let restore_mounts: std::sync::Arc<dyn super::restore_prepare::MountOps> =
         std::sync::Arc::new(super::restore_prepare::RealMountOps);
     super::restore_prepare::cleanup_stale_restore(paths, &super::restore_prepare::RealCgroupCtl, std::path::Path::new("/run/kiri"));
@@ -377,9 +384,17 @@ fn serve_loop(
                 // The child is reaped like any other (`reap`).
                 if let Some(lines) = measuring.as_mut().and_then(super::usage::Job::read) {
                     measuring = None;
-                    out.clear();
-                    kiri_proto::encode_usage(&mut out, &lines);
-                    conn.write_all(&out)?;
+                    let ids: Vec<u64> = if pending_usage_ids.is_empty() {
+                        vec![0]
+                    } else {
+                        std::mem::take(&mut pending_usage_ids)
+                    };
+                    for id in ids {
+                        out.clear();
+                        kiri_proto::encode_usage(&mut out, &lines);
+                        kiri_proto::stamp_request_id(&mut out, id);
+                        conn.write_all(&out)?;
+                    }
                 }
                 continue;
             }
@@ -525,6 +540,8 @@ fn serve_loop(
                 restore_exec = None;
                 out.clear();
                 kiri_proto::encode_restore_execute_report(&mut out, &report);
+                kiri_proto::stamp_request_id(&mut out, restore_reply_id);
+                restore_reply_id = 0;
                 conn.write_all(&out)?;
             }
         }
@@ -560,6 +577,11 @@ fn serve_loop(
             // roots stand now.
             settle_roots(procs, &mut dns, &mut failed_starts);
             out.clear();
+            // Protocol 21: whatever single reply this dispatch produces
+            // is stamped with this request's correlation id at the write
+            // below, so the host delivers it only to this request — even
+            // when replies are produced out of order (async execute).
+            let reply_id = kiri_proto::request_id(&frame);
             match kiri_proto::decode(&frame) {
                 Ok(Msg::Ping(v)) => Msg::Pong(v).encode(&mut out),
                 Ok(Msg::Shutdown) => {
@@ -746,6 +768,9 @@ fn serve_loop(
                         match (exec, report) {
                             (Some(x), None) => {
                                 restore_exec = Some(x);
+                                // The report is produced later by the state
+                                // machine: remember which request it answers.
+                                restore_reply_id = reply_id;
                                 continue; // reply comes from the state machine
                             }
                             (None, Some(rep)) => {
@@ -1002,20 +1027,30 @@ fn serve_loop(
                     continue;
                 }
                 Ok(Msg::UsageQuery) => {
-                    // No reply here: replies go in order, and this can take
-                    // seconds. The lines follow as a `Usage` message.
-                    // One at a time: a query while one runs gets its answer.
+                    // No reply here: the measurement runs in a child and
+                    // can take seconds. The lines follow as a `Usage`
+                    // message stamped with this query's correlation id
+                    // (protocol 21), so other replies in between are
+                    // delivered to their own requests. One job at a time:
+                    // a query while one runs queues its id and gets the
+                    // same answer when the job completes.
                     if measuring.is_none() {
                         match super::usage::Job::start(&paths.layers, &paths.containers, Path::new(container::VOLUMES)) {
-                            Ok(job) => measuring = Some(job),
+                            Ok(job) => {
+                                measuring = Some(job);
+                                pending_usage_ids.push(reply_id);
+                            }
                             Err(e) => {
                                 // Answered at once, unmeasured, rather than
                                 // left to the daemon's wait.
                                 eprintln!("kiri-init: system df: {e}");
                                 kiri_proto::encode_usage(&mut out, &[] as &[String]);
+                                kiri_proto::stamp_request_id(&mut out, reply_id);
                                 conn.write_all(&out)?;
                             }
                         }
+                    } else {
+                        pending_usage_ids.push(reply_id);
                     }
                     continue;
                 }
@@ -1334,6 +1369,7 @@ fn serve_loop(
                     }
                 }
             }
+            kiri_proto::stamp_request_id(&mut out, reply_id);
             conn.write_all(&out)?;
         }
     }
