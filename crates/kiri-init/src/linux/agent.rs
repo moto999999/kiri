@@ -20,7 +20,7 @@ use super::{fsnotify, layers, meminfo_full, sys};
 /// rather than the agent holding unbounded memory.
 const MAX_PENDING_INPUT: usize = 2 * kiri_proto::INPUT_WINDOW;
 
-struct Proc {
+pub(super) struct Proc {
     run: Process,
     received_ns: u64,
     cloned_ns: u64,
@@ -32,15 +32,20 @@ struct Proc {
     /// held the pty open, as while systemd reopens /dev/console. Kept, and
     /// looked at again shortly, rather than taken for the end of output.
     tty_hup: Option<std::time::Instant>,
+    /// M2.20: a CRIU-restored root adopted but not yet committed
+    /// (between the post-restore and pre-resume barriers). While
+    /// set: not enterable, never `finish()`ed, invisible to
+    /// lifecycle queries that act on a Running container.
+    pub(super) restoring: bool,
 }
 
 impl Proc {
     /// The one rule for what may be entered (exec, copy): a container's
     /// own process, not an exec; its root in place; its setup not failed;
-    /// not exited. Nothing may enter a container before its root is in
-    /// place.
+    /// not exited; and (M2.20) not a still-restoring adopted root.
+    /// Nothing may enter a container before its root is in place.
     fn enterable(&self) -> bool {
-        self.run.container.is_none() && self.run.entered() && self.exited.is_none()
+        self.run.container.is_none() && self.run.entered() && self.exited.is_none() && !self.restoring
     }
 }
 
@@ -88,7 +93,7 @@ fn checkpoint_view(
 ) -> super::checkpoint::ContainerView {
     let root = procs
         .values()
-        .find(|p| p.run.id == engine_id && p.run.container.is_none() && p.exited.is_none());
+        .find(|p| p.run.id == engine_id && p.run.container.is_none() && p.exited.is_none() && !p.restoring);
     super::checkpoint::ContainerView {
         root_pid: root.map(|p| p.run.pid),
         exec_count: procs
@@ -221,6 +226,11 @@ fn serve_loop(
     // stdio pipes and guardian until discarded.
     let mut restore_preps: HashMap<String, super::restore_prepare::PreparedRestore> =
         HashMap::new();
+    // M2.20 restore execution state machine (at most one restore
+    // in flight; event-driven inside this loop — see
+    // `linux/restore_exec.rs`). Its RPC/guardian fds join the poll
+    // set below; the loop keeps serving everything else meanwhile.
+    let mut restore_exec: Option<super::restore_exec::RestoreExec> = None;
     let restore_mounts: std::sync::Arc<dyn super::restore_prepare::MountOps> =
         std::sync::Arc::new(super::restore_prepare::RealMountOps);
     super::restore_prepare::cleanup_stale_restore(paths, &super::restore_prepare::RealCgroupCtl, std::path::Path::new("/run/kiri"));
@@ -300,6 +310,15 @@ fn serve_loop(
             fs_events.raise_some();
             if !fs_events.is_empty() {
                 timeout = 0;
+            }
+        }
+        if let Some(x) = &restore_exec {
+            for fd in x.poll_fds() {
+                fds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+            }
+            if let Some(w) = x.wake_in() {
+                let ms = w.as_millis().min(i32::MAX as u128) as i32;
+                timeout = if timeout < 0 { ms } else { timeout.min(ms) };
             }
         }
         // SAFETY: `fds` is a valid array of pollfd of the given length.
@@ -494,6 +513,21 @@ fn serve_loop(
             drain_signals(&sigfd);
             reap(procs, pending_exits);
         }
+        // M2.20: one restore state-machine step (notifications,
+        // barriers, kill/commit). Between steps the loop above
+        // served every other fd normally.
+        if restore_exec.is_some() {
+            let report = {
+                let mut ctx = super::restore_exec::ExecCtx { procs, pending: pending_exits };
+                restore_exec.as_mut().expect("checked above").step(&mut ctx)
+            };
+            if let Some(report) = report {
+                restore_exec = None;
+                out.clear();
+                kiri_proto::encode_restore_execute_report(&mut out, &report);
+                conn.write_all(&out)?;
+            }
+        }
         if !host_process && super::relay::take_vm_relays_crash() {
             vm_relays = super::relay::start_vm_relays(net::HOST_ADDR, net::HOST_RELAY_PORT, net::EGRESS_RELAY_PORT)
                 .inspect_err(|e| eprintln!("kiri-init: restarting VM host relays: {e}"))
@@ -504,7 +538,7 @@ fn serve_loop(
         // then tear containers down after the host already has its answer.
         let done: Vec<libc::pid_t> = procs
             .iter()
-            .filter(|(_, p)| p.exited.is_some() && p.run.stdout.is_none() && p.run.stderr.is_none())
+            .filter(|(_, p)| p.exited.is_some() && p.run.stdout.is_none() && p.run.stderr.is_none() && !p.restoring)
             .map(|(pid, _)| *pid)
             .collect();
         for pid in done {
@@ -677,6 +711,86 @@ fn serve_loop(
                     };
                     kiri_proto::encode_restore_prepare_discard_report(&mut out, &report)
                 }
+                Ok(Msg::RestoreExecuteQuery { attempt_id, timeout_secs }) => {
+                    // M2.20 agent-internal restore execution (no
+                    // public/daemon API). Takes the prepared
+                    // attempt out of `restore_preps`; the reply
+                    // comes from the state machine when the
+                    // transaction finishes (the loop stays live).
+                    if restore_exec.is_some() {
+                        let report = kiri_proto::RestoreExecuteReportOwned {
+                            ok: false,
+                            error_code: kiri_proto::restore_prep::ERR_EXECUTION_FAILED.to_string(),
+                            stage: kiri_proto::restore_prep::STAGE_EXEC_SPAWN,
+                            detail: "another restore is already in progress".to_string(),
+                            degraded: false,
+                            attempt_id: attempt_id.to_string(),
+                            checkpoint_id: String::new(),
+                            new_container_id: String::new(),
+                            root_pid: 0,
+                            root_starttime: 0,
+                            criu_pid: 0,
+                            criu_exit_code: -1,
+                            helpers_killed: 0,
+                            criu_success: false,
+                        };
+                        kiri_proto::encode_restore_execute_report(&mut out, &report)
+                    } else if let Some(prepared) = restore_preps.remove(attempt_id) {
+                        let hooks = super::restore_exec::FaultHooks::from_env();
+                        let (exec, report) = super::restore_exec::RestoreExec::start(
+                            prepared,
+                            timeout_secs,
+                            hooks,
+                            pending_exits,
+                        );
+                        match (exec, report) {
+                            (Some(x), None) => {
+                                restore_exec = Some(x);
+                                continue; // reply comes from the state machine
+                            }
+                            (None, Some(rep)) => {
+                                kiri_proto::encode_restore_execute_report(&mut out, &rep)
+                            }
+                            _ => {
+                                let report = kiri_proto::RestoreExecuteReportOwned {
+                                    ok: false,
+                                    error_code: kiri_proto::restore_prep::ERR_EXECUTION_FAILED.to_string(),
+                                    stage: kiri_proto::restore_prep::STAGE_EXEC_SPAWN,
+                                    detail: "restore start inconsistent".to_string(),
+                                    degraded: false,
+                                    attempt_id: attempt_id.to_string(),
+                                    checkpoint_id: String::new(),
+                                    new_container_id: String::new(),
+                                    root_pid: 0,
+                                    root_starttime: 0,
+                                    criu_pid: 0,
+                                    criu_exit_code: -1,
+                                    helpers_killed: 0,
+                                    criu_success: false,
+                                };
+                                kiri_proto::encode_restore_execute_report(&mut out, &report)
+                            }
+                        }
+                    } else {
+                        let report = kiri_proto::RestoreExecuteReportOwned {
+                            ok: false,
+                            error_code: kiri_proto::restore_prep::ERR_EXECUTION_FAILED.to_string(),
+                            stage: kiri_proto::restore_prep::STAGE_EXEC_SPAWN,
+                            detail: "unknown prepared attempt".to_string(),
+                            degraded: false,
+                            attempt_id: attempt_id.to_string(),
+                            checkpoint_id: String::new(),
+                            new_container_id: String::new(),
+                            root_pid: 0,
+                            root_starttime: 0,
+                            criu_pid: 0,
+                            criu_exit_code: -1,
+                            helpers_killed: 0,
+                            criu_success: false,
+                        };
+                        kiri_proto::encode_restore_execute_report(&mut out, &report)
+                    }
+                }
                 Ok(Msg::StatsRequest) => {
                     let (mem_total_kib, mem_available_kib, mem_balloon_kib, mem_committed_kib) =
                         meminfo_full();
@@ -755,7 +869,19 @@ fn serve_loop(
                     // Its namespaces are entered through /proc/<pid>: only a
                     // container still running, never one exited under a freed pid.
                     // The container's own seccomp profile goes with it, if it has one.
-                    match running_pid(procs, spec.container_id).and_then(|pid| procs.get(&pid).map(|p| (pid, p.run.seccomp.clone()))) {
+                    // M2.20: a restored container's compiled profile is not
+                    // in the artifact and cannot be reconstructed exactly
+                    // yet — reject Exec rather than run it weaker/different.
+                    let restored_root = procs
+                        .values()
+                        .any(|p| p.run.id == spec.container_id && p.run.container.is_none() && p.run.restored && p.exited.is_none());
+                    match restored_root {
+                        true => Msg::Error(&format!(
+                            "exec into restored container {} is not supported yet: original seccomp profile cannot be reconstructed exactly (M2.20)",
+                            spec.container_id
+                        ))
+                        .encode(&mut out),
+                        false => match running_pid(procs, spec.container_id).and_then(|pid| procs.get(&pid).map(|p| (pid, p.run.seccomp.clone()))) {
                         None => Msg::Error(&format!("container {} is not running", spec.container_id)).encode(&mut out),
                         Some((pid, profile)) => match container::exec(&spec, pid, paths, &profile) {
                             Ok(run) => {
@@ -765,6 +891,7 @@ fn serve_loop(
                             }
                             Err(e) => Msg::Error(&container::start_error(&format!("exec in {}", spec.container_id), &e)).encode(&mut out),
                         },
+                        }
                     }
                 }
                 Ok(Msg::Input { id, data }) => {
@@ -805,7 +932,7 @@ fn serve_loop(
                     continue;
                 }
                 Ok(Msg::Kill { id, signal }) => {
-                    if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none()) {
+                    if let Some(p) = procs.values_mut().find(|p| p.run.id == id && p.exited.is_none() && !p.restoring) {
                         // A child still filling a new volume finishes first
                         // (see `Process::wait_root`); one that ended before
                         // its root was ready has failed its start, and is
@@ -1270,7 +1397,7 @@ fn running_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid
 /// A running container's init (not an exec), its root in place or not: for
 /// what only touches its cgroup or network namespace.
 fn live_pid(procs: &HashMap<libc::pid_t, Proc>, id: &str) -> Option<libc::pid_t> {
-    procs.iter().find(|(_, p)| p.run.container.is_none() && p.run.id == id && p.exited.is_none()).map(|(pid, _)| *pid)
+    procs.iter().find(|(_, p)| p.run.container.is_none() && p.run.id == id && p.exited.is_none() && !p.restoring).map(|(pid, _)| *pid)
 }
 
 /// The init of a container whose network namespace may be joined: one
@@ -1410,7 +1537,40 @@ fn running_rootfs(procs: &HashMap<libc::pid_t, Proc>, paths: &Paths, id: &str) -
 }
 
 fn new_proc(run: Process, received_ns: u64, cloned_ns: u64) -> Proc {
-    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None }
+    Proc { run, received_ns, cloned_ns, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, restoring: false }
+}
+
+/// A restored root's pending `Proc` (M2.20): `restoring` until the
+/// executor commits it at the pre-resume barrier.
+pub(super) fn restoring_proc(run: Process) -> Proc {
+    let now = sys::boottime_ns();
+    Proc { run, received_ns: now, cloned_ns: now, exited: None, input: VecDeque::new(), close_stdin_when_drained: false, tty_hup: None, restoring: true }
+}
+
+/// Commits (or re-pends) a restored root's lifecycle state.
+pub(super) fn set_restoring(procs: &mut HashMap<libc::pid_t, Proc>, pid: libc::pid_t, restoring: bool) {
+    if let Some(p) = procs.get_mut(&pid) {
+        p.restoring = restoring;
+    }
+}
+
+/// Drops a restoring registration without `finish()` (failed
+/// restore: it never became a Running container). Returns the
+/// removed entry so the caller can drop it deliberately.
+pub(super) fn remove_restoring(procs: &mut HashMap<libc::pid_t, Proc>, pid: libc::pid_t) -> bool {
+    match procs.get(&pid) {
+        Some(p) if p.restoring => {
+            procs.remove(&pid);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Runs the generic reaper on behalf of the restore executor
+/// (kill transaction drain; same single consumption point).
+pub(super) fn reap_for_exec(procs: &mut HashMap<libc::pid_t, Proc>, pending: &mut PendingExits) {
+    reap(procs, pending);
 }
 
 fn reconcile_devsync(devsync: &mut super::devsync::DevSync, procs: &HashMap<libc::pid_t, Proc>) {

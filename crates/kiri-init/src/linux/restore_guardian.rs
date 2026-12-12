@@ -1190,6 +1190,10 @@ impl GuardianHandle for GuardianClient {
         Ok(killed)
     }
 
+    fn note_criu_exit_consumed(&mut self) {
+        self.criu_exit_consumed = true;
+    }
+
     fn guardian_pid(&self) -> i32 {
         self.child_pid
     }

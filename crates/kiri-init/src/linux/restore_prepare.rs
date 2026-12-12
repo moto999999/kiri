@@ -97,6 +97,11 @@ pub trait GuardianHandle: Send {
     /// (Err) while the proof is incomplete.
     fn disarm_success(&mut self, root_pid: i32, root_starttime: u64) -> Result<u32, String>;
 
+    /// Marks the CRIU exit consumed by the restore machine (C2
+    /// take), allowing guardian-side reaping afterwards. Default
+    /// no-op for handles without a spawned CRIU child.
+    fn note_criu_exit_consumed(&mut self) {}
+
     /// Guardian child pid (death detection), or -1.
     fn guardian_pid(&self) -> i32 {
         -1
@@ -654,6 +659,10 @@ pub struct RestoreFacts {
     pub ext_labels: [String; 3],
     pub required_criu_caps: Vec<String>,
     pub limits: Limits,
+    /// Artifact CRIU version + kernel release (compat facts).
+    pub criu_version: String,
+    pub kernel_release: String,
+    pub architecture: String,
 }
 
 impl RestoreFacts {
@@ -680,6 +689,9 @@ impl RestoreFacts {
             ext_labels: r.ext_labels.clone(),
             required_criu_caps: r.required_criu_caps.clone(),
             limits: r.limits,
+            criu_version: r.criu_version.clone(),
+            kernel_release: r.kernel_release.clone(),
+            architecture: r.architecture.clone(),
         }
     }
 }
@@ -874,12 +886,12 @@ impl PreparedRestore {
         self.guardian.as_deref_mut()
     }
 
-    /// Marks the attempt adopted: the restored `Process` now owns
-    /// base/cgroup/etc teardown, and this record's rollback must
-    /// not release them. The staging tree (images only) is removed
-    /// here; remaining fds (write ends, cgroup fd) are closed by
-    /// the caller beforehand.
-    pub fn mark_committed(mut self) {
+    /// Marks the attempt adopted (non-consuming form for the
+    /// restore executor, which owns the record in its state
+    /// machine): the restored `Process` now owns base/cgroup/etc
+    /// teardown, and this record's rollback must not release
+    /// them. The staging tree (images only) is removed here.
+    pub fn mark_committed_now(&mut self) {
         self.committed = true;
         self.guardian.take();
         self.pipes.take();
@@ -891,8 +903,12 @@ impl PreparedRestore {
         if !staging.as_os_str().is_empty() {
             let _ = super::rmtree::remove_tree(&staging);
         }
-        // Drop at scope end runs rollback, which is a no-op for a
-        // committed record (`committed` guard above).
+    }
+
+    /// Runs the rollback in place (executor failure paths own the
+    /// record inside their state machine). Returns degraded.
+    pub fn rollback_now(&mut self) -> bool {
+        self.rollback()
     }
 
     /// Rolls back in reverse dependency order. Idempotent: every

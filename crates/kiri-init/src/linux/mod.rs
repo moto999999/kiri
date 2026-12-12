@@ -26,6 +26,7 @@ mod rmtree;
 mod roots;
 mod restore_census;
 mod restore_criu;
+mod restore_exec;
 mod restore_extract;
 mod restore_guardian;
 mod restore_prepare;

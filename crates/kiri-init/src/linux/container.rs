@@ -131,6 +131,11 @@ pub struct Process {
     exec_go: Option<OwnedFd>,
     /// Keep `loopN` and `loopNpM` block device nodes synced in `/dev` (#977).
     pub devsync_loop: bool,
+    /// M2.20: this process was restored from a checkpoint artifact
+    /// and adopted by the agent (not spawned). Exec into it is
+    /// rejected until the original seccomp profile can be
+    /// reconstructed exactly (see `linux/restore_exec.rs`).
+    pub restored: bool,
 }
 
 /// Where a container's root stands (see [`Process::root`]).
@@ -326,6 +331,7 @@ impl Process {
             cancelled: false,
             exec_go: None,
             devsync_loop: false,
+            restored: false,
         }
     }
 
@@ -334,6 +340,50 @@ impl Process {
     pub fn starting_for_test(id: &str, pid: libc::pid_t, ready: OwnedFd, stderr: Option<OwnedFd>) -> Self {
         Process { starting: Some(ready), stderr, ..Process::for_test(id, pid) }
     }
+}
+
+impl Process {
+    /// The adopted process for a CRIU-restored container root
+    /// (M2.20): normal agent ownership (teardown, stdio, reaping)
+    /// over the prepared base/cgroup, flagged `restored` so Exec
+    /// stays rejected. `remove=false`: exiting keeps the
+    /// container directory like any stopped container.
+    pub fn restored_process(
+        id: &str,
+        pid: libc::pid_t,
+        stdout: Option<OwnedFd>,
+        stderr: Option<OwnedFd>,
+        stdin: Option<OwnedFd>,
+        netns: u64,
+        base: std::path::PathBuf,
+        cgroup: std::path::PathBuf,
+    ) -> Self {
+        Process {
+            id: id.to_owned(),
+            container: None,
+            pid,
+            stdout,
+            stderr,
+            stdin,
+            tty: false,
+            dns_entries: Vec::new(),
+            veths: Vec::new(),
+            uplinks: Vec::new(),
+            netns,
+            joins_netns: false,
+            seccomp: Vec::new(),
+            teardown: Some(Teardown { base, cgroup, remove: false, loop_mounts: Vec::new() }),
+            starting: None,
+            ended_before_ready: None,
+            refused: false,
+            filling: false,
+            cancelled: false,
+            exec_go: None,
+            devsync_loop: false,
+            restored: true,
+        }
+    }
+
 }
 
 #[derive(Debug)]
@@ -1181,6 +1231,7 @@ pub fn spawn(spec: &RunSpec<'_>, paths: &Paths, net: NetCtx<'_>) -> io::Result<P
         cancelled: false,
         exec_go,
         devsync_loop: (spec.flags & run_flags::PRIVILEGED != 0) && host.devsync_loop,
+        restored: false,
     })
 }
 
@@ -1554,6 +1605,7 @@ pub fn exec(spec: &ExecSpec<'_>, target_pid: libc::pid_t, paths: &Paths, profile
         cancelled: false,
         exec_go: None,
         devsync_loop: false,
+        restored: false,
     })
 }
 

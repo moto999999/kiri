@@ -744,7 +744,7 @@ fn real_fd_inode_inventory(
 /// to the v2 schema's `Option<String>` (`Label`/`NotEnabled` →
 /// `Some(..)`, `Unknown` → `None`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum LsmLabel {
+pub(super) enum LsmLabel {
     /// LSM active and its label read (`""` = proven unconfined).
     Label(String),
     /// LSM not active on this host, proven via the kernel's active-LSM
@@ -760,7 +760,7 @@ enum LsmLabel {
 /// characters outside `[a-z0-9_]`): a malformed list proves nothing
 /// about which LSMs are active. An empty (all-whitespace) list is a
 /// proven empty set — the kernel lists no LSMs when none are active.
-fn parse_active_lsms(text: &str) -> Option<std::collections::HashSet<String>> {
+pub(super) fn parse_active_lsms(text: &str) -> Option<std::collections::HashSet<String>> {
     let mut set = std::collections::HashSet::new();
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -829,7 +829,7 @@ fn clean_label(raw: &str) -> Option<String> {
 ///   two labels), and an empty shared file proves neither;
 /// * any read error (other than a missing per-LSM file, which falls
 ///   back) or malformed label → [`LsmLabel::Unknown`].
-fn attribute_lsm_labels(
+pub(super) fn attribute_lsm_labels(
     active: &Option<std::collections::HashSet<String>>,
     read_attr: &dyn Fn(&str) -> Result<String, std::io::Error>,
 ) -> (LsmLabel, LsmLabel) {
@@ -889,7 +889,7 @@ fn attribute_lsm_labels(
 /// proven label → `Some(label)`, proven not-enabled → `Some("")`
 /// (the schema defines `""` as proven-none: see `SecurityContext`),
 /// unknown → `None`.
-fn lsm_label_option(state: &LsmLabel) -> Option<String> {
+pub(super) fn lsm_label_option(state: &LsmLabel) -> Option<String> {
     match state {
         LsmLabel::Label(label) => Some(label.clone()),
         LsmLabel::NotEnabled => Some(String::new()),
