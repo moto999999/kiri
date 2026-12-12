@@ -419,6 +419,7 @@ if wait_log "$M/logs/agent-s11.log" "barrier-hold script=pre-resume" 90; then
 else
   fail "S11 hold never reached"; tail -30 "$M/logs/agent-s11.log" "$M/logs/exec-s11.log" 2>/dev/null
 fi
+journalctl -u m220sysd --no-pager -n 300 > "$M/logs/journal-s11.log" 2>/dev/null || true
 systemctl stop m220sysd >/dev/null 2>&1 || true
 sleep 2
 ACT=$(systemctl is-active m220sysd 2>/dev/null || echo missing)

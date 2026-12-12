@@ -336,7 +336,15 @@ pub fn kill_and_prove(
                 None => match empty_proof(dest_dir, dest_root) {
                     Ok(true) => match (snapshot().ok(), criu) {
                         (Some(s2), Some((cpid, _))) => {
-                            !s2.contains_key(&cpid) && descendants(&s2, cpid).is_empty()
+                            // A zombie CRIU (exited, awaiting reap by
+                            // the blocked loop) is gone for proof
+                            // purposes: it cannot act and its
+                            // descendants were reparented at exit.
+                            let criu_gone = match s2.get(&cpid) {
+                                None => true,
+                                Some(i) => i.state == b'Z',
+                            };
+                            criu_gone && descendants(&s2, cpid).is_empty()
                         }
                         _ => true,
                     },

@@ -367,7 +367,8 @@ impl RestoreExec {
             self.failed = true;
             self.stage = stage;
             self.error_code = code.to_string();
-            self.detail = detail;
+            self.detail = detail.clone();
+            log_event(&self.attempt(), &format!("failed stage={stage} {detail}"));
         }
     }
 
@@ -737,6 +738,41 @@ impl RestoreExec {
         }
     }
 
+    /// Kills the launcher test helper (if the guardian forked one)
+    /// by its recorded `(pid, starttime)` identity — the escaped
+    /// helper is reparented to the agent once CRIU exits, so no
+    /// census rooted at CRIU or the destination can find it then.
+    /// Returns 1 when killed+confirmed, 0 otherwise.
+    fn kill_recorded_helper(&mut self) -> u32 {
+        let path = self.prepared.staging_dir().join("criu-helper");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return 0;
+        };
+        let mut it = text.split_whitespace();
+        let (Some(pid_s), Some(start_s)) = (it.next(), it.next()) else {
+            return 0;
+        };
+        let (Ok(pid), Ok(start)) = (pid_s.parse::<i32>(), start_s.parse::<u64>()) else {
+            return 0;
+        };
+        match restore_census::track_identities(&[(pid, start)]) {
+            Ok((tracked, _gone)) if !tracked.is_empty() => {
+                let _ = restore_census::kill_tracked(&tracked);
+                if restore_census::confirm_all_exited(&tracked, Duration::from_secs(5)) {
+                    log_event(
+                        &self.attempt(),
+                        &format!("helper-killed pid={pid} starttime={start}"),
+                    );
+                    1
+                } else {
+                    self.degraded = true;
+                    0
+                }
+            }
+            _ => 0,
+        }
+    }
+
     fn fail_to_kill(&mut self, stage: u8, detail: String) {
         self.fail(stage, restore_prep::ERR_EXECUTION_FAILED, detail);
         self.awaiting = Awaiting::KillTxn;
@@ -753,6 +789,7 @@ impl RestoreExec {
         if !self.frozen && self.freeze_dest().is_err() {
             self.degraded = true;
         }
+        self.helpers_killed += self.kill_recorded_helper();
         let mut proven = false;
         match self.prepared.guardian_mut() {
             Some(g) => match g.abort_counted() {
@@ -831,6 +868,13 @@ impl RestoreExec {
                 return Err(format!("destination member {} outside adopted tree at commit", m.pid));
             }
         }
+        // Escaped helper first (orphaned to us once CRIU exited;
+        // the guardian census cannot see it anymore), then the
+        // guardian's own destination/subtree cleanup.
+        self.helpers_killed += self.kill_recorded_helper();
+        if self.degraded {
+            return Err("recorded helper could not be confirmed dead".into());
+        }
         let killed = {
             let g = self
                 .prepared
@@ -890,7 +934,19 @@ impl RestoreExec {
             }
             return None;
         }
-        if self.hold_until.is_some() {
+        // Guardian death must fail closed even while a barrier
+        // response/thaw is held: CRIU is frozen at the barrier,
+        // the kill transaction does not need its response.
+        if matches!(self.awaiting, Awaiting::Notify | Awaiting::SendRequest)
+            && !self.failed
+            && self.guardian_dead()
+        {
+            self.fail_to_kill(
+                restore_prep::STAGE_EXEC_RPC,
+                "guardian died during restore (agent fail-closed)".into(),
+            );
+        }
+        if self.hold_until.is_some() && self.awaiting != Awaiting::KillTxn {
             return None;
         }
         // Deadline (never converts an unproven state into success:

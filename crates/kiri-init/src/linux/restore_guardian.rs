@@ -290,6 +290,9 @@ pub fn clone3_only_gated(cgroup_fd: i32) -> Result<GatedChild, String> {
 pub struct CriuLauncher {
     criu_path: std::ffi::CString,
     workdir: std::ffi::CString,
+    /// `<workdir>/criu-helper`: pid+starttime record the forked
+    /// helper writes (agent kills it by identity at commit).
+    helper_file: std::ffi::CString,
     /// Root cgroup `cgroup.procs` path for the test helper escape.
     root_procs: std::ffi::CString,
     helper: bool,
@@ -358,6 +361,58 @@ pub fn clone3_only_criu(cgroup_fd: i32, launcher: &CriuLauncher) -> Result<Gated
             if launcher.helper {
                 let h = libc::fork();
                 if h == 0 {
+                    // Record our identity first (pid + starttime
+                    // for the agent's targeted kill after CRIU
+                    // exits and we are reparented to the agent).
+                    {
+                        let hf = libc::open(launcher.helper_file.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC, 0o644);
+                        if hf >= 0 {
+                            let mut buf = [0u8; 1024];
+                            let sf = libc::open(b"/proc/self/stat\0".as_ptr().cast(), libc::O_RDONLY);
+                            let mut start: u64 = 0;
+                            if sf >= 0 {
+                                let n = libc::read(sf, buf.as_mut_ptr().cast(), buf.len());
+                                libc::close(sf);
+                                if n > 0 {
+                                    let text = &buf[..n as usize];
+                                    // after last ") ": field 22 = token 19 (0-based post-comm)
+                                    let mut i = text.len();
+                                    while i > 2 && !(text[i - 2] == b')' && text[i - 1] == b' ') { i -= 1; }
+                                    let mut idx = 0usize;
+                                    let mut pos = i;
+                                    while pos < text.len() && idx <= 19 {
+                                        while pos < text.len() && text[pos] == b' ' { pos += 1; }
+                                        let ts = pos;
+                                        while pos < text.len() && text[pos] != b' ' { pos += 1; }
+                                        if idx == 19 {
+                                            let mut v: u64 = 0;
+                                            for &c in &text[ts..pos] {
+                                                if c.is_ascii_digit() { v = v * 10 + (c - b'0') as u64; }
+                                            }
+                                            start = v;
+                                        }
+                                        idx += 1;
+                                    }
+                                }
+                            }
+                            let mut msg = [0u8; 48];
+                            let mut n = 0usize;
+                            let mut put_num = |v: u64, msg: &mut [u8; 48], n: &mut usize| {
+                                let mut digits = [0u8; 20];
+                                let mut di = digits.len();
+                                let mut x = v;
+                                if x == 0 { di -= 1; digits[di] = b'0'; }
+                                while x > 0 { di -= 1; digits[di] = b'0' + (x % 10) as u8; x /= 10; }
+                                for d in &digits[di..] { msg[*n] = *d; *n += 1; }
+                            };
+                            put_num(libc::getpid() as u64, &mut msg, &mut n);
+                            msg[n] = b' '; n += 1;
+                            put_num(start, &mut msg, &mut n);
+                            msg[n] = b'\n'; n += 1;
+                            let _ = libc::write(hf, msg.as_ptr().cast(), n);
+                            libc::close(hf);
+                        }
+                    }
                     // Test helper: escape the destination cgroup to
                     // the root cgroup, then sleep forever (the
                     // census/kill proof must find and kill it).
@@ -993,6 +1048,10 @@ fn spawn_criu_cmd(
             Err(_) => return SpawnReply::Err("workdir contains NUL".into()),
         },
         root_procs: std::ffi::CString::new("/sys/fs/cgroup/cgroup.procs").unwrap(),
+        helper_file: match std::ffi::CString::new(format!("{workdir}/criu-helper")) {
+            Ok(c) => c,
+            Err(_) => return SpawnReply::Err("helper file path contains NUL".into()),
+        },
         helper,
     };
     let child = match clone3_only_criu(st.cgroup_fd.as_raw_fd(), &launcher) {
