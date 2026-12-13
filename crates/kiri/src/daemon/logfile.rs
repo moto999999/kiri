@@ -237,6 +237,10 @@ struct CriSink {
     file: Option<File>,
     buf: Vec<u8>,
     warned: bool,
+    /// Last flush (M2.23): full lines flush at most this cadence so
+    /// kubelet (which tails the file directly) sees output promptly
+    /// without a write syscall per line under flood.
+    last_flush: Instant,
 }
 
 /// The newest records, encoded as in a file, and where the oldest kept
@@ -318,6 +322,7 @@ impl Log {
             file: None,
             buf: Vec::new(),
             warned: false,
+            last_flush: Instant::now(),
         });
         self.open_cri();
         true
@@ -374,18 +379,31 @@ impl Log {
             Stream::Stderr => "stderr",
         };
         let tag = if full { "F" } else { "P" };
-        let mut full_buf = false;
+        let mut flush_now = false;
         if let Some(cri) = self.cri.as_mut() {
+            let was_empty = cri.buf.is_empty();
             cri.buf
                 .extend_from_slice(format!("{stamp} {stream_name} {tag} ").as_bytes());
             cri.buf.extend_from_slice(line);
             if !full {
                 cri.buf.push(b'\n');
             }
-            full_buf = cri.buf.len() >= FLUSH_BYTES;
+            // M2.23: a completed line flushes promptly so kubelet's
+            // direct file reads see running containers' output:
+            // immediately when nothing was buffered (a lone early
+            // line must not wait), otherwise rate-limited to 100 ms
+            // between flushes; partials wait for the 32 KiB
+            // watermark. Before this, a container that wrote one
+            // early line then went quiet left the CRI file empty
+            // until exit (critest multi-container log failure).
+            flush_now = cri.buf.len() >= FLUSH_BYTES
+                || (full && (was_empty || cri.last_flush.elapsed() >= Duration::from_millis(100)));
         }
-        if full_buf {
+        if flush_now {
             self.flush_cri();
+            if let Some(cri) = self.cri.as_mut() {
+                cri.last_flush = Instant::now();
+            }
         }
     }
 
@@ -417,6 +435,7 @@ impl Log {
             cri.file = None;
         }
         cri.buf.clear();
+        cri.last_flush = Instant::now();
     }
 
     /// `ReopenContainerLog`: forgets the open CRI file (after flushing)
@@ -1183,6 +1202,24 @@ mod tests {
         log.remove();
         assert!(!dir.exists());
         assert!(cri_path.exists());
+        let _ = fs::remove_dir_all(&cri_dir);
+    }
+
+    /// M2.23: a single full line written to a running container's CRI
+    /// log is visible in the file without an explicit flush or exit
+    /// (kubelet tails the file directly; critest multi-container log).
+    #[test]
+    fn cri_tee_full_line_is_visible_without_explicit_flush() {
+        let dir = tmp("cri-tee-prompt");
+        let cri_dir = tmp("cri-tee-prompt-out");
+        let cri_path = cri_dir.join("app").join("0.log");
+        let mut log =
+            Log::new(dir.clone(), &LogConfig::default()).with_cri_path(cri_path.to_str().unwrap());
+        log.append(Stream::Stdout, 1_700_000_000_000_000_001, b"hello\n");
+        // No log.flush() call: the record must already be in the file.
+        let content = fs::read_to_string(&cri_path).unwrap();
+        assert!(content.contains("stdout F hello\n"), "{content:?}");
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cri_dir);
     }
 }
