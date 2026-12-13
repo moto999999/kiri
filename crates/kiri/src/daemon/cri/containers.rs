@@ -2277,7 +2277,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let lock = self.sandbox_lock_for_container(&container_id).await?;
         let _guard = lock.lock().await;
 
-        let (sandbox_id, record) = {
+        let (sandbox_id, mut record) = {
             let store = self
                 .pod_store()
                 .lock()
@@ -2298,6 +2298,39 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             .probe_workload(record.engine_container_id.clone())
             .await;
         let state = container_wire_state(record.state, probe.map(|(status, _)| status));
+
+        // Natural exit convergence (M2.23): a container that exited on
+        // its own (no Stop RPC) still carries its stale Running record
+        // with exit_code 0 — reporting that was wrong (critest AppArmor
+        // touch container: denied by policy, exited 1, reported 0).
+        // Converge the record from the Engine probe exactly as the
+        // Stopping-resume path in stop_container does, and derive the
+        // OOMKill reason from the Engine's oom_killed flag.
+        let mut reason = String::new();
+        if let Some((EngineStatus::Exited, code)) = probe {
+            if record.state == WorkloadState::Running {
+                let finished = unix_ns();
+                self.persist_workload_state(&sandbox_id, &container_id, |r| {
+                    r.state = WorkloadState::Exited;
+                    r.exit_code = code;
+                    r.finished_ns = Some(finished);
+                })?;
+                record.state = WorkloadState::Exited;
+                record.exit_code = code;
+                record.finished_ns = Some(finished);
+            }
+            if let Some(engine_id) = record.engine_container_id.clone() {
+                let engine = self.engine();
+                let oom = tokio::task::spawn_blocking(move || {
+                    engine.with(&engine_id, |c| c.oom_killed).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if oom {
+                    reason = "OOMKilled".to_string();
+                }
+            }
+        }
 
         // The kubelet log path is advertised only when an active CRI
         // sink exists on the Engine container (M2.6a): pre-M2.5c
@@ -2364,7 +2397,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     ..Default::default()
                 }),
                 image_ref: record.image.image_ref.clone(),
-                reason: String::new(),
+                reason,
                 message: String::new(),
                 labels: record
                     .labels
@@ -6097,6 +6130,64 @@ mod tests {
         assert_eq!(status.state, ContainerState::ContainerExited as i32);
         assert_eq!(status.exit_code, 5);
         assert!(status.finished_at > 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.23: a container that exits naturally (no Stop RPC) must
+    /// report its real exit code / finished time, converge its
+    /// durable record, and carry the OOMKilled reason when the
+    /// Engine saw an OOM kill.
+    #[tokio::test]
+    async fn status_converges_natural_exit_and_oom_reason() {
+        let root = fixture_root("status-natural-exit");
+        let (svc, engine) = ready_fixture(&root, "status-natural-sandbox");
+        let id = create_workload(&svc, "status-natural-sandbox", "app", &[]).await;
+        start_workload(&svc, &engine, &id).await;
+        let engine_id = workload_of(&svc, "status-natural-sandbox", &id)
+            .engine_container_id
+            .unwrap();
+        engine.exit_for_test(&engine_id, 3);
+
+        let status = svc
+            .container_status(ContainerStatusRequest {
+                container_id: id.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status.state, ContainerState::ContainerExited as i32);
+        assert_eq!(status.exit_code, 3);
+        assert!(status.finished_at > 0);
+        assert_eq!(status.reason, "");
+        // The durable record converged (no Stop RPC was involved).
+        let record = workload_of(&svc, "status-natural-sandbox", &id);
+        assert_eq!(record.state, WorkloadState::Exited);
+        assert_eq!(record.exit_code, 3);
+        assert!(record.finished_ns.is_some());
+
+        // OOM variant: reason OOMKilled, exit 137.
+        let id2 = create_workload(&svc, "status-natural-sandbox", "app2", &[]).await;
+        start_workload(&svc, &engine, &id2).await;
+        let engine_id2 = workload_of(&svc, "status-natural-sandbox", &id2)
+            .engine_container_id
+            .unwrap();
+        engine.exit_for_test_oom(&engine_id2, 137);
+        let status2 = svc
+            .container_status(ContainerStatusRequest {
+                container_id: id2.clone(),
+                verbose: false,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap();
+        assert_eq!(status2.state, ContainerState::ContainerExited as i32);
+        assert_eq!(status2.exit_code, 137);
+        assert_eq!(status2.reason, "OOMKilled");
         let _ = fs::remove_dir_all(&root);
     }
 

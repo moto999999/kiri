@@ -11063,13 +11063,25 @@ impl Engine {
             // Subscribe before the process exists, so no output is missed.
             e.attached.push(tx);
             let config = e.config.clone();
-            let (security, caps) = st
+            // Execs inherit the container's security posture (M2.23):
+            // an exec in a privileged container is privileged (full
+            // caps) and an exec with no user runs as the container's
+            // user — the ExecConfig contract ("exec --privileged, or
+            // any exec in a privileged container"). The CRI layer
+            // cannot express either, so this derivation belongs here.
+            let (security, caps, container_privileged, container_user) = st
                 .containers
                 .get(&container_id)
                 .map(|c| {
                     (
                         c.spec.security_flags() & !run_flags::READONLY_ROOTFS,
-                        c.spec.caps,
+                        if c.spec.privileged {
+                            u64::MAX
+                        } else {
+                            c.spec.caps
+                        },
+                        c.spec.privileged,
+                        c.spec.user.clone(),
                     )
                 })
                 .unwrap_or_default();
@@ -11079,7 +11091,7 @@ impl Engine {
                 .get(&container_id)
                 .map(|c| c.spec.exec_opts())
                 .unwrap_or_default();
-            exec_security = (security, caps, opts);
+            exec_security = (security, caps, opts, container_privileged, container_user);
             let mut env = st
                 .containers
                 .get(&container_id)
@@ -11115,7 +11127,7 @@ impl Engine {
         if config.stdin {
             flags |= run_flags::STDIN;
         }
-        if config.privileged {
+        if config.privileged || exec_security.3 {
             flags |= run_flags::PRIVILEGED;
         }
         flags |= exec_security.0;
@@ -11181,6 +11193,12 @@ impl Engine {
                 }
             }
         }
+        // No explicit exec user: run as the container's user (above).
+        let exec_user = if config.user.is_empty() {
+            exec_security.4.clone()
+        } else {
+            config.user.clone()
+        };
         let started = self.vm().and_then(|vm| {
             vm.exec(
                 &container_id,
@@ -11188,7 +11206,7 @@ impl Engine {
                 &config.argv,
                 &env,
                 &config.cwd,
-                &config.user,
+                &exec_user,
                 flags,
                 exec_security.1,
                 &exec_security.2,
@@ -15060,6 +15078,16 @@ impl Engine {
             id,
             code,
             oom: false,
+        });
+    }
+
+    /// Like [`Self::exit_for_test`] but the exit is an OOM kill
+    /// (M2.23 regression coverage for the CRI `OOMKilled` reason).
+    pub(super) fn exit_for_test_oom(&self, id: &str, code: i32) {
+        self.on_event(Event::Exited {
+            id,
+            code,
+            oom: true,
         });
     }
 }
