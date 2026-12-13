@@ -343,6 +343,11 @@ pub(crate) struct MountRecord {
     pub(crate) host_path: String,
     pub(crate) readonly: bool,
     pub(crate) mount_options: Vec<String>,
+    /// CRI `MountPropagation` wire value (0=PRIVATE, 1=HOST_TO_CONTAINER
+    /// /rslave, 2=BIDIRECTIONAL/rshared; M2.23). `#[serde(default)]`
+    /// keeps pre-M2.23 records loadable as PRIVATE.
+    #[serde(default)]
+    pub(crate) propagation: i32,
 }
 
 /// The image identity following Kiri's existing Store convention (see
@@ -1407,6 +1412,7 @@ mod tests {
                 host_path: "/host/data".to_string(),
                 readonly: true,
                 mount_options: vec!["noexec".to_string()],
+                propagation: 0,
             }],
             state: WorkloadState::Running,
             created_ns: unix_ns(),

@@ -2365,6 +2365,10 @@ pub(super) struct Mount {
     /// after the bind; a failed remount fails the start rather than leaving
     /// a silently weaker mount.
     bind_flags: libc::c_ulong,
+    /// Propagation change after the bind (`MS_SLAVE|MS_REC` for
+    /// `rslave`, `MS_SHARED|MS_REC` for `rshared`, 0 = leave the
+    /// default private propagation; M2.23 CRI mount propagation).
+    propagation: libc::c_ulong,
     /// Loopback ext4 volume mount acquired for this container (released on stop).
     loop_mount: Option<String>,
 }
@@ -2651,7 +2655,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, bind_flags: 0, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, bind_flags: 0, propagation: 0, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2735,6 +2739,20 @@ fn parse_mount_lines_opts<'a>(
                     bind_flags |= flag;
                 }
             }
+            // Propagation words (M2.23): rslave/rshared applied after
+            // the bind in `apply_mount_labeled`; both together are
+            // contradictory — refuse rather than pick one silently.
+            let propagation = match (flags.contains(&"rslave"), flags.contains(&"rshared")) {
+                (true, true) => {
+                    if let Some(path) = &loop_mount {
+                        super::volmount::release_loop(path);
+                    }
+                    return Err(bad());
+                }
+                (true, false) => libc::MS_SLAVE | libc::MS_REC,
+                (false, true) => libc::MS_SHARED | libc::MS_REC,
+                (false, false) => 0,
+            };
             out.push(Mount {
                 source: Some(source),
                 within,
@@ -2747,6 +2765,7 @@ fn parse_mount_lines_opts<'a>(
                 tmpfs_opts: None,
                 tmpfs_flags: 0,
                 bind_flags,
+                propagation,
                 loop_mount,
             });
         }
@@ -3354,6 +3373,13 @@ pub(super) fn apply_mount_labeled(
             let (attrs, flags) = bind_remount_attrs(m.bind_flags, m.ro);
             remount_recursive(&at.proc_path(), attrs, flags, m.ro)?;
         }
+    }
+    if m.propagation != 0 {
+        // CRI mount propagation (M2.23): after the bind (and any
+        // remount), make the target slave/shared recursively. A
+        // failure fails the start — never a silently private mount
+        // where propagation was asked for.
+        sys::mount(c"", &target, c"", m.propagation, None)?;
     }
     if !privileged {
         harden_cgroup_mounts(root, t)?;
@@ -6336,7 +6362,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, bind_flags: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, bind_flags: 0, propagation: 0, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -7131,8 +7157,15 @@ mod tests {
         let parsed = super::parse_mount_lines([format!("{}\t/data\tro", a.display()).as_str()].into_iter()).unwrap();
         assert!(parsed[0].ro);
         assert_eq!(parsed[0].bind_flags, 0);
+        assert_eq!(parsed[0].propagation, 0);
 
-        for bad in ["noexec,exec", "nodev,dev", "nosuid,suid"] {
+        // M2.23 propagation words parse to recursive slave/shared.
+        let parsed = super::parse_mount_lines([format!("{}\t/data\trslave", a.display()).as_str()].into_iter()).unwrap();
+        assert_eq!(parsed[0].propagation, libc::MS_SLAVE | libc::MS_REC);
+        let parsed = super::parse_mount_lines([format!("{}\t/data\trshared", a.display()).as_str()].into_iter()).unwrap();
+        assert_eq!(parsed[0].propagation, libc::MS_SHARED | libc::MS_REC);
+
+        for bad in ["noexec,exec", "nodev,dev", "nosuid,suid", "rslave,rshared"] {
             let line = format!("{}\t/data\t{bad}", a.display());
             assert!(super::parse_mount_lines([line.as_str()].into_iter()).is_err(), "{bad}");
         }

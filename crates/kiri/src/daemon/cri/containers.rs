@@ -2350,7 +2350,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 host_path: m.host_path.clone(),
                 readonly: m.readonly,
                 selinux_relabel: false,
-                propagation: MountPropagation::PropagationPrivate as i32,
+                propagation: m.propagation,
                 uid_mappings: Vec::new(),
                 gid_mappings: Vec::new(),
                 recursive_read_only: false,

@@ -13,12 +13,13 @@
 //!
 //! Rejections are honest (never a silently weaker mount):
 //! - `image` / `image_sub_path` (image volume mounts) — unimplemented;
-//! - `selinux_relabel=true` — unimplemented (the Docker-side relabel flag
-//!   is a different mechanism; it is not claimed for CRI);
+//! - `selinux_relabel=true` on an SELinux host — unimplemented (on a
+//!   host without SELinux it is a no-op and accepted, M2.23);
 //! - `recursive_read_only=true` — unimplemented (the recursive semantics
 //!   are not claimed for CRI mounts; rejected honestly rather than faked);
 //! - uid/gid mappings — unimplemented (no user namespace support);
-//! - propagation other than `PRIVATE` — unimplemented;
+//! - propagation `HOST_TO_CONTAINER`/`BIDIRECTIONAL` — applied by the
+//!   agent as rslave/rshared after the bind (M2.23);
 //! - more than one mount entry targeting the same destination — rejected;
 //! - unknown, malformed or contradictory option words — `invalid_argument`;
 //! - invalid paths — `invalid_argument`.
@@ -134,8 +135,10 @@ pub(crate) fn wire_text(what: &str, s: &str) -> Result<(), Status> {
 /// Behaviour, in order (every rejection is honest, never a silently
 /// weaker mount):
 /// 1. image/image_sub_path/image-volume mounts — rejected;
-/// 2. selinux_relabel / uid/gid mappings / recursive_read_only — rejected;
-/// 3. propagation other than PRIVATE (0) — rejected;
+/// 2. selinux_relabel (on an SELinux host) / uid/gid mappings /
+///    recursive_read_only — rejected;
+/// 3. propagation — PRIVATE/HOST_TO_CONTAINER/BIDIRECTIONAL recorded
+///    (M2.23), unknown wire values rejected;
 /// 4. container_path — required, absolute, control-character-free;
 /// 5. host_path — required, absolute, control-character-free;
 /// 6. mount_options — parsed and resolved (unknown/contradictory/
@@ -152,23 +155,29 @@ pub(crate) fn translate_mount(mount: &Mount) -> Result<MountRecord, Status> {
             "image_sub_path mounts are not supported at M2.3d",
         ));
     }
-    if mount.selinux_relabel {
+    if mount.selinux_relabel
+        && !matches!(
+            crate::daemon::selinux::host(),
+            crate::daemon::selinux::Host::Absent
+        )
+    {
+        // M2.23: on a host without SELinux the relabel request is a
+        // no-op (nothing to relabel) and is accepted; on an SELinux
+        // host it stays honestly unimplemented (CRI mounts carry no
+        // per-mount label machinery here).
         return Err(Status::unimplemented(
             "selinux_relabel mounts are not supported at M2.3d",
         ));
     }
-    if MountPropagation::try_from(mount.propagation)
-        .map(|p| p as i32)
-        .ok()
-        != Some(0)
-    {
-        // propagation 0 = PRIVATE; any other value is rejected. `try_from`
-        // fails on an unknown wire value, which also rejects.
-        return Err(Status::unimplemented(format!(
-            "mount propagation {prop:?} is not supported at M2.3d",
-            prop = MountPropagation::try_from(mount.propagation).ok()
-        )));
-    }
+    let propagation = match MountPropagation::try_from(mount.propagation) {
+        Ok(p) => p as i32,
+        Err(_) => {
+            return Err(Status::unimplemented(format!(
+                "mount propagation {} is not supported at M2.3d",
+                mount.propagation
+            )));
+        }
+    };
     if !mount.uid_mappings.is_empty() || !mount.gid_mappings.is_empty() {
         return Err(Status::unimplemented(
             "uid/gid mapping mounts are not supported at M2.3d",
@@ -213,6 +222,7 @@ pub(crate) fn translate_mount(mount: &Mount) -> Result<MountRecord, Status> {
         host_path,
         readonly,
         mount_options,
+        propagation,
     })
 }
 
@@ -253,6 +263,14 @@ pub(crate) fn engine_flags(record: &MountRecord) -> String {
         if matches!(word.as_str(), "noexec" | "nodev" | "nosuid") {
             flags.push(word.as_str());
         }
+    }
+    // M2.23: propagation rides the same flag words; the agent turns
+    // rslave/rshared into the matching make-slave/make-shared call
+    // after the bind (PRIVATE is the Linux default — no word).
+    match record.propagation {
+        1 => flags.push("rslave"),
+        2 => flags.push("rshared"),
+        _ => {}
     }
     flags.join(",")
 }
@@ -448,15 +466,17 @@ mod tests {
 
     #[test]
     fn unsupported_fields_rejected() {
-        // selinux_relabel
-        let err = translate_mount(&Mount {
+        // selinux_relabel: accepted as a no-op on this host (no
+        // SELinux — the daemon-wide host probe is Absent here and in
+        // the M2.23 VM); still rejected where SELinux is active.
+        let record = translate_mount(&Mount {
             container_path: "/data".into(),
             host_path: "/host/data".into(),
             selinux_relabel: true,
             ..Mount::default()
         })
-        .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        .unwrap();
+        assert_eq!(record.propagation, 0);
         // recursive_read_only
         let err = translate_mount(&Mount {
             container_path: "/data".into(),
@@ -486,15 +506,17 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
-        // propagation
-        let err = translate_mount(&Mount {
+        // propagation HOST_TO_CONTAINER is accepted (M2.23) and
+        // recorded; unknown wire values stay rejected (below).
+        let record = translate_mount(&Mount {
             container_path: "/data".into(),
             host_path: "/host/data".into(),
             propagation: 1,
             ..Mount::default()
         })
-        .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        .unwrap();
+        assert_eq!(record.propagation, 1);
+        assert_eq!(engine_flags(&record), "rslave");
         // unknown propagation wire value
         let err = translate_mount(&Mount {
             container_path: "/data".into(),
@@ -522,6 +544,7 @@ mod tests {
             host_path: "/host/data".into(),
             readonly: false,
             mount_options: vec!["rw".into(), "exec".into(), "dev".into(), "suid".into()],
+            propagation: 0,
         };
         assert_eq!(engine_flags(&record), "");
         let record = MountRecord {
@@ -529,6 +552,7 @@ mod tests {
             host_path: "/host/data".into(),
             readonly: false,
             mount_options: vec!["noexec".into(), "exec".into()],
+            propagation: 0,
         };
         assert_eq!(engine_flags(&record), "noexec");
         let record = MountRecord {
@@ -536,7 +560,8 @@ mod tests {
             host_path: "/host/data".into(),
             readonly: true,
             mount_options: vec!["ro".into(), "nosuid".into()],
+            propagation: 2,
         };
-        assert_eq!(engine_flags(&record), "ro,nosuid");
+        assert_eq!(engine_flags(&record), "ro,nosuid,rshared");
     }
 }
