@@ -38,9 +38,12 @@
 //! `device` label is fabricated); memory RSS/cache/max-usage (note
 //! `mem_max` is the cgroup memory *limit*, parsed from `memory.max`
 //! where `max` becomes 0 — it is not a historical maximum usage and
-//! is never reported as one); PSI pressure, swap, page faults,
-//! filesystem capacity/inodes, CPU spec quota/shares. No guest-agent
-//! protocol extension was needed for the supported set.
+//! is never reported as one); PSI pressure, swap usage, page faults,
+//! filesystem capacity/inodes. CPU spec quota/shares/period, memory
+//! spec limits and container start time joined at M2.23 from the
+//! Engine spec limits and the durable record (emitted only when
+//! configured/recorded). No guest-agent protocol extension was
+//! needed for the supported set.
 //!
 //! Units and precision: the pinned CRI schema carries only integer
 //! (`UInt64Value`) metric values, so CPU seconds are whole seconds —
@@ -178,6 +181,45 @@ const DESCRIPTOR_DEFS: &[DescriptorDef] = &[
         metric_type: MetricType::Gauge,
         label_keys: BASE_LABEL_KEYS,
     },
+    // M2.23: spec/start-time family from the Engine spec limits and
+    // the durable record (not the live sample). Each is emitted only
+    // when actually configured/recorded — never for unset limits.
+    DescriptorDef {
+        name: "container_spec_cpu_period",
+        help: "CPU period in microseconds, as configured for the container.",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
+    DescriptorDef {
+        name: "container_spec_cpu_quota",
+        help: "CPU quota in microseconds, as configured for the container.",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
+    DescriptorDef {
+        name: "container_spec_cpu_shares",
+        help: "CPU shares as configured for the container.",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
+    DescriptorDef {
+        name: "container_spec_memory_limit_bytes",
+        help: "Memory limit in bytes, as configured for the container.",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
+    DescriptorDef {
+        name: "container_spec_memory_swap_limit_bytes",
+        help: "Memory swap limit in bytes, as configured for the container.",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
+    DescriptorDef {
+        name: "container_start_time_seconds",
+        help: "Start time of the container in seconds (unix epoch).",
+        metric_type: MetricType::Gauge,
+        label_keys: BASE_LABEL_KEYS,
+    },
 ];
 
 /// The definition for one metric name, if Kiri advertises it.
@@ -273,6 +315,7 @@ fn container_metrics_from_sample(
     sandbox: &PodSandboxRecord,
     record: &ContainerRecord,
     sample: &kiri_proto::ContainerStats,
+    limits: &crate::daemon::engine::Limits,
 ) -> Vec<Metric> {
     use kiri_proto::avail;
     let labels = container_labels(sandbox, record);
@@ -325,6 +368,34 @@ fn container_metrics_from_sample(
     }
     if sample.has(avail::PIDS) {
         push("container_processes", u64::from(sample.pids));
+    }
+    // M2.23 spec/start-time family: from the Engine spec limits and
+    // the durable record, emitted only when actually configured /
+    // recorded (0/unset means "not configured" in Kiri's Limits
+    // semantics — never a fabricated zero).
+    if limits.cpu_period > 0 {
+        push("container_spec_cpu_period", u64::from(limits.cpu_period));
+    }
+    if limits.cpu_quota > 0 {
+        push("container_spec_cpu_quota", limits.cpu_quota as u64);
+    }
+    if limits.cpu_shares > 0 {
+        push("container_spec_cpu_shares", limits.cpu_shares);
+    }
+    if limits.memory_max > 0 {
+        push("container_spec_memory_limit_bytes", limits.memory_max);
+    }
+    if limits.memory_swap > 0 {
+        push(
+            "container_spec_memory_swap_limit_bytes",
+            limits.memory_swap as u64,
+        );
+    }
+    if let Some(started_ns) = record.started_ns {
+        push(
+            "container_start_time_seconds",
+            started_ns / 1_000_000_000,
+        );
     }
     out
 }
@@ -416,7 +487,25 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                     if prefer {
                         network_sample = Some(sample);
                     }
-                    let metrics = container_metrics_from_sample(sandbox, record, &sample);
+                    // Spec limits for the M2.23 spec family come from
+                    // the Engine container's recorded Spec (brief
+                    // in-memory read via spawn_blocking, like probes).
+                    let limits = match &record.engine_container_id {
+                        Some(engine_id) => {
+                            let engine = self.engine();
+                            let engine_id = engine_id.clone();
+                            tokio::task::spawn_blocking(move || {
+                                engine
+                                    .with(&engine_id, |c| c.spec.limits.clone())
+                                    .unwrap_or_default()
+                            })
+                            .await
+                            .unwrap_or_default()
+                        }
+                        None => crate::daemon::engine::Limits::default(),
+                    };
+                    let metrics =
+                        container_metrics_from_sample(sandbox, record, &sample, &limits);
                     if !metrics.is_empty() {
                         container_metrics.push(ContainerMetrics {
                             container_id: record.container_id.clone(),
@@ -547,6 +636,12 @@ mod tests {
         "container_network_transmit_bytes_total",
         "container_network_transmit_packets_total",
         "container_processes",
+        "container_spec_cpu_period",
+        "container_spec_cpu_quota",
+        "container_spec_cpu_shares",
+        "container_spec_memory_limit_bytes",
+        "container_spec_memory_swap_limit_bytes",
+        "container_start_time_seconds",
     ];
 
     fn svc(name: &str) -> (std::path::PathBuf, RuntimeServiceImpl) {
@@ -634,17 +729,15 @@ mod tests {
             "container_fs_limit_bytes",
             "container_fs_inodes_total",
             "container_fs_inodes_free",
-            // PSI, spec and misc families not measured.
+            // PSI and misc families not measured. (Spec limits and
+            // start time ARE advertised since M2.23 from the Engine
+            // spec / durable record — see EXPECTED_NAMES.)
             "container_pressure_cpu_stalled_seconds_total",
-            "container_spec_cpu_quota",
-            "container_spec_cpu_shares",
-            "container_spec_memory_limit_bytes",
             "container_file_descriptors",
             "container_sockets",
             "container_threads",
             "container_threads_max",
             "container_last_seen",
-            "container_start_time_seconds",
         ] {
             assert!(!names.contains(absent), "{absent} must not be advertised");
         }
@@ -742,6 +835,58 @@ mod tests {
             available: kiri_proto::avail::ALL,
             ..Default::default()
         }
+    }
+
+    /// M2.23: spec/start-time metrics come from the Engine spec
+    /// limits + durable record, only when configured/recorded.
+    #[test]
+    fn spec_and_start_time_metrics_follow_availability() {
+        let sandbox = sandbox_record(
+            "sb-spec",
+            "web",
+            RecordState::Ready,
+            None,
+            Vec::new(),
+        );
+        let mut record = workload("ctr-spec", "eng-1", WorkloadState::Running);
+        let unset = container_metrics_from_sample(
+            &sandbox,
+            &record,
+            &sample_a(),
+            &crate::daemon::engine::Limits::default(),
+        );
+        let names: Vec<&str> = unset.iter().map(|m| m.name.as_str()).collect();
+        // Unset record start + unset limits: sample family only.
+        assert!(!names.contains(&"container_start_time_seconds"));
+        assert!(!names.contains(&"container_spec_memory_limit_bytes"));
+        assert!(!names.contains(&"container_spec_cpu_shares"));
+
+        record.started_ns = Some(1_700_000_000_500_000_000);
+        let with_limits = container_metrics_from_sample(
+            &sandbox,
+            &record,
+            &sample_a(),
+            &crate::daemon::engine::Limits {
+                memory_max: 64 * 1024 * 1024,
+                memory_swap: 64 * 1024 * 1024,
+                cpu_period: 100_000,
+                cpu_quota: 20_000,
+                cpu_shares: 1024,
+                ..Default::default()
+            },
+        );
+        let get = |n: &str| {
+            with_limits
+                .iter()
+                .find(|m| m.name == n)
+                .map(|m| m.value.clone().unwrap().value)
+        };
+        assert_eq!(get("container_start_time_seconds"), Some(1_700_000_000));
+        assert_eq!(get("container_spec_memory_limit_bytes"), Some(67_108_864));
+        assert_eq!(get("container_spec_memory_swap_limit_bytes"), Some(67_108_864));
+        assert_eq!(get("container_spec_cpu_period"), Some(100_000));
+        assert_eq!(get("container_spec_cpu_quota"), Some(20_000));
+        assert_eq!(get("container_spec_cpu_shares"), Some(1024));
     }
 
     struct Fx {
