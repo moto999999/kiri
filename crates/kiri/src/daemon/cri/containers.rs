@@ -651,11 +651,13 @@ fn validate_container_config(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
-    // 9. Log path — required, relative to the sandbox log directory.
+    // 9. Log path — relative to the sandbox log directory when set.
+    // Empty is accepted (M2.23 critest evidence: most suite
+    // containers are created without a log_path; only log-reading
+    // specs set one): it means no CRI log sink for this container
+    // (`cri_log_path_for` already maps empty to no sink), never a
+    // fabricated joined path.
     let log_path = config.log_path.trim().to_string();
-    if log_path.is_empty() {
-        return Err(Status::invalid_argument("config.log_path is required"));
-    }
     wire_text("log_path", &log_path)?;
     if log_path.starts_with('/') {
         return Err(Status::invalid_argument(format!(
@@ -6416,6 +6418,35 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{bad}: {err}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.23: most critest containers carry no log_path; empty is
+    /// accepted and means no CRI log sink (empty Engine cri_log_path).
+    #[tokio::test]
+    async fn create_accepts_empty_log_path() {
+        let root = fixture_root("cri-log-empty");
+        let (svc, engine) = ready_fixture(&root, "cri-log-empty-sandbox");
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.log_path = String::new();
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "cri-log-empty-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        let id = resp.get_ref().container_id.clone();
+        let record = workload_of(&svc, "cri-log-empty-sandbox", &id);
+        assert_eq!(record.log_path, "");
+        let cri_log_path = engine
+            .with(
+                &record.engine_container_id.clone().unwrap(),
+                |c| c.spec.cri_log_path.clone(),
+            )
+            .unwrap();
+        assert_eq!(cri_log_path, "", "no sink is fabricated for an empty log_path");
         let _ = fs::remove_dir_all(&root);
     }
 
