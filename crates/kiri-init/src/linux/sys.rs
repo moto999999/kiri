@@ -161,6 +161,27 @@ pub const MOUNT_ATTR_NOEXEC: u64 = 0x0000_0008;
 
 /// Recursively sets `attr_set` mount attributes on `target` and every mount
 /// beneath it via `mount_setattr(2)`.
+/// `mount_setattr(2)` on exactly one mount (no `AT_RECURSIVE`):
+/// the non-recursive counterpart of [`mount_setattr_recursive`]
+/// (M2.23: a plain bind mount's readonly/security flags apply to
+/// that mount only, never to submounts beneath it).
+pub fn mount_setattr(target: &CStr, attr_set: u64) -> io::Result<()> {
+    let attr = MountAttr { attr_set, ..Default::default() };
+    // SAFETY: `target` is a valid NUL-terminated path and `attr` is a valid
+    // `mount_attr` struct of the passed size.
+    let ret = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            0 as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    check(ret as _, &format!("mount_setattr {}", target.to_string_lossy())).map(drop)
+}
+
 pub fn mount_setattr_recursive(target: &CStr, attr_set: u64) -> io::Result<()> {
     let attr = MountAttr { attr_set, ..Default::default() };
     // SAFETY: `target` is a valid NUL-terminated path and `attr` is a valid

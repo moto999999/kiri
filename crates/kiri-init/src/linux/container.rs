@@ -3201,6 +3201,24 @@ fn remount_recursive(target: &CStr, attr_set: u64, remount_flags: libc::c_ulong,
     Ok(())
 }
 
+/// Single-mount counterpart of [`remount_recursive`] (M2.23): sets
+/// exactly `attr_set`/`remount_flags` on `target` itself, leaving
+/// submounts beneath it untouched. A plain `ro` bind (Docker and CRI
+/// alike) is non-recursive — recursive-readonly is a distinct,
+/// explicitly requested mode Kiri does not claim — so a tmpfs
+/// submount under a read-only bind stays writable, as runc leaves it.
+fn remount_single_mount(
+    target: &CStr,
+    attr_set: u64,
+    remount_flags: libc::c_ulong,
+    readonly: bool,
+) -> io::Result<()> {
+    if sys::mount_setattr(target, attr_set).is_ok() {
+        return Ok(());
+    }
+    remount_single(target, remount_flags, None, readonly)
+}
+
 /// A bind mount's `mount_setattr` attributes and `MS_BIND | MS_REMOUNT`
 /// flags for its requested security flags plus its readonly contract.
 fn bind_remount_attrs(bind_flags: libc::c_ulong, ro: bool) -> (u64, libc::c_ulong) {
@@ -3371,15 +3389,19 @@ pub(super) fn apply_mount_labeled(
             remount_ro_recursive(&at.proc_path(), CGROUP_RO_ATTRS, CGROUP_RO_FLAGS)?;
         } else {
             let (attrs, flags) = bind_remount_attrs(m.bind_flags, m.ro);
-            remount_recursive(&at.proc_path(), attrs, flags, m.ro)?;
+            remount_single_mount(&at.proc_path(), attrs, flags, m.ro)?;
         }
     }
     if m.propagation != 0 {
         // CRI mount propagation (M2.23): after the bind (and any
-        // remount), make the target slave/shared recursively. A
-        // failure fails the start — never a silently private mount
+        // remount), make the target slave/shared recursively. The
+        // target is re-opened after the bind so the path resolves to
+        // the mount itself, not the directory it covers (changing
+        // propagation through the covered dir's fd path fails EINVAL).
+        // A failure fails the start — never a silently private mount
         // where propagation was asked for.
-        sys::mount(c"", &target, c"", m.propagation, None)?;
+        let at = inroot::open(root, t, Last::Exists)?;
+        sys::mount(c"", &at.proc_path(), c"", m.propagation, None)?;
     }
     if !privileged {
         harden_cgroup_mounts(root, t)?;
