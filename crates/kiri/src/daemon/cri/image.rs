@@ -124,13 +124,28 @@ fn is_untagged_name(name: &str) -> bool {
     name.starts_with("sha256:")
 }
 
+/// A digest-form entry name (`repo@sha256:…`, as recorded when an
+/// image is pulled by digest): a repository digest reference, never
+/// a tag (M2.23 critest G7: digest-pulled images report empty
+/// `repo_tags` and the ref under `repo_digests`).
+fn is_digest_ref_name(name: &str) -> bool {
+    name.contains('@')
+}
+
+/// Whether an entry name is a real tag (`repo:tag`).
+fn is_tag_name(name: &str) -> bool {
+    !is_untagged_name(name) && !is_digest_ref_name(name)
+}
+
 impl ImageGroup {
     /// The entry that speaks for the group: the first tagged one if any,
-    /// else the first (untagged entries carry the same config/layers).
+    /// else the first (untagged/digest entries carry the same
+    /// config/layers).
     fn primary(&self) -> &StoreImage {
         self.entries
             .iter()
-            .find(|e| !is_untagged_name(&e.name))
+            .find(|e| is_tag_name(&e.name))
+            .or_else(|| self.entries.iter().find(|e| !is_untagged_name(&e.name)))
             .unwrap_or(&self.entries[0])
     }
 
@@ -141,7 +156,7 @@ impl ImageGroup {
     fn repo_tags(&self) -> Vec<String> {
         let mut tags = Vec::new();
         for e in &self.entries {
-            if !is_untagged_name(&e.name) && !tags.contains(&e.name) {
+            if is_tag_name(&e.name) && !tags.contains(&e.name) {
                 tags.push(e.name.clone());
             }
         }
@@ -1173,6 +1188,49 @@ mod tests {
         let b = images.iter().find(|i| i.id == CFG_B).unwrap();
         assert!(b.repo_tags.is_empty(), "untagged entry has no tags: {b:?}");
         assert!(b.repo_digests.is_empty());
+    }
+
+    /// M2.23 critest G7: an image pulled by digest is stored under
+    /// its `repo@digest` name; CRI must report it under
+    /// `repo_digests` with empty `repo_tags` (and a tagged sibling
+    /// in the same group must not leak the digest ref into tags).
+    #[tokio::test]
+    async fn digest_form_entry_is_repo_digest_not_repo_tag() {
+        let (_root, engine, svc) = engine_fixture("digest-form");
+        put(&engine, entry("example/app:v1", CFG_A));
+        put(
+            &engine,
+            entry(
+                "example/app@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+                CFG_A,
+            ),
+        );
+        put(
+            &engine,
+            entry(
+                "example/solo@sha256:5555555555555555555555555555555555555555555555555555555555555555",
+                CFG_B,
+            ),
+        );
+
+        let resp = svc
+            .list_images(Request::new(ListImagesRequest { filter: None }))
+            .await
+            .unwrap();
+        let images = &resp.get_ref().images;
+        assert_eq!(images.len(), 2, "{images:?}");
+        let a = images.iter().find(|i| i.id == CFG_A).unwrap();
+        assert_eq!(a.repo_tags, ["example/app:v1"]);
+        assert_eq!(
+            a.repo_digests,
+            ["example/app@sha256:2222222222222222222222222222222222222222222222222222222222222222"]
+        );
+        let b = images.iter().find(|i| i.id == CFG_B).unwrap();
+        assert!(b.repo_tags.is_empty(), "digest-only group has no tags: {b:?}");
+        assert_eq!(
+            b.repo_digests,
+            ["example/solo@sha256:5555555555555555555555555555555555555555555555555555555555555555"]
+        );
     }
 
     #[tokio::test]
