@@ -98,6 +98,10 @@ pub(crate) struct AttachSession {
     pub stdout: bool,
     pub stderr: bool,
     pub tty: bool,
+    /// `ContainerConfig.stdin_once` (M2.23): when true, this (the
+    /// first) attach session closes the workload's stdin at session
+    /// end, however the session ended.
+    pub stdin_once: bool,
 }
 
 /// Immutable PortForward session data, captured by the PortForward RPC.

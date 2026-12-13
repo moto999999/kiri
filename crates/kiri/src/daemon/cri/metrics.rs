@@ -917,6 +917,7 @@ mod tests {
             labels: BTreeMap::new(),
             annotations: BTreeMap::new(),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state,
             created_ns: 1,

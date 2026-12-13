@@ -381,6 +381,11 @@ pub(crate) struct ContainerRecord {
     pub(crate) annotations: BTreeMap<String, String>,
     /// Path relative to the sandbox's `log_directory`.
     pub(crate) log_path: String,
+    /// `ContainerConfig.stdin_once` (M2.23): the first attach session
+    /// consumes and closes stdin. `#[serde(default)]` keeps
+    /// pre-M2.23 records loadable as false.
+    #[serde(default)]
+    pub(crate) stdin_once: bool,
     pub(crate) mounts: Vec<MountRecord>,
     pub(crate) state: WorkloadState,
     /// Unix nanoseconds.
@@ -1407,6 +1412,7 @@ mod tests {
             labels: BTreeMap::from([("app".to_string(), "web".to_string())]),
             annotations: BTreeMap::from([("a".to_string(), "b".to_string())]),
             log_path: "app/0.log".to_string(),
+            stdin_once: false,
             mounts: vec![MountRecord {
                 container_path: "/data".to_string(),
                 host_path: "/host/data".to_string(),

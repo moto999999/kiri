@@ -951,6 +951,17 @@ pub(crate) async fn run_attach<W>(
     let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, relay_handle).await;
     let _ = tokio::time::timeout(ATTACH_WRITE_TIMEOUT, cmd_handle).await;
 
+    // stdin_once (M2.23): the first attach session consumes the
+    // container's stdin — however this session ended (disconnect
+    // included), close it now. A repeated close is a no-op at the
+    // agent, so a client stdin-EOF that already closed it above is
+    // harmless. Containers without stdin_once keep the established
+    // detach-leaves-stdin-alone semantics.
+    if session.stdin_once {
+        let close_stdin = attach.close_stdin.clone();
+        let _ = close_stdin();
+    }
+
     // Report the truth about how the subscription ended. Only a real
     // container exit is a success; overflow and shutdown/loss are
     // failures (attempted on the error stream, themselves time-boxed
@@ -1050,7 +1061,7 @@ pub(crate) fn session_handler(
 async fn resolve_running_container(
     svc: &RuntimeServiceImpl,
     container_id: &str,
-) -> Result<String, Status> {
+) -> Result<(String, bool), Status> {
     let lock = svc.sandbox_lock_for_container(container_id).await?;
     let _guard = lock.lock().await;
     let record = {
@@ -1075,7 +1086,7 @@ async fn resolve_running_container(
             "container {container_id} is not running"
         )));
     }
-    Ok(engine_id)
+    Ok((engine_id, record.stdin_once))
 }
 
 fn require_any_stream(stdin: bool, stdout: bool, stderr: bool) -> Result<(), Status> {
@@ -1102,7 +1113,7 @@ impl RuntimeServiceImpl {
             return Err(Status::invalid_argument("cmd is required"));
         }
         require_any_stream(request.stdin, request.stdout, request.stderr)?;
-        let engine_container_id = resolve_running_container(self, &container_id).await?;
+        let (engine_container_id, _) = resolve_running_container(self, &container_id).await?;
         let kind = SessionKind::Exec(ExecSession {
             cri_container_id: container_id,
             engine_container_id,
@@ -1133,7 +1144,8 @@ impl RuntimeServiceImpl {
             return Err(Status::invalid_argument("container_id is required"));
         }
         require_any_stream(request.stdin, request.stdout, request.stderr)?;
-        let engine_container_id = resolve_running_container(self, &container_id).await?;
+        let (engine_container_id, stdin_once) =
+            resolve_running_container(self, &container_id).await?;
         let kind = SessionKind::Attach(AttachSession {
             cri_container_id: container_id,
             engine_container_id,
@@ -1141,6 +1153,7 @@ impl RuntimeServiceImpl {
             stdout: request.stdout,
             stderr: request.stderr,
             tty: request.tty,
+            stdin_once,
         });
         let token = self
             .streaming()
@@ -1458,6 +1471,7 @@ mod tests {
             stdout: true,
             stderr: true,
             tty: false,
+            stdin_once: false,
         }
     }
 
@@ -1690,6 +1704,45 @@ mod tests {
             "{:?}",
             state.events.lock().unwrap()
         );
+    }
+
+    /// M2.23: with stdin_once, the first attach session closing
+    /// (disconnect) closes the workload's stdin — unlike the
+    /// detach-leaves-stdin-alone semantics asserted above.
+    #[tokio::test]
+    async fn attach_disconnect_with_stdin_once_closes_stdin() {
+        let (backend, state) = FakeBackend::new(FakeMode::Echo);
+        let mut session = attach_session();
+        session.stdin_once = true;
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (server_read, server_write) = tokio::io::split(server_io);
+        let (conn, rx) = SpdyConnection::new(server_read, server_write);
+        let mut client = RawClient::new(client_io);
+        let runner = tokio::spawn(async move {
+            let backend: Arc<dyn RemoteBackend> = backend;
+            run_attach(conn, rx, session, "v4.channel.k8s.io".to_string(), backend).await
+        });
+
+        client.open_stream(1, "error").await;
+        client.open_stream(3, "stdin").await;
+        client.open_stream(5, "stdout").await;
+        client.open_stream(7, "stderr").await;
+        for _ in 0..4 {
+            client
+                .read_until("syn reply", |kind, _, _, _| kind == "control 2")
+                .await;
+        }
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), runner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            has_event(&state, "close_stdin"),
+            "{:?}",
+            state.events.lock().unwrap()
+        );
+        assert!(!has_event(&state, "terminate"));
     }
 
     #[tokio::test]
@@ -2002,6 +2055,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 annotations: BTreeMap::new(),
                 log_path: "main/0.log".into(),
+                stdin_once: false,
                 mounts: Vec::new(),
                 state,
                 created_ns: 1,
@@ -2194,6 +2248,7 @@ mod tests {
             stdout: true,
             stderr: false,
             tty: false,
+            stdin_once: false,
         };
         // Both tokens are minted before the gate closes.
         let exec_token = manager

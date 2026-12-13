@@ -4083,6 +4083,7 @@ mod tests {
             labels: BTreeMap::from([("app".into(), "web".into())]),
             annotations: BTreeMap::from([("a".into(), "b".into())]),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state: WorkloadState::Running,
             created_ns: unix_ns(),

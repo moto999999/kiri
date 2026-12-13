@@ -515,6 +515,7 @@ struct ValidatedContainer {
     log_directory: String,
     tty: bool,
     open_stdin: bool,
+    stdin_once: bool,
     stop_signal: Option<u32>,
     limits: Limits,
     /// CRI unified cgroup entries + oom_score_adj (M2.6c), carried to
@@ -676,15 +677,11 @@ fn validate_container_config(
         )));
     }
 
-    // 10. stdin / TTY — stdin_once rejected honestly; `stdin` (streaming)
-    //     is allowed to record but is not functional yet — CRI says
-    //     OpenStdin only for interactive containers (no exec/attach at
-    //     M2.3c). tty recorded.
-    if config.stdin_once {
-        return Err(Status::unimplemented(
-            "stdin_once interactive streaming is not supported at M2.3c",
-        ));
-    }
+    // 10. stdin / TTY — `stdin` recorded; `stdin_once` accepted and
+    // recorded (M2.23): the first CRI attach session for such a
+    // container closes its stdin when the session ends
+    // (remotecommand `run_attach`), matching client stdin-EOF
+    // behaviour that already existed there. tty recorded.
 
     // 11. Stop signal — proto → numeric.
     let stop_signal = signal_number(config.stop_signal)?;
@@ -951,6 +948,7 @@ fn validate_container_config(
         log_directory: sandbox.log_directory.clone(),
         tty: config.tty,
         open_stdin: config.stdin,
+        stdin_once: config.stdin_once,
         stop_signal,
         limits,
         unified,
@@ -1378,6 +1376,7 @@ fn build_reservation(
         labels: validated.labels.clone(),
         annotations: validated.annotations.clone(),
         log_path: validated.log_path.clone(),
+        stdin_once: validated.stdin_once,
         mounts: validated.mounts.clone(),
         state: WorkloadState::Creating,
         created_ns: unix_ns(),
@@ -3885,18 +3884,8 @@ mod tests {
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
         assert!(err.message().contains("mount option"), "{}", err.message());
 
-        // stdin_once — unimplemented.
-        let mut config = valid_config("registry.k8s.io/test:1");
-        config.stdin_once = true;
-        let err = svc
-            .create_container(CreateContainerRequest {
-                pod_sandbox_id: "create-rejections-sandbox".into(),
-                config: Some(config),
-                sandbox_config: None,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        // (stdin_once acceptance is covered by
+        // `create_accepts_stdin_once_and_records_it` — M2.23.)
 
         // Image-based mounts — unimplemented.
         let mut config = valid_config("registry.k8s.io/test:1");
@@ -5285,6 +5274,7 @@ mod tests {
             labels: BTreeMap::new(),
             annotations: BTreeMap::new(),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state: WorkloadState::Removed,
             created_ns: unix_ns(),
@@ -5341,6 +5331,7 @@ mod tests {
                 labels: BTreeMap::new(),
                 annotations: BTreeMap::new(),
                 log_path: "app/0.log".into(),
+                stdin_once: false,
                 mounts: Vec::new(),
                 state: *state,
                 created_ns: unix_ns(),
@@ -5386,6 +5377,7 @@ mod tests {
             labels: BTreeMap::new(),
             annotations: BTreeMap::new(),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state: WorkloadState::Created,
             created_ns: unix_ns(),
@@ -5550,6 +5542,7 @@ mod tests {
             labels: BTreeMap::from([("app".into(), "web".into())]),
             annotations: BTreeMap::new(),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state,
             created_ns: unix_ns(),
@@ -6541,6 +6534,31 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2.23: stdin_once is accepted and recorded durably.
+    #[tokio::test]
+    async fn create_accepts_stdin_once_and_records_it() {
+        let root = fixture_root("cri-stdin-once");
+        let (svc, _engine) = ready_fixture(&root, "cri-stdin-once-sandbox");
+        let mut config = valid_config("registry.k8s.io/test:1");
+        config.stdin = true;
+        config.stdin_once = true;
+        let resp = svc
+            .create_container(CreateContainerRequest {
+                pod_sandbox_id: "cri-stdin-once-sandbox".into(),
+                config: Some(config),
+                sandbox_config: None,
+            })
+            .await
+            .unwrap();
+        let record = workload_of(
+            &svc,
+            "cri-stdin-once-sandbox",
+            &resp.get_ref().container_id,
+        );
+        assert!(record.stdin_once);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn reopen_container_log_succeeds_and_validates() {
         let root = fixture_root("cri-reopen-log");
@@ -6833,6 +6851,7 @@ mod tests {
             labels: BTreeMap::from([("app".into(), "web".into())]),
             annotations: BTreeMap::new(),
             log_path: "app/0.log".into(),
+            stdin_once: false,
             mounts: Vec::new(),
             state: WorkloadState::Created,
             created_ns: 1,
