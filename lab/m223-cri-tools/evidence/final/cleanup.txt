@@ -1,0 +1,170 @@
+post-suite crictl ps -a:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+post-suite crictl pods:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+post-suite crictl info:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+{
+  "cgroup_driver": "CGROUPFS",
+  "cni": "ready:kiri-bridge:loopback,bridge,portmap",
+  "cni_bin_dirs": "/opt/cni/bin:/var/lib/rancher/k3s/agent/bin:/var/lib/rancher/k3s/data/current/bin",
+  "cni_conf": "/etc/cni/net.d/10-bridge.conflist",
+  "cni_conf_dirs": "/etc/cni/net.d:/var/lib/rancher/k3s/agent/etc/cni/net.d",
+  "cni_network": "kiri-bridge",
+  "features": {
+    "mount_options": true
+  },
+  "runtimeHandlers": [
+    {
+      "features": {}
+    }
+  ],
+  "runtime_api_version": "v1",
+  "runtime_name": "Kiri",
+  "runtime_version": "0.0.0",
+  "status": {
+    "conditions": [
+      {
+        "message": "engine booted and the data directory is readable",
+        "reason": "EngineReady",
+        "status": true,
+        "type": "RuntimeReady"
+      },
+      {
+        "message": "CNI network \"kiri-bridge\" (/etc/cni/net.d/10-bridge.conflist) is usable: plugins loopback, bridge, portmap",
+        "reason": "CniReady",
+        "status": true,
+        "type": "NetworkReady"
+      }
+    ]
+  }
+}
+
+after cleanup crictl ps -a:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+after cleanup crictl pods:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+kiri processes:
+1831 /opt/m223/bin/kiri daemon
+kiri-init processes:
+2067 /opt/m223/bin/kiri-init
+cgroup dirs (kiri*):
+/sys/fs/cgroup/kiri
+cgroup root listing:
+cgroup.controllers
+cgroup.max.depth
+cgroup.max.descendants
+cgroup.pressure
+cgroup.procs
+cgroup.stat
+cgroup.subtree_control
+cgroup.threads
+cpu.pressure
+cpu.stat
+cpu.stat.local
+cpuset.cpus.effective
+cpuset.cpus.isolated
+cpuset.mems.effective
+dev-hugepages.mount
+dev-mqueue.mount
+init.scope
+io.cost.model
+io.cost.qos
+io.pressure
+io.prio.class
+io.stat
+kiri
+memory.numa_stat
+memory.pressure
+memory.reclaim
+memory.stat
+memory.zswap.writeback
+misc.capacity
+misc.current
+proc-sys-fs-binfmt_misc.mount
+sys-fs-fuse-connections.mount
+sys-kernel-config.mount
+sys-kernel-debug.mount
+sys-kernel-tracing.mount
+system.slice
+user.slice
+kiri mounts:
+  none
+final version/info:
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+Version:  0.1.0
+RuntimeName:  Kiri
+RuntimeVersion:  0.0.0
+RuntimeApiVersion:  v1
+time="2026-12-13T12:04:13Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+{
+  "cgroup_driver": "CGROUPFS",
+  "cni": "ready:kiri-bridge:loopback,bridge,portmap",
+  "cni_bin_dirs": "/opt/cni/bin:/var/lib/rancher/k3s/agent/bin:/var/lib/rancher/k3s/data/current/bin",
+  "cni_conf": "/etc/cni/net.d/10-bridge.conflist",
+  "cni_conf_dirs": "/etc/cni/net.d:/var/lib/rancher/k3s/agent/etc/cni/net.d",
+  "cni_network": "kiri-bridge",
+  "features": {
+    "mount_options": true
+  },
+  "runtimeHandlers": [
+    {
+      "features": {}
+    }
+  ],
+  "runtime_api_version": "v1",
+  "runtime_name": "Kiri",
+  "runtime_version": "0.0.0",
+  "status": {
+    "conditions": [
+      {
+        "message": "engine booted and the data directory is readable",
+        "reason": "EngineReady",
+        "status": true,
+        "type": "RuntimeReady"
+      },
+      {
+        "message": "CNI network \"kiri-bridge\" (/etc/cni/net.d/10-bridge.conflist) is usable: plugins loopback, bridge, portmap",
+        "reason": "CniReady",
+        "status": true,
+        "type": "NetworkReady"
+      }
+    ]
+  }
+}
+
+daemon log tail:
+2026-12-13T12:03:54.693Z INFO  container start id=b366d54e2592 name=ff19c5ff0b77719e5bd78668d62618df image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:03:54.693Z INFO  container exited id=b366d54e2592 name=ff19c5ff0b77719e5bd78668d62618df image=registry.k8s.io/e2e-test-images/busybox:1.29-2 exit_code=0
+2026-12-13T12:03:54.800Z INFO  container kill id=0f3f7a2b8460 name=14acb5f698d0c5df89784b0f7920f363 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:03:54.801Z INFO  container exited id=0f3f7a2b8460 name=14acb5f698d0c5df89784b0f7920f363 image=registry.k8s.io/pause:3.10.2 exit_code=0
+2026-12-13T12:03:54.801Z INFO  container stop id=0f3f7a2b8460 name=14acb5f698d0c5df89784b0f7920f363 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:03:54.804Z INFO  container destroy id=b366d54e2592 name=ff19c5ff0b77719e5bd78668d62618df image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:03:54.805Z INFO  container destroy id=0f3f7a2b8460 name=14acb5f698d0c5df89784b0f7920f363 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:03:54.808Z INFO  container create id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:03:54.810Z INFO  container start id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:03:54.840Z INFO  container create id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:03:54.844Z INFO  container start id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:00.849Z INFO  container kill id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:01.846Z WARN  container exited id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2 exit_code=143
+2026-12-13T12:04:01.847Z INFO  container stop id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:01.916Z INFO  container kill id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:01.916Z INFO  container exited id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2 exit_code=0
+2026-12-13T12:04:01.916Z INFO  container stop id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:01.920Z INFO  container destroy id=78604e3ac6a0 name=f6a517a237b5997a342834d8983136b5 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:01.921Z INFO  container destroy id=f58b7e16049c name=38a19e947f68590d44c335fdefc1da69 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:01.924Z INFO  container create id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:01.927Z INFO  container start id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:01.957Z INFO  container create id=1a6a0c04e412 name=c1f8d088a65dd9346b76b56e125fa939 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:01.960Z INFO  container start id=1a6a0c04e412 name=c1f8d088a65dd9346b76b56e125fa939 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:01.968Z WARN  container killed for memory name=c1f8d088a65dd9346b76b56e125fa939 exit_code=137 mem_available_mib=3382 psi_full_avg10=0 killed_by=kernel
+2026-12-13T12:04:01.968Z WARN  container exited id=1a6a0c04e412 name=c1f8d088a65dd9346b76b56e125fa939 image=registry.k8s.io/e2e-test-images/busybox:1.29-2 exit_code=137
+2026-12-13T12:04:06.053Z INFO  container kill id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:06.053Z INFO  container exited id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2 exit_code=0
+2026-12-13T12:04:06.054Z INFO  container stop id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2
+2026-12-13T12:04:06.066Z INFO  container destroy id=1a6a0c04e412 name=c1f8d088a65dd9346b76b56e125fa939 image=registry.k8s.io/e2e-test-images/busybox:1.29-2
+2026-12-13T12:04:06.067Z INFO  container destroy id=18748580a0e3 name=c84fc9a93cffcba162f020f156f51cb3 image=registry.k8s.io/pause:3.10.2

@@ -1,0 +1,6 @@
+RUN_LABEL summary: reports=143 failed=5 passed=103 skipped=35
+failed: [k8s.io] PodSandbox / runtime should support metrics operations / runtime should support returning metrics descriptors [Conformance]
+failed: [k8s.io] PodSandbox / runtime should support metrics operations / runtime should support listing pod sandbox metrics [Conformance]
+failed: [k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rshared' should support propagation from host to container and vice versa
+failed: [k8s.io] Security Context / SeccompProfilePath / should support seccomp unconfined on the container
+failed: [k8s.io] Security Context / SeccompProfilePath / should support nil profile, which is unconfined

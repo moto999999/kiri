@@ -1,0 +1,18 @@
+FOCUSED RUN (remediation iteration only): -ginkgo.focus=runtime should support running PodSandbox|runtime should support DNS config|runtime should support set hostname|should support seccomp localhost|should support safe sysctls|should support unsafe sysctls|public image with digest|should not return an error if not found|should support port mapping with host port
+RUN_LABEL=focused
+FOCUS=runtime should support running PodSandbox|runtime should support DNS config|runtime should support set hostname|should support seccomp localhost|should support safe sysctls|should support unsafe sysctls|public image with digest|should not return an error if not found|should support port mapping with host port
+COMMAND: critest --runtime-endpoint=unix:///run/kiri-cri-test/cri.sock --image-endpoint=unix:///run/kiri-cri-test/cri.sock --report-dir=/var/tmp/m223/focused/report -ginkgo.json-report=/var/tmp/m223/focused/critest.json -ginkgo.junit-report=/var/tmp/m223/focused/critest.junit.xml -ginkgo.vv -ginkgo.no-color -ginkgo.focus=runtime\ should\ support\ running\ PodSandbox\|runtime\ should\ support\ DNS\ config\|runtime\ should\ support\ set\ hostname\|should\ support\ seccomp\ localhost\|should\ support\ safe\ sysctls\|should\ support\ unsafe\ sysctls\|public\ image\ with\ digest\|should\ not\ return\ an\ error\ if\ not\ found\|should\ support\ port\ mapping\ with\ host\ port
+started: 2026-12-13T11:27:37+00:00
+critest exit=1 duration=31s
+FOCUSED RUN (remediation iteration only): -ginkgo.focus=runtime should support running PodSandbox|runtime should support DNS config|runtime should support set hostname|should support seccomp localhost|should support safe sysctls|should support unsafe sysctls|public image with digest|should not return an error if not found|should support port mapping with host port
+RUN_LABEL=focused
+FOCUS=runtime should support running PodSandbox|runtime should support DNS config|runtime should support set hostname|should support seccomp localhost|should support safe sysctls|should support unsafe sysctls|public image with digest|should not return an error if not found|should support port mapping with host port
+COMMAND: critest --runtime-endpoint=unix:///run/kiri-cri-test/cri.sock --image-endpoint=unix:///run/kiri-cri-test/cri.sock --report-dir=/var/tmp/m223/focused/report -ginkgo.json-report=/var/tmp/m223/focused/critest.json -ginkgo.junit-report=/var/tmp/m223/focused/critest.junit.xml -ginkgo.vv -ginkgo.no-color -ginkgo.focus=runtime\ should\ support\ running\ PodSandbox\|runtime\ should\ support\ DNS\ config\|runtime\ should\ support\ set\ hostname\|should\ support\ seccomp\ localhost\|should\ support\ safe\ sysctls\|should\ support\ unsafe\ sysctls\|public\ image\ with\ digest\|should\ not\ return\ an\ error\ if\ not\ found\|should\ support\ port\ mapping\ with\ host\ port
+started: 2026-12-13T11:29:39+00:00
+critest exit=0 duration=30s
+FOCUSED RUN (remediation iteration only): -ginkgo.focus=.*
+RUN_LABEL=focused
+FOCUS=.*
+COMMAND: critest --runtime-endpoint=unix:///run/kiri-cri-test/cri.sock --image-endpoint=unix:///run/kiri-cri-test/cri.sock --report-dir=/var/tmp/m223/focused/report -ginkgo.json-report=/var/tmp/m223/focused/critest.json -ginkgo.junit-report=/var/tmp/m223/focused/critest.junit.xml -ginkgo.vv -ginkgo.no-color -ginkgo.focus=.\*
+started: 2026-12-13T11:30:28+00:00
+critest exit=1 duration=240s

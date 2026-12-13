@@ -1,0 +1,21 @@
+RUN_LABEL summary: reports=143 failed=20 passed=88 skipped=35
+failed: [k8s.io] Container OOM / runtime should output OOMKilled reason / should terminate with exitCode 137 and reason OOMKilled
+failed: [k8s.io] Container Mount Readonly / runtime should support readonly mounts / should support non-recursive readonly mounts
+failed: [k8s.io] AppArmor / runtime should support deprecated apparmor_profile field / should enforce a apparmor_profile blocking writes
+failed: [k8s.io] AppArmor / runtime should support apparmor field / should enforce a apparmor_profile blocking writes
+failed: [k8s.io] AppArmor / runtime should prefer new apparmor field / should enforce a apparmor_profile blocking writes
+failed: [k8s.io] Container / runtime should support adding volume and device / runtime should support starting container with volume [Conformance]
+failed: [k8s.io] Container / runtime should support adding volume and device / runtime should support starting container with volume when host path is a symlink [Conformance]
+failed: [k8s.io] Streaming / runtime should support streaming interfaces / runtime should support attach [Conformance]
+failed: [k8s.io] Security Context / bucket / runtime should support RunAsUser
+failed: [k8s.io] Security Context / bucket / runtime should support RunAsUserName
+failed: [k8s.io] Security Context / bucket / runtime should support Privileged is true
+failed: [k8s.io] Security Context / SeccompProfilePath / should support seccomp unconfined on the container
+failed: [k8s.io] Security Context / SeccompProfilePath / should support nil profile, which is unconfined
+failed: [k8s.io] Security Context / SeccompProfilePath / runtime should ignore a seccomp profile that blocks setting hostname when privileged
+failed: [k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rprivate' should not support propagation
+failed: [k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rshared' should support propagation from host to container and vice versa
+failed: [k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rslave' should support propagation from host to container
+failed: [k8s.io] Multiple Containers [Conformance] / when running multiple containers in a pod / should support container log
+failed: [k8s.io] PodSandbox / runtime should support metrics operations / runtime should support returning metrics descriptors [Conformance]
+failed: [k8s.io] PodSandbox / runtime should support metrics operations / runtime should support listing pod sandbox metrics [Conformance]

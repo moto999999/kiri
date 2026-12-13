@@ -1,0 +1,15 @@
+label=final
+date=2026-12-13T13:01:41+01:00
+Kiri HEAD: c12e24910752eece00546294f56fa83093905c90
+Kiri branch: kiri-cri/docker-compatibility-fixes
+protected daemon/mod.rs sha256: ca7f0795336093487b7655ee94da0c61860e7f3ccb0cdc93a05b5d8959e8ba80
+protected xtask/src/main.rs sha256: d80f51a0f1ba9f39fb392aa5369fcfb14457b568c173dbc8a216404c7c9f682e
+cri-tools release: https://github.com/kubernetes-sigs/cri-tools/releases/tag/v1.37.0
+critest archive sha256: e39780b83deac72e3d70599a6641f4db7661b63ebe15aa6d9f6d46dde06a4c05 (critest-v1.37.0-linux-amd64.tar.gz)
+critest binary sha256: 27c1a839543551fb638fff23dd3248b3728b4a60328b28f9fb4d729a5205793f
+crictl archive sha256: 67c983ee8a6bbce73d39a186e633c5fe4f8a70e62171ac3bd92a9c1b2c601670 (crictl-v1.37.0-linux-amd64.tar.gz)
+crictl binary sha256: 8329d8bca6d1ca8357ec2ee45495002e2b5676945bafb1480853ab763dbc26b4
+cni-plugins archive sha256: ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853 (cni-plugins-linux-amd64-v1.10.0.tgz, guest networking tooling)
+host: Linux Juan-PC 7.3.7-2-cachyos #1 SMP PREEMPT_DYNAMIC Wed, 02 Dec 2026 09:05:15 +0000 x86_64 GNU/Linux
+9e0a83a4b7c1b982221e623be43231bee039324573b3e377f3b71684249ae0eb  /home/juanr/Proyectos/kiri-cri/kiri/target/fast/kiri
+3747f01bcc90c2de95a10f31a188c4e3e60e21ef6441ed5f7538d9b3c597ab35  /home/juanr/Proyectos/kiri-cri/kiri/target/fast/kiri-init

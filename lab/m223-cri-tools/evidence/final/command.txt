@@ -1,0 +1,5 @@
+RUN_LABEL=final
+FOCUS=none
+COMMAND: critest --runtime-endpoint=unix:///run/kiri-cri-test/cri.sock --image-endpoint=unix:///run/kiri-cri-test/cri.sock --report-dir=/var/tmp/m223/final/report -ginkgo.json-report=/var/tmp/m223/final/critest.json -ginkgo.junit-report=/var/tmp/m223/final/critest.junit.xml -ginkgo.vv -ginkgo.no-color
+started: 2026-12-13T12:02:13+00:00
+critest exit=1 duration=120s
