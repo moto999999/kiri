@@ -112,7 +112,7 @@ sha256sum "$REPO/target/fast/kiri" "$REPO/target/fast/kiri-init" | tee -a "$M_RO
 
 # --- VM lifecycle (stock 1A harness; fresh overlay when missing) -----------
 echo "=== VM bootstrap (fresh disposable overlay if missing) ==="
-if [ ! -f "$OVERLAY" ] && [ "${KEEP_VM:-0}" != "1" ]; then
+if [ ! -f "$OVERLAY" ]; then
   KIRI_LAB_APPROVED=1 "$LAB_ROOT/scripts/10-bootstrap-vm.sh" || exit 3
 fi
 [ -f "$OVERLAY" ] || { echo "overlay missing (KEEP_VM reuse requires an existing overlay)"; exit 3; }
