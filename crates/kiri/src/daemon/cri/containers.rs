@@ -1648,6 +1648,22 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             ));
         }
 
+        // Idempotent for a never-existing id (cri-api: StopContainer
+        // "must not return an error if the container has already been
+        // stopped"; M2.23 critest Idempotence specs stop a random
+        // UUID): probe before taking the sandbox lock, which itself
+        // resolves the container. CRI ids are runtime-generated
+        // UUIDs, so no create can race this probe with the same id.
+        {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            if find_container(&store, &container_id).is_err() {
+                return Ok(Response::new(StopContainerResponse {}));
+            }
+        }
+
         let lock = self.sandbox_lock_for_container(&container_id).await?;
         let _guard = lock.lock().await;
 
@@ -1663,9 +1679,10 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
 
         match record.state {
             WorkloadState::Removed => {
-                return Err(Status::not_found(format!(
-                    "no such container {container_id}"
-                )));
+                // Already removed (hence already stopped) — idempotent,
+                // mirroring the sandbox terminal-tombstone path and the
+                // never-existing-id probe above.
+                return Ok(Response::new(StopContainerResponse {}));
             }
             WorkloadState::Exited => {
                 // Already stopped — idempotent.
@@ -1810,9 +1827,11 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         }
     }
 
-    /// `RemoveContainer` — idempotent (`Removed → Ok`), rejects a still-
-    /// CREATING record honestly, persists the REMOVING intent before the
-    /// disruptive Engine removal, then persists the REMOVED tombstone.
+    /// `RemoveContainer` — idempotent (`Removed → Ok`, never-existing
+    /// id → Ok per cri-api "must not return an error if the container
+    /// has already been removed"), rejects a still-CREATING record
+    /// honestly, persists the REMOVING intent before the disruptive
+    /// Engine removal, then persists the REMOVED tombstone.
     /// Running containers are force-removed (docker `rm -f` semantics).
     pub(crate) async fn remove_container(
         &self,
@@ -1821,6 +1840,17 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let container_id = request.container_id.trim().to_string();
         if container_id.is_empty() {
             return Err(Status::invalid_argument("container_id is required"));
+        }
+
+        // Idempotent for a never-existing id (see stop_container).
+        {
+            let store = self
+                .pod_store()
+                .lock()
+                .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
+            if find_container(&store, &container_id).is_err() {
+                return Ok(Response::new(RemoveContainerResponse {}));
+            }
         }
 
         let lock = self.sandbox_lock_for_container(&container_id).await?;
@@ -5477,7 +5507,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_removed_is_not_found() {
+    async fn stop_removed_is_ok() {
+        // M2.23 critest Idempotence: already-removed (hence stopped)
+        // is success, mirroring the sandbox tombstone path.
         let root = fixture_root("stop-removed");
         let engine = boot_without_vm(&root);
         let svc = test_impl(&root, engine.clone());
@@ -5487,14 +5519,34 @@ mod tests {
             workload_record("stop-removed-workload", None, WorkloadState::Removed),
         );
 
-        let err = svc
-            .stop_container(StopContainerRequest {
-                container_id: "stop-removed-workload".into(),
-                timeout: 0,
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
+        svc.stop_container(StopContainerRequest {
+            container_id: "stop-removed-workload".into(),
+            timeout: 0,
+        })
+        .await
+        .unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// M2.23 critest Idempotence: stop/remove of a never-existing
+    /// container id must not error.
+    #[tokio::test]
+    async fn stop_remove_missing_container_is_ok() {
+        let root = fixture_root("stop-remove-missing");
+        let engine = boot_without_vm(&root);
+        let svc = test_impl(&root, engine.clone());
+
+        svc.stop_container(StopContainerRequest {
+            container_id: "never-existed".into(),
+            timeout: 0,
+        })
+        .await
+        .unwrap();
+        svc.remove_container(RemoveContainerRequest {
+            container_id: "never-existed".into(),
+        })
+        .await
+        .unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 

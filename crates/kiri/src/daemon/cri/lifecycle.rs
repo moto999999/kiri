@@ -421,18 +421,26 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         }
     }
 
-    // Hostname may only be empty when the pod network namespace is NODE.
+    // Hostname: empty is accepted (M2.23 critest evidence: the
+    // official suite's default pod configs carry no hostname for
+    // non-NODE sandboxes, and reference runtimes accept and default
+    // it — the pause Spec maps empty to the agent's default
+    // hostname). Kubelet always sets one. The cri-api proto comment
+    // ("could only be empty when NODE") is thus not enforced:
+    // rejecting it broke every direct CRI client shaped like the
+    // conformance suite while never affecting kubelet.
     let hostname = config.hostname.trim().to_string();
-    if hostname.is_empty() && !host_network {
-        return Err(Status::invalid_argument(
-            "hostname must be non-empty when the pod network namespace is not NODE",
-        ));
-    }
 
-    // Log directory is required — the CRI contract expects a host path.
-    if config.log_directory.trim().is_empty() {
-        return Err(Status::invalid_argument("config.log_directory is required"));
-    }
+    // Log directory: empty is accepted (same evidence — suite
+    // configs for hostname/portforward specs omit it). An empty
+    // directory means the sandbox's containers have no CRI log sink
+    // (their `log_path` stays empty), never a fabricated path.
+    // Whitespace-only normalizes to empty.
+    let log_directory = if config.log_directory.trim().is_empty() {
+        String::new()
+    } else {
+        config.log_directory.clone()
+    };
 
     // DNS config — normalized, validated, kept for the record. The record
     // is the source of truth for the Engine Spec translation (below); the
@@ -520,7 +528,7 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         pod_namespace: metadata.namespace.trim().to_string(),
         pod_attempt: metadata.attempt,
         hostname,
-        log_directory: config.log_directory.clone(),
+        log_directory,
         dns_config,
         port_mappings,
         labels,
@@ -905,9 +913,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .pod_store()
                 .lock()
                 .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-            let record = store
-                .get(&sandbox_id)
-                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?;
+            let Some(record) = store.get(&sandbox_id) else {
+                // Idempotent (cri-api: StopPodSandbox "must not return
+                // an error if all relevant resources have already been
+                // reclaimed"; M2.23 critest Idempotence specs use a
+                // never-existing id): nothing exists to stop.
+                return Ok(Response::new(StopPodSandboxResponse {}));
+            };
             record.clone()
         };
 
@@ -1018,9 +1030,13 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                 .pod_store()
                 .lock()
                 .map_err(|e| Status::internal(format!("sandbox records probe failed: {e}")))?;
-            let record = store
-                .get(&sandbox_id)
-                .ok_or_else(|| Status::not_found(format!("no such pod sandbox {sandbox_id}")))?;
+            let Some(record) = store.get(&sandbox_id) else {
+                // Idempotent (cri-api: RemovePodSandbox "must not
+                // return an error if the sandbox has already been
+                // removed"; M2.23 critest Idempotence specs use a
+                // never-existing id): nothing exists to remove.
+                return Ok(Response::new(RemovePodSandboxResponse {}));
+            };
             record.clone()
         };
 
@@ -3499,6 +3515,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2.23 (critest G1/G2): the official suite's default pod configs
+    /// carry no hostname and some specs omit log_directory; reference
+    /// runtimes accept both. Empty hostname defaults in the agent;
+    /// empty log_directory means no CRI log sink (never fabricated).
+    #[tokio::test]
+    async fn creation_accepts_empty_hostname_and_log_directory() {
+        let root = fixture_root("empty-host-logdir");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.hostname = String::new();
+        config.log_directory = "   ".into();
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let rec = record_of(&svc, &resp.get_ref().pod_sandbox_id);
+        assert_eq!(rec.hostname, "");
+        assert_eq!(rec.log_directory, "");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- creation: validation rejections --------------------------------
 
     #[tokio::test]
@@ -3521,22 +3568,6 @@ mod tests {
         });
         let cfg_cases: Vec<(PodSandboxConfig, String, tonic::Code)> = vec![
             (windows, "windows".into(), tonic::Code::Unimplemented),
-            (
-                PodSandboxConfig {
-                    hostname: String::new(),
-                    ..valid_config()
-                },
-                "empty hostname with POD network".into(),
-                tonic::Code::InvalidArgument,
-            ),
-            (
-                PodSandboxConfig {
-                    log_directory: "  ".into(),
-                    ..valid_config()
-                },
-                "empty log_directory".into(),
-                tonic::Code::InvalidArgument,
-            ),
             (
                 PodSandboxConfig {
                     metadata: None,
@@ -4003,18 +4034,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_missing_sandbox_not_found_and_empty_id_invalid() {
+    async fn stop_missing_sandbox_is_ok_and_empty_id_invalid() {
+        // M2.23 critest Idempotence: stopping a never-existing sandbox
+        // must not error (cri-api idempotence contract).
         let root = fixture_root("stop-missing");
         let engine = boot_without_vm(&root);
         let svc = test_impl(&root, engine.clone());
 
-        let err = svc
-            .stop_pod_sandbox(StopPodSandboxRequest {
-                pod_sandbox_id: "no-such-sandbox".into(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
+        svc.stop_pod_sandbox(StopPodSandboxRequest {
+            pod_sandbox_id: "no-such-sandbox".into(),
+        })
+        .await
+        .unwrap();
 
         let err = svc
             .stop_pod_sandbox(StopPodSandboxRequest {
@@ -4248,18 +4279,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_missing_sandbox_not_found_and_empty_id_invalid() {
+    async fn remove_missing_sandbox_is_ok_and_empty_id_invalid() {
+        // M2.23 critest Idempotence: removing a never-existing
+        // sandbox must not error (cri-api idempotence contract).
         let root = fixture_root("remove-missing");
         let engine = boot_without_vm(&root);
         let svc = test_impl(&root, engine.clone());
 
-        let err = svc
-            .remove_pod_sandbox(RemovePodSandboxRequest {
-                pod_sandbox_id: "no-such-sandbox".into(),
-            })
-            .await
-            .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::NotFound);
+        svc.remove_pod_sandbox(RemovePodSandboxRequest {
+            pod_sandbox_id: "no-such-sandbox".into(),
+        })
+        .await
+        .unwrap();
 
         let err = svc
             .remove_pod_sandbox(RemovePodSandboxRequest {
