@@ -1,0 +1,178 @@
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock version
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+Version:  0.1.0
+RuntimeName:  Kiri
+RuntimeVersion:  0.0.0
+RuntimeApiVersion:  v1
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock info
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+{
+  "cgroup_driver": "CGROUPFS",
+  "cni": "ready:kiri-bridge:loopback,bridge,portmap",
+  "cni_bin_dirs": "/opt/cni/bin:/var/lib/rancher/k3s/agent/bin:/var/lib/rancher/k3s/data/current/bin",
+  "cni_conf": "/etc/cni/net.d/10-bridge.conflist",
+  "cni_conf_dirs": "/etc/cni/net.d:/var/lib/rancher/k3s/agent/etc/cni/net.d",
+  "cni_network": "kiri-bridge",
+  "features": {
+    "mount_options": true
+  },
+  "runtimeHandlers": [
+    {
+      "features": {}
+    }
+  ],
+  "runtime_api_version": "v1",
+  "runtime_name": "Kiri",
+  "runtime_version": "0.0.0",
+  "status": {
+    "conditions": [
+      {
+        "message": "engine booted and the data directory is readable",
+        "reason": "EngineReady",
+        "status": true,
+        "type": "RuntimeReady"
+      },
+      {
+        "message": "CNI network \"kiri-bridge\" (/etc/cni/net.d/10-bridge.conflist) is usable: plugins loopback, bridge, portmap",
+        "reason": "CniReady",
+        "status": true,
+        "type": "NetworkReady"
+      }
+    ]
+  }
+}
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock ps -a
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock pods
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock pull registry.k8s.io/pause:3.10.2
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+Image is up to date for sha256:4a83b15d3ecfe0d916b2d0a7991bc2854a629b8097017c2ee1ff65b30ae4c07c
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock images
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+IMAGE                   TAG                 IMAGE ID            SIZE
+registry.k8s.io/pause   3.10.2              4a83b15d3ecfe       317kB
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock inspecti registry.k8s.io/pause:3.10.2
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+{
+  "config": {
+    "architecture": "amd64",
+    "config": {
+      "Entrypoint": [
+        "/pause"
+      ],
+      "Env": [
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      ],
+      "User": "65535:65535",
+      "WorkingDir": "/"
+    },
+    "created": "2026-02-26T23:48:09.162018703Z",
+    "history": [
+      {
+        "comment": "buildkit.dockerfile.v0",
+        "created": "2026-02-26T23:48:09.162018703Z",
+        "created_by": "ARG ARCH=amd64",
+        "empty_layer": true
+      },
+      {
+        "comment": "buildkit.dockerfile.v0",
+        "created": "2026-02-26T23:48:09.162018703Z",
+        "created_by": "ADD bin/pause-linux-amd64 /pause # buildkit"
+      },
+      {
+        "comment": "buildkit.dockerfile.v0",
+        "created": "2026-02-26T23:48:09.162018703Z",
+        "created_by": "USER 65535:65535",
+        "empty_layer": true
+      },
+      {
+        "comment": "buildkit.dockerfile.v0",
+        "created": "2026-02-26T23:48:09.162018703Z",
+        "created_by": "ENTRYPOINT [\"/pause\"]",
+        "empty_layer": true
+      }
+    ],
+    "os": "linux",
+    "rootfs": {
+      "diff_ids": [
+        "sha256:68b14877de21ededb2711dcda9ab929d66a57f9fe2d6abb9a1593372648ccea8"
+      ],
+      "type": "layers"
+    }
+  },
+  "created": "2026-02-26T23:48:09.162018703Z",
+  "digest": "sha256:412c4a7219cb8a299a37337f3d87810c5340095322e15594a1637785adad0f17",
+  "index_digest": "sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+  "labels": {},
+  "platform": "linux/amd64",
+  "status": {
+    "id": "sha256:4a83b15d3ecfe0d916b2d0a7991bc2854a629b8097017c2ee1ff65b30ae4c07c",
+    "pinned": true,
+    "repoDigests": [
+      "registry.k8s.io/pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+    ],
+    "repoTags": [
+      "registry.k8s.io/pause:3.10.2"
+    ],
+    "size": "316650",
+    "spec": {
+      "annotations": {},
+      "image": "sha256:4a83b15d3ecfe0d916b2d0a7991bc2854a629b8097017c2ee1ff65b30ae4c07c",
+      "imageRef": "",
+      "runtimeHandler": "",
+      "userSpecifiedImage": "registry.k8s.io/pause:3.10.2"
+    },
+    "uid": {
+      "value": "65535"
+    },
+    "username": ""
+  }
+}
+  exit=0
++ crictl --runtime-endpoint unix:///run/kiri-cri-test/cri.sock --image-endpoint unix:///run/kiri-cri-test/cri.sock info
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+{
+  "cgroup_driver": "CGROUPFS",
+  "cni": "ready:kiri-bridge:loopback,bridge,portmap",
+  "cni_bin_dirs": "/opt/cni/bin:/var/lib/rancher/k3s/agent/bin:/var/lib/rancher/k3s/data/current/bin",
+  "cni_conf": "/etc/cni/net.d/10-bridge.conflist",
+  "cni_conf_dirs": "/etc/cni/net.d:/var/lib/rancher/k3s/agent/etc/cni/net.d",
+  "cni_network": "kiri-bridge",
+  "features": {
+    "mount_options": true
+  },
+  "runtimeHandlers": [
+    {
+      "features": {}
+    }
+  ],
+  "runtime_api_version": "v1",
+  "runtime_name": "Kiri",
+  "runtime_version": "0.0.0",
+  "status": {
+    "conditions": [
+      {
+        "message": "engine booted and the data directory is readable",
+        "reason": "EngineReady",
+        "status": true,
+        "type": "RuntimeReady"
+      },
+      {
+        "message": "CNI network \"kiri-bridge\" (/etc/cni/net.d/10-bridge.conflist) is usable: plugins loopback, bridge, portmap",
+        "reason": "CniReady",
+        "status": true,
+        "type": "NetworkReady"
+      }
+    ]
+  }
+}
+  exit=0

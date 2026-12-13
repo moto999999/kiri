@@ -1,0 +1,22 @@
+{
+  "cniVersion": "1.0.0",
+  "name": "kiri-bridge",
+  "plugins": [
+    { "type": "loopback" },
+    {
+      "type": "bridge",
+      "bridge": "kiri0",
+      "isGateway": true,
+      "ipMasq": true,
+      "ipam": {
+        "type": "host-local",
+        "ranges": [[{ "subnet": "10.244.0.0/16", "gateway": "10.244.0.1" }]]
+      }
+    },
+    {
+      "type": "portmap",
+      "capabilities": { "portMappings": true },
+      "snat": true
+    }
+  ]
+}

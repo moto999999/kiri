@@ -1,0 +1,143 @@
+passed	
+failed	[k8s.io] Container Mount Readonly / runtime should support readonly mounts / should support non-recursive readonly mounts
+failed	[k8s.io] Container Mount Readonly / runtime should support readonly mounts / should support recursive readonly mounts
+failed	[k8s.io] Container Mount Readonly / runtime should support readonly mounts / should reject a recursive readonly mount with PROPAGATION_HOST_TO_CONTAINER
+failed	[k8s.io] Container Mount Readonly / runtime should support readonly mounts / should reject a recursive readonly mount with PROPAGATION_BIDIRECTIONAL
+failed	[k8s.io] Container Mount Readonly / runtime should support readonly mounts / should reject a recursive readonly mount with ReadOnly: false
+failed	[k8s.io] Container OOM / runtime should output OOMKilled reason / should terminate with exitCode 137 and reason OOMKilled
+failed	[k8s.io] AppArmor / runtime should support deprecated apparmor_profile field / should fail with an unloaded apparmor_profile
+failed	[k8s.io] AppArmor / runtime should support deprecated apparmor_profile field / should enforce a apparmor_profile blocking writes
+failed	[k8s.io] AppArmor / runtime should support deprecated apparmor_profile field / should enforce a permissive deprecated profile
+failed	[k8s.io] AppArmor / runtime should support apparmor field / should fail with an unloaded apparmor_profile
+failed	[k8s.io] AppArmor / runtime should support apparmor field / should enforce a apparmor_profile blocking writes
+failed	[k8s.io] AppArmor / runtime should support apparmor field / should enforce a permissive deprecated profile
+failed	[k8s.io] AppArmor / runtime should prefer new apparmor field / should fail with an unloaded apparmor_profile
+failed	[k8s.io] AppArmor / runtime should prefer new apparmor field / should enforce a apparmor_profile blocking writes
+failed	[k8s.io] AppArmor / runtime should prefer new apparmor field / should work with apparmor profile
+failed	[k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rprivate' should not support propagation
+failed	[k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rshared' should support propagation from host to container and vice versa
+failed	[k8s.io] Container Mount Propagation / runtime should support mount propagation / mount with 'rslave' should support propagation from host to container
+skipped	[k8s.io] PodSandbox / benchmark about operations on PodSandbox / benchmark about lifecycle of PodSandbox
+passed	[k8s.io] Image Consistency / should not list or get image status immediately after removal [Conformance]
+passed	[k8s.io] Image Consistency / should list and get image status immediately after pulling [Conformance]
+passed	[k8s.io] Image Consistency / should not fail on simultaneous RemoveImage calls [Conformance]
+skipped	[k8s.io] PodSandbox / benchmark about start a container from scratch / benchmark about start a container from scratch
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support creating container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support preserving container attributes [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support starting container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support stopping container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support removing created container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support removing running container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support removing stopped container [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support execSync [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support execSync with timeout [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support listing container stats [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support listing stats for started containers [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support listing stats for started containers when filter is nil [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support listing stats for three created containers when filter is nil. [Conformance]
+failed	[k8s.io] Container / runtime should support basic operations on container / runtime should support listing stats for containers filtered by labels [Conformance]
+failed	[k8s.io] Container / runtime should support adding volume and device / runtime should support starting container with volume [Conformance]
+failed	[k8s.io] Container / runtime should support adding volume and device / runtime should support starting container with volume when host path is a symlink [Conformance]
+failed	[k8s.io] Container / runtime should support log / runtime should support starting container with log [Conformance]
+failed	[k8s.io] Container / runtime should support log / runtime should support reopening container log [Conformance]
+passed	[k8s.io] Image Manager / public image with tag should be pulled and removed [Conformance]
+passed	[k8s.io] Image Manager / public image should timeout if requested [Conformance]
+passed	[k8s.io] Image Manager / public image without tag should be pulled and removed [Conformance]
+failed	[k8s.io] Image Manager / public image with digest should be pulled and removed [Conformance]
+passed	[k8s.io] Image Manager / image status should support all kinds of references [Conformance]
+passed	[k8s.io] Image Manager / image status get image fields should not have Uid|Username empty [Conformance]
+passed	[k8s.io] Image Manager / listImage should get exactly 3 image in the result list [Conformance]
+passed	[k8s.io] Image Manager / listImage should get exactly 3 repoTags in the result image [Conformance]
+passed	[k8s.io] Image Manager / removing image by one tag should remove all tags [Conformance]
+passed	[k8s.io] Image Manager / removing image from one registry should remove all tags from other registries [Conformance]
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support HostPID
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support HostIpc is true
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support HostIpc is false
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support PodPID
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support ContainerPID
+passed	[k8s.io] Security Context / NamespaceOption / runtime should support HostNetwork is true
+failed	[k8s.io] Security Context / NamespaceOption / runtime should support HostNetwork is false
+failed	[k8s.io] Security Context / bucket / runtime should support SupplementalGroups
+failed	[k8s.io] Security Context / bucket / runtime should support RunAsUser
+failed	[k8s.io] Security Context / bucket / runtime should support RunAsUserName
+failed	[k8s.io] Security Context / bucket / runtime should support RunAsGroup
+failed	[k8s.io] Security Context / bucket / runtime should return error if RunAsGroup is set without RunAsUser
+failed	[k8s.io] Security Context / bucket / runtime should support that ReadOnlyRootfs is false
+failed	[k8s.io] Security Context / bucket / runtime should support that ReadOnlyRootfs is true
+failed	[k8s.io] Security Context / bucket / runtime should support Privileged is true
+failed	[k8s.io] Security Context / bucket / runtime should support Privileged is false
+failed	[k8s.io] Security Context / bucket / runtime should support adding capability
+failed	[k8s.io] Security Context / bucket / runtime should support dropping capability
+failed	[k8s.io] Security Context / bucket / runtime should support adding ALL capabilities
+failed	[k8s.io] Security Context / bucket / runtime should support dropping ALL capabilities
+failed	[k8s.io] Security Context / bucket / runtime should support MaskedPaths
+failed	[k8s.io] Security Context / bucket / runtime should support ReadonlyPaths
+skipped	[k8s.io] Security Context / SupplementalGroupsPolicy / when SupplementalGroupsPolicy=Merge (Default) / if the container's primary UID belongs to some groups in the image, runtime should add SupplementalGroups to them
+skipped	[k8s.io] Security Context / SupplementalGroupsPolicy / when SupplementalGroupsPolicy=Strict / even if the container's primary UID belongs to some groups in the image, runtime should not add SupplementalGroups to them
+failed	[k8s.io] Security Context / SeccompProfilePath / should support seccomp unconfined on the container
+failed	[k8s.io] Security Context / SeccompProfilePath / should support seccomp localhost profile on the container
+failed	[k8s.io] Security Context / SeccompProfilePath / should support seccomp default on the container
+failed	[k8s.io] Security Context / SeccompProfilePath / should support nil profile, which is unconfined
+failed	[k8s.io] Security Context / SeccompProfilePath / runtime should not block setting host name with unconfined seccomp and SYS_ADMIN
+failed	[k8s.io] Security Context / SeccompProfilePath / runtime should support an seccomp profile that blocks setting hostname with SYS_ADMIN
+failed	[k8s.io] Security Context / SeccompProfilePath / runtime should ignore a seccomp profile that blocks setting hostname when privileged
+failed	[k8s.io] Security Context / NoNewPrivs / should not allow privilege escalation when true
+failed	[k8s.io] Security Context / NoNewPrivs / should allow privilege escalation when false
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is needed / runtime should support NamespaceMode_POD
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is not needed / runtime should support NamespaceMode_NODE
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is not needed / runtime should fail if more than one mapping provided
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is not needed / runtime should fail if container ID 0 is not mapped
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is not needed / runtime should fail with NamespaceMode_CONTAINER
+skipped	[k8s.io] Security Context / UserNamespaces / when Host idmap mount support is not needed / runtime should fail with NamespaceMode_TARGET
+failed	[k8s.io] Networking / runtime should support networking / runtime should support DNS config [Conformance]
+failed	[k8s.io] Networking / runtime should support networking / runtime should support set hostname [Conformance]
+failed	[k8s.io] Networking / runtime should support networking / runtime should support port mapping with only container port [Conformance]
+failed	[k8s.io] Networking / runtime should support networking / runtime should support port mapping with host port and container port [Conformance]
+failed	[k8s.io] Image Volume [Feature:ImageVolume] / should return image digest in ContainerStatus mounts
+failed	[k8s.io] Image Volume [Feature:ImageVolume] / should correctly mount image and enforce read-only
+failed	[k8s.io] Image Volume [Feature:ImageVolume] / should reject Image Volume with Readonly set to false
+failed	[k8s.io] Image Volume [Feature:ImageVolume] / subPath / should succeed when using a valid subPath
+failed	[k8s.io] Image Volume [Feature:ImageVolume] / subPath / should fail when subPath does not exist in the image
+failed	[k8s.io] Image Identifier Consistency / should return the same image identifier across all APIs [Conformance]
+failed	[k8s.io] Image Identifier Consistency / should return the same image identifier when pulled from different registries [Conformance]
+passed	[k8s.io] Runtime info / runtime should support returning runtime info / runtime should return version info [Conformance]
+passed	[k8s.io] Runtime info / runtime should support returning runtime info / runtime should return runtime conditions [Conformance]
+failed	[k8s.io] Multiple Containers [Conformance] / when running multiple containers in a pod / should support network
+failed	[k8s.io] Multiple Containers [Conformance] / when running multiple containers in a pod / should support container log
+failed	[k8s.io] Multiple Containers [Conformance] / when running multiple containers in a pod / should support container exec
+skipped	[k8s.io] NRI / pod sandbox lifecycle / should receive RunPodSandbox, StopPodSandbox, and RemovePodSandbox in strict order with correct metadata
+skipped	[k8s.io] NRI / container lifecycle / should receive CreateContainer, StartContainer, StopContainer, and RemoveContainer in strict order with correct metadata
+skipped	[k8s.io] NRI / container lifecycle (failed container) / should receive CreateContainer, StartContainer, StopContainer, and RemoveContainer for a container that exits with a non-zero code
+skipped	[k8s.io] NRI / RunPodSandbox contract / should not expose sandbox while RunPodSandbox hook is in progress
+skipped	[k8s.io] NRI / RunPodSandbox contract / should not start workload containers until RunPodSandbox hook completes
+skipped	[k8s.io] NRI / RunPodSandbox contract / should fail RunPodSandbox and clean up when the NRI hook errors, then allow retry
+skipped	[k8s.io] NRI / StopPodSandbox contract / should stop all workload containers and keep sandbox accessible while StopPodSandbox hook is in progress
+skipped	[k8s.io] NRI / StopPodSandbox contract / should handle StopPodSandbox idempotently and never reuse sandbox
+skipped	[k8s.io] NRI / CreateContainer contract / should not expose container while CreateContainer hook is in progress
+skipped	[k8s.io] NRI / CreateContainer contract / should fail CreateContainer when the NRI hook errors, leak nothing, and allow retry
+skipped	[k8s.io] NRI / plugin synchronization / should synchronize a newly connected plugin with existing pods and containers
+skipped	[k8s.io] NRI / plugin synchronization / should receive a callback for container created during the Synchronize call
+skipped	[k8s.io] NRI / plugin synchronization / should receive information about all containers without the race condition during initialization
+skipped	[k8s.io] Container / benchmark about operations on Container / benchmark about basic operations on Container
+failed	[k8s.io] PodSandbox / runtime should support sysctls / should support safe sysctls
+failed	[k8s.io] PodSandbox / runtime should support sysctls / should support unsafe sysctls
+failed	[k8s.io] Streaming / runtime should support streaming interfaces / runtime should support portforward in host network
+failed	[k8s.io] PodSandbox / runtime should support basic operations on PodSandbox / runtime should support running PodSandbox [Conformance]
+failed	[k8s.io] PodSandbox / runtime should support basic operations on PodSandbox / runtime should support stopping PodSandbox [Conformance]
+failed	[k8s.io] PodSandbox / runtime should support basic operations on PodSandbox / runtime should support removing PodSandbox [Conformance]
+failed	[k8s.io] PodSandbox / runtime should support basic operations on PodSandbox / runtime should support preserving PodSandbox attributes [Conformance]
+failed	[k8s.io] PodSandbox / runtime should support metrics operations / runtime should support returning metrics descriptors [Conformance]
+failed	[k8s.io] PodSandbox / runtime should support metrics operations / runtime should support listing pod sandbox metrics [Conformance]
+failed	[k8s.io] Idempotence / StopPodSandbox / should not return an error if not found
+failed	[k8s.io] Idempotence / StopPodSandbox / should not return an error if already stopped
+failed	[k8s.io] Idempotence / RemovePodSandbox / should not return an error if not found
+failed	[k8s.io] Idempotence / StopContainer / should not return an error if not found
+failed	[k8s.io] Idempotence / StopContainer / should not return an error if already stopped
+failed	[k8s.io] Idempotence / RemoveContainer / should not return an error if not found
+passed	[k8s.io] Idempotence / RemoveImage / should not return an error if not found
+failed	[k8s.io] Streaming / runtime should support streaming interfaces / runtime should support exec with tty=false and stdin=false [Conformance]
+failed	[k8s.io] Streaming / runtime should support streaming interfaces / runtime should support exec with tty=true and stdin=true [Conformance]
+failed	[k8s.io] Streaming / runtime should support streaming interfaces / runtime should support attach [Conformance]
+failed	[k8s.io] Streaming / runtime should support streaming interfaces / runtime should support portforward [Conformance]
+skipped	[k8s.io] Image / benchmark about operations on Image / benchmark about basic operations on Image
+skipped	[k8s.io] Image / benchmark about operations on Image / benchmark about listing Image

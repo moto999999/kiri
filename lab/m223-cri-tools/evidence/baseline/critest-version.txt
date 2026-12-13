@@ -1,0 +1,3 @@
+time="2026-12-13T11:11:35Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/home/crictl.yaml\""
+critest version: v1.37.0
+PASS

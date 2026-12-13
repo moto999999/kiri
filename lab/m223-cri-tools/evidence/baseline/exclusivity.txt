@@ -1,0 +1,15 @@
+kubelet/k3s/containerd/cri-dockerd processes:
+  none
+all kiri processes:
+1829 /opt/m223/bin/kiri daemon
+cri socket owner:
+u_str LISTEN 0      4096                       /run/kiri-cri-test/cri.sock 13412            * 0    users:(("kiri",pid=1829,fd=27))                                                               
+pre-suite crictl ps -a:
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+CONTAINER           IMAGE               CREATED             STATE               NAME                ATTEMPT             POD ID              POD                 NAMESPACE
+pre-suite crictl pods:
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+POD ID              CREATED             STATE               NAME                NAMESPACE           ATTEMPT             RUNTIME
+pre-suite crictl images:
+time="2026-12-13T11:11:34Z" level=warning msg="Config \"/etc/crictl.yaml\" does not exist, trying next: \"/usr/local/bin/crictl.yaml\""
+IMAGE               TAG                 IMAGE ID            SIZE

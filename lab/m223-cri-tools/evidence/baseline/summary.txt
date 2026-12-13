@@ -1,0 +1,4 @@
+critest v1.37.0 baseline (unmodified M2.22 HEAD 545da2674b865cd15dae2b8c17c54e58872e384a)
+Suite headline (ginkgo): Ran 116 of 142 Specs -- 16 Passed | 100 Failed | 0 Pending | 26 Skipped
+JSON reports: 143 (142 named specs + 1 empty-name suite pseudo-report)
+JSON states: passed=17 failed=100 skipped=26 pending=0 (passed includes the pseudo-report)

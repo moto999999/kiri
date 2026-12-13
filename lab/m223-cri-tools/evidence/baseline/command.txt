@@ -1,0 +1,5 @@
+RUN_LABEL=baseline
+FOCUS=none
+COMMAND: critest --runtime-endpoint=unix:///run/kiri-cri-test/cri.sock --image-endpoint=unix:///run/kiri-cri-test/cri.sock --report-dir=/var/tmp/m223/baseline/report -ginkgo.json-report=/var/tmp/m223/baseline/critest.json -ginkgo.junit-report=/var/tmp/m223/baseline/critest.junit.xml -ginkgo.vv -ginkgo.no-color
+started: 2026-12-13T11:11:35+00:00
+critest exit=1 duration=60s

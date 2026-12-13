@@ -1,0 +1,6 @@
+downloads/
+logs/
+state/
+evidence/unpacked*/
+evidence/*/critest.log
+evidence/*/daemon.log
