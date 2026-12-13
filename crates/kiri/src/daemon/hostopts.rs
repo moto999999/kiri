@@ -523,6 +523,27 @@ fn sysctl_for(
     ))
 }
 
+/// Validates a name→value sysctl map with exactly the rules
+/// [`guest_lines`] applies at start (namespace classification under
+/// the given host-namespace modes + value shape), without rendering
+/// guest lines. The CRI sandbox path validates at `RunPodSandbox`
+/// time so an unmappable sysctl is an `InvalidArgument` there rather
+/// than FrameworkError at pause start (M2.23).
+pub(crate) fn validate_sysctls(
+    sysctls: &std::collections::BTreeMap<String, String>,
+    net_host: bool,
+    ipc_host: bool,
+    uts_host: bool,
+) -> Result<(), String> {
+    for (key, value) in sysctls {
+        sysctl_for(key, net_host, ipc_host, uts_host)?;
+        if value.contains(['\t', '\n', '\r', '\0']) {
+            return Err(format!("invalid value for sysctl {key:?}"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

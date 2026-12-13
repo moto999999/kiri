@@ -411,6 +411,13 @@ pub(crate) struct PodSandboxRecord {
     pub(crate) attempt: u32,
     pub(crate) hostname: String,
     pub(crate) log_directory: String,
+    /// Pod sysctls (`LinuxPodSandboxConfig.sysctls`, M2.23): validated
+    /// with the daemon hostopts namespace rules and applied to the
+    /// pause at creation; all sysctl state lives in the pause's
+    /// namespaces for the sandbox's lifetime. `#[serde(default)]`
+    /// keeps pre-M2.23 records loadable as empty.
+    #[serde(default)]
+    pub(crate) sysctls: BTreeMap<String, String>,
     pub(crate) dns_config: Option<DnsConfigRecord>,
     pub(crate) port_mappings: Vec<PortMappingRecord>,
     pub(crate) labels: BTreeMap<String, String>,
@@ -1419,6 +1426,7 @@ mod tests {
             attempt: 0,
             hostname: "web-abc123".to_string(),
             log_directory: "/var/log/pods/default_web-abc123_uid-1234".to_string(),
+            sysctls: BTreeMap::new(),
             dns_config: Some(DnsConfigRecord {
                 nameservers: vec!["10.96.0.10".to_string()],
                 searches: vec!["default.svc.cluster.local".to_string()],

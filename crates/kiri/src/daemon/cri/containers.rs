@@ -925,7 +925,7 @@ fn validate_namespace_options(
 ///   - sandbox overhead/resources and the applied security_context
 ///     subset (privileged, readonly_rootfs, run_as, supplemental
 ///     groups, seccomp/AppArmor opts) == the recorded values (M2.6c);
-///   - nothing RunPodSandbox rejected (windows, sysctls, SELinux,
+///   - nothing RunPodSandbox rejected (windows, SELinux,
 ///     Localhost profiles, namespace TARGET/userns) — such a repeated
 ///     config is not the config that created this sandbox and is a
 ///     material contradiction.
@@ -983,10 +983,16 @@ fn validate_sandbox_config(
     }
 
     let linux = sc.linux.as_ref();
-    if linux.is_some_and(|l| !l.sysctls.is_empty()) {
-        return Err(Status::unimplemented(
-            "sandbox_config carries sysctls that RunPodSandbox rejected at M2.3b",
-        ));
+    // Pod sysctls (M2.23): the repeated sandbox_config must carry
+    // exactly the sysctls recorded at RunPodSandbox (which validated
+    // and applied them to the pause).
+    {
+        let repeated_sysctls: std::collections::BTreeMap<String, String> = linux
+            .map(|l| l.sysctls.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default();
+        if repeated_sysctls != record.sysctls {
+            return Err(err("carries different sysctls"));
+        }
     }
     // Sandbox overhead/resources (M2.6c): normalized with the same
     // validation as RunPodSandbox, then compared exactly to the record.
@@ -3102,6 +3108,7 @@ mod tests {
             attempt: 0,
             hostname: format!("pod-{sandbox_id}"),
             log_directory: "/var/log/pods/default_web-abc123_uid-1234".into(),
+            sysctls: BTreeMap::new(),
             dns_config: None,
             port_mappings: Vec::new(),
             labels: BTreeMap::from([("app".into(), "web".into())]),
@@ -4344,7 +4351,7 @@ mod tests {
                     }),
                     ..LinuxSandboxSecurityContext::default()
                 }),
-                sysctls: HashMap::new(),
+                sysctls: record.sysctls.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                 overhead: None,
                 resources: None,
             }),
@@ -4709,7 +4716,9 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unimplemented);
 
-        // sysctls riding along (RunPodSandbox rejected them)
+        // sysctls riding along that the record does not carry (M2.23:
+        // RunPodSandbox now validates/applies sysctls; a repeated
+        // config must match the record exactly)
         let mut cfg = repeated_config_for(&record_before);
         if let Some(l) = cfg.linux.as_mut() {
             l.sysctls = HashMap::from([("net.some".into(), "1".into())]);
@@ -4722,7 +4731,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented);
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
         // overhead riding along (record carries none — mismatch, M2.6c)
         let mut cfg = repeated_config_for(&record_before);

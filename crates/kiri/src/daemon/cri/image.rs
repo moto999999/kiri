@@ -1994,6 +1994,7 @@ mod tests {
             attempt: 0,
             hostname: String::new(),
             log_directory: "/var/log/pods/x".into(),
+            sysctls: BTreeMap::new(),
             dns_config: None,
             port_mappings: Vec::new(),
             labels: BTreeMap::new(),

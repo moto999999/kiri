@@ -1978,6 +1978,7 @@ mod tests {
             attempt: 0,
             hostname: "web".into(),
             log_directory: "/tmp/logs".into(),
+            sysctls: BTreeMap::new(),
             dns_config: None,
             port_mappings: Vec::new(),
             labels: BTreeMap::new(),

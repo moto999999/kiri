@@ -30,7 +30,7 @@
 //! Unsupported settings are **rejected**, never silently ignored
 //! (`rpc-coverage.md` M2.3): Windows config, pid/ipc CONTAINER/TARGET,
 //! network CONTAINER/TARGET, `target_id`, `userns_options`, SELinux
-//! options, Localhost seccomp/AppArmor profiles, non-empty sysctls,
+//! options, Localhost seccomp/AppArmor profiles,
 //! and unmappable overhead/resources sub-fields (hugepages, cpusets).
 //! `cgroup_parent` and sandbox
 //! overhead/resources are **recorded, never applied to a pod cgroup**
@@ -77,6 +77,10 @@ struct ValidatedConfig {
     pod_attempt: u32,
     hostname: String,
     log_directory: String,
+    /// Pod sysctls (M2.23): validated against the sandbox namespace
+    /// modes, recorded durably, rendered into the pause Spec's
+    /// `host_opts["Sysctls"]` for the agent to apply.
+    sysctls: BTreeMap<String, String>,
     dns_config: Option<DnsConfigRecord>,
     port_mappings: Vec<PortMappingRecord>,
     labels: BTreeMap<String, String>,
@@ -253,12 +257,11 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
     // cgroup_parent — recorded, never applied (design §3.7, risks.md R10).
     let cgroup_parent = linux.map(|l| l.cgroup_parent.clone()).unwrap_or_default();
 
-    // sysctls — not applied at M2.3; rejected, never ignored.
-    if linux.is_some_and(|l| !l.sysctls.is_empty()) {
-        return Err(Status::unimplemented(
-            "sandbox sysctls are not applied at M2.3b",
-        ));
-    }
+    // sysctls (M2.23): collected here, validated below once the
+    // namespace modes are known (the daemon hostopts rules classify
+    // each sysctl by kernel namespace and reject host-namespace or
+    // non-namespaced ones). Applied to the pause via its Spec
+    // host_opts — the same machinery as Docker `--sysctl`.
 
     // overhead / resources (M2.6c): kubelet populates both on EVERY pod
     // (`applySandboxResources`: resources = pod CPU/mem limits+shares,
@@ -442,6 +445,20 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         config.log_directory.clone()
     };
 
+    // Pod sysctls (M2.23): validate with the daemon hostopts rules
+    // under this sandbox's namespace modes (host network/IPC reject
+    // their namespaced sysctls; the sandbox UTS namespace is always
+    // its own). An unmappable sysctl is InvalidArgument here, never
+    // silently dropped.
+    let sysctls: BTreeMap<String, String> = linux
+        .map(|l| l.sysctls.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    if !sysctls.is_empty() {
+        let ipc_host = namespace_options.ipc == NamespaceMode::Node as i32;
+        crate::daemon::hostopts::validate_sysctls(&sysctls, host_network, ipc_host, false)
+            .map_err(|e| Status::invalid_argument(e))?;
+    }
+
     // DNS config — normalized, validated, kept for the record. The record
     // is the source of truth for the Engine Spec translation (below); the
     // Engine renders the record into the pause's resolv.conf, and
@@ -529,6 +546,7 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
         pod_attempt: metadata.attempt,
         hostname,
         log_directory,
+        sysctls,
         dns_config,
         port_mappings,
         labels,
@@ -618,6 +636,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
             attempt: validated.pod_attempt,
             hostname: validated.hostname.clone(),
             log_directory: validated.log_directory.clone(),
+            sysctls: validated.sysctls.clone(),
             dns_config: validated.dns_config.clone(),
             port_mappings: validated.port_mappings.clone(),
             labels: validated.labels.clone(),
@@ -682,6 +701,7 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
         let sb_user = validated.user.clone();
         let sb_supplemental_groups = validated.supplemental_groups.clone();
         let sb_security_opt = validated.security_opt.clone();
+        let sb_sysctls = validated.sysctls.clone();
         // DNS config — translated into the list fields the Engine turns
         // into `--dns` / `--dns-search` / `--dns-option` opts, which
         // kiri-init renders into the pause's /etc/resolv.conf. The CRI
@@ -801,6 +821,12 @@ impl crate::daemon::cri::runtime::RuntimeServiceImpl {
                                 .map(|g| g.to_string())
                                 .collect::<Vec<_>>()
                         );
+                    }
+                    if !sb_sysctls.is_empty() {
+                        // M2.23: pod sysctls ride the same host_opts
+                        // the Docker `--sysctl` path uses; the agent
+                        // applies them inside the pause's namespaces.
+                        opts["Sysctls"] = serde_json::json!(sb_sysctls);
                     }
                     opts
                 },
@@ -2129,6 +2155,7 @@ mod tests {
             attempt: 0,
             hostname: format!("pod-{sandbox_id}"),
             log_directory: "/var/log/pods/default_web-abc123_uid-1234".into(),
+            sysctls: BTreeMap::new(),
             dns_config: None,
             port_mappings: Vec::new(),
             labels: BTreeMap::from([("app".into(), "web".into())]),
@@ -3546,6 +3573,58 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// M2.23 (critest G3): pod sysctls are validated with the daemon
+    /// hostopts namespace rules, recorded durably, and rendered into
+    /// the pause Spec's host_opts for the agent to apply in the
+    /// pause's namespaces.
+    #[tokio::test]
+    async fn creation_applies_recorded_sysctls_to_pause_spec() {
+        let root = fixture_root("sysctls-applied");
+        let engine = boot_without_vm(&root);
+        engine
+            .store
+            .put_image(pause_image("registry.k8s.io/pause:3.10.2"))
+            .unwrap();
+        engine.arm_fake_start_success_for_test();
+        let svc = test_impl(&root, engine.clone());
+
+        let mut config = valid_config();
+        config.linux = Some(LinuxPodSandboxConfig {
+            cgroup_parent: String::new(),
+            sysctls: HashMap::from([
+                ("kernel.shm_rmid_forced".into(), "1".into()),
+                ("fs.mqueue.msg_max".into(), "100".into()),
+            ]),
+            ..LinuxPodSandboxConfig::default()
+        });
+        let resp = svc
+            .run_pod_sandbox(RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            })
+            .await
+            .unwrap();
+        let rec = record_of(&svc, &resp.get_ref().pod_sandbox_id);
+        assert_eq!(
+            rec.sysctls,
+            BTreeMap::from([
+                ("fs.mqueue.msg_max".to_string(), "100".to_string()),
+                ("kernel.shm_rmid_forced".to_string(), "1".to_string()),
+            ])
+        );
+        let pause_id = rec.pause_container_id.clone().expect("pause persisted");
+        let host_opts = engine.with(&pause_id, |c| c.spec.host_opts.clone()).unwrap();
+        assert_eq!(
+            host_opts["Sysctls"]["kernel.shm_rmid_forced"],
+            serde_json::json!("1")
+        );
+        assert_eq!(
+            host_opts["Sysctls"]["fs.mqueue.msg_max"],
+            serde_json::json!("100")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- creation: validation rejections --------------------------------
 
     #[tokio::test]
@@ -3685,7 +3764,9 @@ mod tests {
         // Sysctls.
         let mut sysctl_config = valid_config();
         sysctl_config.linux = Some(LinuxPodSandboxConfig {
-            sysctls: HashMap::from([("net.some".into(), "1".into())]),
+            // kernel.hostname conflicts with the OCI hostname field:
+            // unmappable under the hostopts sysctl rules (M2.23).
+            sysctls: HashMap::from([("kernel.hostname".into(), "x".into())]),
             ..LinuxPodSandboxConfig::default()
         });
         let err = svc
@@ -3695,7 +3776,7 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "sysctls");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "sysctls");
 
         // Sandbox resources with an unmappable sub-field (cpuset):
         // rejected honestly (M2.6c accepts the mappable subset).
