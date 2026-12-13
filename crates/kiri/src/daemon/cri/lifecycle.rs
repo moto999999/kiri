@@ -338,9 +338,14 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
                         sb_security_opt.push("seccomp=unconfined".to_string());
                     }
                     Some(ProfileType::Localhost) => {
-                        return Err(Status::unimplemented(
-                            "seccomp Localhost profiles are not supported at M2.3b",
-                        ));
+                        // M2.23: same translation as workloads;
+                        // privileged pause ignores the profile.
+                        if !sb_privileged {
+                            sb_security_opt
+                                .push(crate::daemon::cri::containers::seccomp_localhost_opt(
+                                    seccomp,
+                                )?);
+                        }
                     }
                     None => {
                         return Err(Status::invalid_argument("unknown seccomp profile_type"));
@@ -354,9 +359,11 @@ fn validate_config(config: &PodSandboxConfig) -> Result<ValidatedConfig, Status>
                         sb_security_opt.push("apparmor=unconfined".to_string());
                     }
                     Some(ProfileType::Localhost) => {
-                        return Err(Status::unimplemented(
-                            "apparmor Localhost profiles are not supported at M2.3b",
-                        ));
+                        if let Some(opt) = crate::daemon::cri::containers::apparmor_named_opt(
+                            &apparmor.localhost_ref,
+                        )? {
+                            sb_security_opt.push(opt);
+                        }
                     }
                     None => {
                         return Err(Status::invalid_argument("unknown apparmor profile_type"));
@@ -3837,7 +3844,10 @@ mod tests {
             })
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::Unimplemented, "seccomp localhost");
+        // M2.23: a relative localhost_ref is InvalidArgument (the
+        // proto requires an absolute path); absolute paths are
+        // translated (covered by the seccomp_localhost_opt tests).
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "seccomp localhost");
 
         // userns_options.
         let mut userns_config = valid_config();

@@ -143,6 +143,94 @@ fn capability_bit(name: &str) -> Result<u64, Status> {
         .ok_or_else(|| Status::invalid_argument(format!("unknown capability: {name:?}")))
 }
 
+/// Largest seccomp localhost profile accepted (M2.23): profiles are
+/// node-local JSON files; the bound keeps a hostile or mistaken path
+/// from pushing unbounded bytes into the durable container record.
+const MAX_LOCALHOST_SECCOMP_BYTES: u64 = 1 << 20;
+
+/// The `security_opt` entry for a seccomp `LOCALHOST` profile
+/// (M2.23): the proto requires `localhost_ref` to be an absolute
+/// path to the profile JSON on this host (the daemon and the
+/// workload share the kernel in the supported topologies). The file
+/// is read and bounded here; compilation happens in the Engine
+/// (`seccomp=…` → `seccomp_program`), exactly as for a Docker
+/// `--security-opt seccomp=<json>`. Callers skip this entirely for
+/// privileged contexts (containerd/CRI semantics: privileged
+/// ignores seccomp profiles).
+pub(crate) fn seccomp_localhost_opt(profile: &SecurityProfile) -> Result<String, Status> {
+    use std::io::Read;
+    let reference = profile.localhost_ref.trim();
+    let path = std::path::Path::new(reference);
+    if reference.is_empty() || !path.is_absolute() {
+        return Err(Status::invalid_argument(
+            "seccomp localhost_ref must be an absolute path to a profile on this host",
+        ));
+    }
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.by_ref()
+                .take(MAX_LOCALHOST_SECCOMP_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| {
+            Status::invalid_argument(format!(
+                "seccomp profile {reference:?} cannot be read on this host: {e}"
+            ))
+        })?;
+    let _ = read;
+    if bytes.len() as u64 > MAX_LOCALHOST_SECCOMP_BYTES {
+        return Err(Status::invalid_argument(format!(
+            "seccomp profile {reference:?} exceeds the {MAX_LOCALHOST_SECCOMP_BYTES}-byte limit"
+        )));
+    }
+    let json = String::from_utf8(bytes).map_err(|_| {
+        Status::invalid_argument(format!("seccomp profile {reference:?} is not valid UTF-8"))
+    })?;
+    let parsed: serde_json::Value = serde_json::from_str(json.trim()).map_err(|e| {
+        Status::invalid_argument(format!("seccomp profile {reference:?} is not valid JSON: {e}"))
+    })?;
+    if !parsed.is_object() {
+        return Err(Status::invalid_argument(format!(
+            "seccomp profile {reference:?} must be a JSON object"
+        )));
+    }
+    Ok(format!("seccomp={}", json.trim()))
+}
+
+/// The `security_opt` entry for a named AppArmor profile (M2.23),
+/// from either the new field's `localhost/<name>` ref or the
+/// deprecated `apparmor_profile` string (same shape). `None` means
+/// Kiri's default handling. The name rules mirror the daemon's
+/// `apparmor::choice`; on a host that confines containers the
+/// profile must be loaded — checked here so `CreateContainer`
+/// fails honestly (the suite expects create-time failure for an
+/// unloaded profile, and the Engine's start-time check remains as
+/// the backstop).
+pub(crate) fn apparmor_named_opt(raw: &str) -> Result<Option<String>, Status> {
+    let name = raw.trim().strip_prefix("localhost/").unwrap_or(raw.trim());
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name == "unconfined" {
+        return Ok(Some("apparmor=unconfined".to_string()));
+    }
+    if name.len() > 255 || !name.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Status::invalid_argument(format!(
+            "invalid AppArmor profile name {name:?}"
+        )));
+    }
+    let host = crate::daemon::apparmor::host();
+    if host.confines()
+        && !crate::daemon::apparmor::listed(&crate::daemon::apparmor::loaded_profiles(), name)
+    {
+        return Err(Status::invalid_argument(format!(
+            "AppArmor profile {name:?} is not loaded on this host (load it with apparmor_parser first)"
+        )));
+    }
+    Ok(Some(format!("apparmor={name}")))
+}
+
 /// Caps mask from CRI capability lists. 0 = default set (the Engine treats
 /// 0 as the default set, exactly as docker does). Dropping everything
 /// maps to the same non-default sentinel the docker-side path uses.
@@ -161,6 +249,69 @@ fn caps_mask(add: &[String], drop: &[String]) -> Result<u64, Status> {
         mask |= capability_bit(a)?;
     }
     Ok(if mask == 0 { 1u64 << 63 } else { mask })
+}
+
+#[cfg(test)]
+mod localhost_profile_tests {
+    use super::*;
+
+    fn profile(reference: &str) -> SecurityProfile {
+        SecurityProfile {
+            profile_type: ProfileType::Localhost as i32,
+            localhost_ref: reference.to_string(),
+        }
+    }
+
+    #[test]
+    fn seccomp_localhost_reads_absolute_profile_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "kiri-m223-seccomp-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("block.json");
+        std::fs::write(&path, r#"{"defaultAction":"SCMP_ACT_ERRNO"}"#).unwrap();
+        let opt = seccomp_localhost_opt(&profile(path.to_str().unwrap())).unwrap();
+        assert_eq!(opt, r#"seccomp={"defaultAction":"SCMP_ACT_ERRNO"}"#);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seccomp_localhost_rejects_relative_missing_and_malformed() {
+        let err = seccomp_localhost_opt(&profile("profiles/a.json")).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let missing = std::env::temp_dir().join("kiri-m223-seccomp-absent.json");
+        let _ = std::fs::remove_file(&missing);
+        let err = seccomp_localhost_opt(&profile(missing.to_str().unwrap())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        // Not JSON objects are rejected before reaching the Engine.
+        let dir = std::env::temp_dir().join(format!("kiri-m223-seccomp-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.json");
+        std::fs::write(&path, "not json").unwrap();
+        let err = seccomp_localhost_opt(&profile(path.to_str().unwrap())).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apparmor_named_opt_strips_localhost_prefix_and_validates() {
+        assert_eq!(
+            apparmor_named_opt("localhost/cri-test-profile").unwrap(),
+            Some("apparmor=cri-test-profile".to_string())
+        );
+        assert_eq!(
+            apparmor_named_opt("cri-test-profile").unwrap(),
+            Some("apparmor=cri-test-profile".to_string())
+        );
+        assert_eq!(
+            apparmor_named_opt("localhost/unconfined").unwrap(),
+            Some("apparmor=unconfined".to_string())
+        );
+        assert_eq!(apparmor_named_opt("  ").unwrap(), None);
+        let err = apparmor_named_opt("bad profile").unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }
 
 /// cgroup v2 CPU weight curve, copied from api.rs (private there).
@@ -644,15 +795,14 @@ fn validate_container_config(
         if let Some(sc) = linux_cfg.security_context.as_ref() {
             #[allow(deprecated)]
             let seccomp_profile_path_used = !sc.seccomp_profile_path.trim().is_empty();
-            #[allow(deprecated)]
-            let apparmor_profile_used = !sc.apparmor_profile.trim().is_empty();
+            // The deprecated apparmor_profile string is translated
+            // below (M2.23), subordinate to the new apparmor field.
             if sc.selinux_options.is_some()
                 || seccomp_profile_path_used
-                || apparmor_profile_used
                 || sc.supplemental_groups_policy != 0
             {
                 return Err(Status::unimplemented(
-                    "security_context content (selinux_options, seccomp_profile_path, apparmor_profile, supplemental_groups_policy) is not supported at M2.3c",
+                    "security_context content (selinux_options, seccomp_profile_path, supplemental_groups_policy) is not supported at M2.3c",
                 ));
             }
             // Masked/readonly paths + supplemental groups (M2.6c):
@@ -737,9 +887,12 @@ fn validate_container_config(
                         security_opt.push("seccomp=unconfined".to_string());
                     }
                     Some(ProfileType::Localhost) => {
-                        return Err(Status::unimplemented(
-                            "seccomp Localhost profiles are not supported at M2.3c",
-                        ));
+                        // M2.23: read + compile via the existing
+                        // seccomp= machinery; privileged ignores
+                        // seccomp profiles (suite semantics).
+                        if !privileged {
+                            security_opt.push(seccomp_localhost_opt(seccomp)?);
+                        }
                     }
                     None => {
                         return Err(Status::invalid_argument("unknown seccomp profile_type"));
@@ -753,12 +906,22 @@ fn validate_container_config(
                         security_opt.push("apparmor=unconfined".to_string());
                     }
                     Some(ProfileType::Localhost) => {
-                        return Err(Status::unimplemented(
-                            "apparmor Localhost profiles are not supported at M2.3c",
-                        ));
+                        if let Some(opt) = apparmor_named_opt(&apparmor.localhost_ref)? {
+                            security_opt.push(opt);
+                        }
                     }
                     None => {
                         return Err(Status::invalid_argument("unknown apparmor profile_type"));
+                    }
+                }
+            } else {
+                // Deprecated apparmor_profile string (M2.23): only
+                // when the new field is absent (new field wins).
+                #[allow(deprecated)]
+                let deprecated = sc.apparmor_profile.trim();
+                if !deprecated.is_empty() {
+                    if let Some(opt) = apparmor_named_opt(deprecated)? {
+                        security_opt.push(opt);
                     }
                 }
             }
@@ -1053,9 +1216,9 @@ fn validate_sandbox_config(
                     repeated_opt.push("seccomp=unconfined".to_string());
                 }
                 Some(ProfileType::Localhost) => {
-                    return Err(Status::unimplemented(
-                        "sandbox_config carries a seccomp Localhost profile, which RunPodSandbox rejected",
-                    ));
+                    if !sc.privileged {
+                        repeated_opt.push(seccomp_localhost_opt(seccomp)?);
+                    }
                 }
                 None => {
                     return Err(Status::invalid_argument("unknown seccomp profile_type"));
@@ -1069,9 +1232,9 @@ fn validate_sandbox_config(
                     repeated_opt.push("apparmor=unconfined".to_string());
                 }
                 Some(ProfileType::Localhost) => {
-                    return Err(Status::unimplemented(
-                        "sandbox_config carries an apparmor Localhost profile, which RunPodSandbox rejected",
-                    ));
+                    if let Some(opt) = apparmor_named_opt(&apparmor.localhost_ref)? {
+                        repeated_opt.push(opt);
+                    }
                 }
                 None => {
                     return Err(Status::invalid_argument("unknown apparmor profile_type"));
