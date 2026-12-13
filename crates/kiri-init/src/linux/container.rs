@@ -2369,6 +2369,12 @@ pub(super) struct Mount {
     /// `rslave`, `MS_SHARED|MS_REC` for `rshared`, 0 = leave the
     /// default private propagation; M2.23 CRI mount propagation).
     propagation: libc::c_ulong,
+    /// The source directory opened in the agent's namespace before
+    /// the child unshares/slaves mounts (M2.23): propagation binds
+    /// go through this fd so the new mount peers with the original
+    /// shared mount object, not with this namespace's slave copy.
+    /// None for ordinary binds (path binds, as before).
+    src_fd: Option<std::os::unix::io::OwnedFd>,
     /// Loopback ext4 volume mount acquired for this container (released on stop).
     loop_mount: Option<String>,
 }
@@ -2655,7 +2661,7 @@ fn parse_mount_lines_opts<'a>(
                 let opts = if opts.is_empty() { "mode=1777".to_owned() } else { opts.join(",") };
                 let tmpfs_flags = tmpfs_flags(&flags);
                 let ro = tmpfs_flags & libc::MS_RDONLY != 0;
-                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, bind_flags: 0, propagation: 0, loop_mount: None });
+                out.push(Mount { source: None, within: None, subpath: None, target, ro, dir: true, copy_up: false, relabel: None, tmpfs_opts: Some(CString::new(opts)?), tmpfs_flags, bind_flags: 0, propagation: 0, src_fd: None, loop_mount: None });
                 continue;
             }
             check_vm_mount_source(src)?;
@@ -2753,6 +2759,24 @@ fn parse_mount_lines_opts<'a>(
                 (false, true) => libc::MS_SHARED | libc::MS_REC,
                 (false, false) => 0,
             };
+            // Propagation binds go through a directory fd opened here,
+            // in the agent's namespace (M2.23): after the child slaves
+            // its mount copies that fd still references the original
+            // mount object, so the bind peers with it (bidirectional
+            // propagation included). Ordinary binds keep path sources.
+            let src_fd = if propagation != 0 && within.is_none() && subpath.is_none() {
+                match std::fs::File::open(src) {
+                    Ok(f) => Some(std::os::unix::io::OwnedFd::from(f)),
+                    Err(e) => {
+                        if let Some(path) = &loop_mount {
+                            super::volmount::release_loop(path);
+                        }
+                        return Err(e);
+                    }
+                }
+            } else {
+                None
+            };
             out.push(Mount {
                 source: Some(source),
                 within,
@@ -2766,6 +2790,7 @@ fn parse_mount_lines_opts<'a>(
                 tmpfs_flags: 0,
                 bind_flags,
                 propagation,
+                src_fd,
                 loop_mount,
             });
         }
@@ -3371,7 +3396,13 @@ pub(super) fn apply_mount_labeled(
         (None, None) => None,
     };
     let staged_path = staged.as_ref().map(|fd| CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))).transpose()?;
-    let mount_src = staged_path.as_ref().unwrap_or(src);
+    // Propagation binds source through the pre-unshare directory fd
+    // (M2.23, see `Mount::src_fd`); staged binds keep their own fd.
+    let fd_path = match (staged_path.as_ref(), &m.src_fd) {
+        (None, Some(fd)) => Some(CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd()))?),
+        _ => None,
+    };
+    let mount_src = staged_path.as_ref().or(fd_path.as_ref()).unwrap_or(src);
     sys::mount(mount_src, &target, c"none", libc::MS_BIND | libc::MS_REC, None)?;
     let check_src = match &staged_path {
         Some(p) => Path::new(std::ffi::OsStr::from_bytes(p.to_bytes())),
@@ -3858,8 +3889,14 @@ fn container_child(p: &mut Prepared, rootfs: &CStr, io: &ChildStdio, close_first
         sys::unshare(libc::CLONE_NEWNS).unwrap_or_else(|e| fail("mount namespace", e));
     }
 
-    // Mount events must not leak back into the agent's namespace.
-    sys::remount(c"/", libc::MS_REC | libc::MS_PRIVATE).unwrap_or_else(|e| fail("make mounts private", e));
+    // Mount events must not leak back into the agent's namespace:
+    // slave, not private (M2.23). A slave copy still receives the
+    // host's propagation (so a bind of a shared host mount keeps its
+    // master chain and per-mount rslave/rshared can attach to it),
+    // while mounts created here never propagate back out. Private
+    // would sever every peer group before the binds even happen,
+    // making requested propagation silently inert.
+    sys::remount(c"/", libc::MS_REC | libc::MS_SLAVE).unwrap_or_else(|e| fail("make mounts private", e));
     if let Some(ns) = &p.net_join {
         sys::setns(ns.as_raw_fd(), libc::CLONE_NEWNET).unwrap_or_else(|e| fail("join network container", e));
     }
@@ -6384,7 +6421,7 @@ mod tests {
 
     #[test]
     fn mounts_go_parents_first_whatever_order_they_came_in() {
-        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, bind_flags: 0, propagation: 0, loop_mount: None };
+        let m = |t: &str| super::Mount { source: None, within: None, subpath: None, target: std::ffi::CString::new(t).unwrap(), ro: false, dir: true, copy_up: false, relabel: None, tmpfs_opts: None, tmpfs_flags: 0, bind_flags: 0, propagation: 0, src_fd: None, loop_mount: None };
         let mut mounts = vec![m("app/node_modules"), m("app"), m("data"), m("app/cache/x"), m(".")];
         mounts.sort_by_key(|x| super::depth(&x.target));
         let order: Vec<_> = mounts.iter().map(|x| x.target.to_str().unwrap()).collect();
@@ -7181,11 +7218,16 @@ mod tests {
         assert_eq!(parsed[0].bind_flags, 0);
         assert_eq!(parsed[0].propagation, 0);
 
-        // M2.23 propagation words parse to recursive slave/shared.
+        // M2.23 propagation words parse to recursive slave/shared,
+        // and carry the pre-unshare source fd for the peer bind.
         let parsed = super::parse_mount_lines([format!("{}\t/data\trslave", a.display()).as_str()].into_iter()).unwrap();
         assert_eq!(parsed[0].propagation, libc::MS_SLAVE | libc::MS_REC);
+        assert!(parsed[0].src_fd.is_some());
         let parsed = super::parse_mount_lines([format!("{}\t/data\trshared", a.display()).as_str()].into_iter()).unwrap();
         assert_eq!(parsed[0].propagation, libc::MS_SHARED | libc::MS_REC);
+        assert!(parsed[0].src_fd.is_some());
+        let parsed = super::parse_mount_lines([format!("{}\t/data\tro", a.display()).as_str()].into_iter()).unwrap();
+        assert!(parsed[0].src_fd.is_none());
 
         for bad in ["noexec,exec", "nodev,dev", "nosuid,suid", "rslave,rshared"] {
             let line = format!("{}\t/data\t{bad}", a.display());
